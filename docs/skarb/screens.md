@@ -25,6 +25,11 @@ decimals, a decimal string is parsed into atoms without `float64`, and a rate is
 rounded down to the market's rate step. CP converts through `float64`
 (CP [`ui/page/dcrdex/market.go:1732-1756`][cp:ui/page/dcrdex/market.go:1732-1756]).
 
+The market screens take the base coin from the market, not a fixed VAR: the lot size, the volume
+and the quantities, so a market with another base coin, such as BTC/LTC, needs no Skarb change.
+Bond and lock-time figures in the texts come from the network's parameters (plan.md step 5); this
+plan quotes mainnet's.
+
 ## Where the screens sit
 
 Skarb's sidebar has Overview, then the wallet list; a selected wallet expands into its tabs (SKARB
@@ -32,8 +37,8 @@ Skarb's sidebar has Overview, then the wallet list; a selected wallet expands in
 [`ui/page/wallet/single_wallet_main_page.go:85-108`][skarb:ui/page/wallet/single_wallet_main_page.go:85-108]).
 Once trading is on and its turn-on progress is done (step 1), the sidebar gets a "Trading" group
 between Overview and the wallet list: Markets (the market stats, the order book and the order form,
-steps 4-6), Orders (step 7), BTC, LTC (step 3) and Bond (step 2). Before that, and with trading off,
-the group is absent.
+steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin the server lists) and Bond (step
+2). Before that, and with trading off, the group is absent.
 
 ## Step 1. Turning trading on, the Trading group and the badge
 
@@ -41,18 +46,24 @@ the group is absent.
   dialog shows plan.md step 5's user-facing text (one install at a time, a lost DEX database, after
   a restore, a bond in its last ~30 days or one not yet stored by the server, keeping the computer
   on, the first BTC and LTC sync) before the user confirms, and plan.md step 5's refusals in place
-  of the confirm button: a wallet with no stored mnemonic, a watch-only one or one restored from a
-  hex seed; core already initialized, which offers "Reset trading data" in the refusal itself; that
-  reset logs in first, then runs the checks below. With no startup passphrase set, the dialog says
-  one is required and opens app settings' startup passphrase, as plan.md step 5 requires.
-- **Progress.** After the confirm, until `Login` has returned, the three wallets are created and
-  synced and discovery has returned (plan.md step 7), the body shows the stage: logging in, each
-  wallet's sync progress, then restoring the trading account (plan.md step 7's restoring state). The
-  Trading group appears once it is done. Trading counts as on once `InitializeClient` has returned,
-  and a turn-on cut short after that resumes at the next start from the stage reached.
+  of the confirm button: a wallet with no stored mnemonic or a watch-only one; core already
+  initialized, which offers "Reset trading data" in the refusal itself; that reset runs only after
+  core's `Login` returns without error, a failed one refusing it with the error, then runs the
+  checks below; a network with no VARDEX server: "Trading is not available on [network].", and there
+  is no Trading group (plan.md step 5). With no startup passphrase set, the dialog says one is
+  required and opens app settings' startup passphrase, as plan.md step 5 requires.
+- **Progress.** After the confirm, until `Login` has returned, the VAR wallet and the native wallets
+  of the coins the server lists are created and synced and discovery has returned (plan.md step 7),
+  the wallet's Trading section shows the stage in place of "Reset trading data": logging in to
+  VARDEX, the sync progress of each of those BTC and LTC wallets, then "Restoring VARDEX account"
+  (plan.md step 7's account discovery: the VARDEX account, not a wallet's Account). The Trading
+  group appears once it is done. Trading counts as on once `InitializeClient` has returned, and a
+  turn-on cut short after that resumes at the next start from the stage reached.
 - **Badge.** A "Trading" badge next to the trading wallet's name in its sidebar entry (the caption
-  row, SKARB [`ui/page/root/home_page.go:659`][skarb:ui/page/root/home_page.go:659]) and in its Info
-  tab's header. One wallet at most carries it.
+  row, SKARB [`ui/page/root/home_page.go:659`][skarb:ui/page/root/home_page.go:659]) and next to the
+  wallet selector in the top bar
+  ([`ui/page/wallet/single_wallet_main_page.go:816`][skarb:ui/page/wallet/single_wallet_main_page.go:816]).
+  One wallet at most carries it.
 - **Reset and switch.** The trading wallet's Trading section has "Reset trading data" (plan.md step
   5's reset); another wallet's has "Trade with this wallet instead" (plan.md step 5's switch).
   Removing the trading wallet uses Skarb's own dialog
@@ -60,21 +71,28 @@ the group is absent.
   Each shows plan.md step 5's refusal as one list, a line per blocker with its way out and the
   screen that holds it: an active match, wait for it to finish (Orders); a bond, turn renewal off
   and its refund date and, when Skarb has not reached the server since it started, disable the
-  account (Bond); a BTC or LTC balance, send it out (that coin's page). Without a blocker, each
-  shows plan.md step 5's warning, then goes ahead on confirm. A confirmed reset turns trading off:
-  the Trading group and the badge go. A confirmed switch first checks the new wallet's seed refusals
-  (no stored mnemonic, watch-only, hex seed), then resets and opens the new wallet's turn-on dialog.
+  account (Bond); a BTC or LTC balance, send it out (that coin's page). From turn-on until its
+  progress is done, removing and switching are refused with "Wait for turning trading on to finish."
+  (plan.md step 5). Without a blocker, each asks to confirm with "This deletes this computer's
+  trading data: order history and the BTC and LTC wallets' history.", then goes ahead; for each coin
+  with a remainder too small to send, the confirm also has "[amount] [coin] remains and is too small
+  to send. Only the trading wallet's seed, in Skarb, recovers it." A confirmed reset turns trading
+  off: the Trading group and the badge go. A switch checks the new wallet's turn-on refusals (no
+  stored mnemonic, watch-only) first, then the blockers, then asks to confirm; only then does it
+  reset and open the new wallet's turn-on dialog.
 
 **Tests:**
 
 - **`TestBlockerLines`.** Given an active match, a bond with a lock time, a bond broadcast and not
   yet confirmed, and a BTC balance for which core's estimate of one send of all of it returns a fee,
   the refusal has one line for each, naming its way out, its screen and, for a bond, its refund
-  date. With none, or with only a BTC balance for which that estimate returns its dust error, the
-  warning shows instead, naming that remainder.
+  date. With none, the confirm has only the trading-data line; with only a BTC balance for which
+  that estimate returns its dust error, it also has the dust line, naming that remainder in BTC.
+  Before discovery has returned, removing and switching are refused with the wait line.
 - **`TestTurnOnStage`.** With `InitializeClient` not yet returned, trading is off; with it returned,
-  then logged in, wallets created, wallets synced, and discovery returned, the next start resumes at
-  logging in, wallet creation, sync, discovery, and the Trading group respectively.
+  then logged in, the listed coins' wallets created, those wallets synced, and discovery returned,
+  the next start resumes at logging in, wallet creation, sync, discovery, and the Trading group
+  respectively.
 - `TestTradingStringsLocalized`.
 
 **Check**, by hand on the harnesses: turning trading on with a fresh wallet shows the progress
@@ -86,14 +104,17 @@ shows the new wallet's turn-on dialog.
 
 **Needs** step 3 for a BTC or LTC bond.
 
-- **Bond coin.** VAR, BTC or LTC, with the amount the server sets for each (`Exchange.BondAssets`,
+- **Bond coin.** Each coin, among VAR and the coins of the server's markets, that the server sets a
+  bond amount for, with that amount (`Exchange.BondAssets`,
   DEX [`client/core/types.go:710`][dex:client/core/types.go:710]; VARDEX's values are in plan.md,
   "Lot and bond") and the balance it needs: twice the amount plus core's fee buffer, since core
   holds back funds for the renewal bond (`BondsFeeBuffer`,
   [`client/core/bond.go:1336-1340`][dex:client/core/bond.go:1336-1340], and
   [`:300-303`][dex:client/core/bond.go:300-303]). A VAR bond comes from the trading account, funded
-  from its wallet by an ordinary transaction (plan.md step 5); for a BTC or LTC bond the screen
-  names the amount to deposit and links to that coin's Receive.
+  from its wallet by an ordinary transaction (plan.md step 5): "Send VAR to the trading account:
+  Receive › [trading account]", whose account list includes it (SKARB
+  [`ui/page/receive/receive_page.go:164-172`][skarb:ui/page/receive/receive_page.go:164-172]). For
+  a BTC or LTC bond the screen names the amount to deposit and links to that coin's Receive.
 - **First bond.** `PostBond` with the chosen coin and amount and the startup passphrase
   ([`client/core/bond.go:1369`][dex:client/core/bond.go:1369], the password check at
   [`:1399-1402`][dex:client/core/bond.go:1399-1402]); a first bond keeps its tier by default
@@ -108,24 +129,27 @@ shows the new wallet's turn-on dialog.
 - **Renewal.** plan.md step 5's control: on is target tier 1, off is 0. Its text for off: no new
   bond is posted, and posted bonds refund after their lock times while Skarb runs logged in and has
   reached the server since it started.
-- **Disable and enable account.** "Disable account", plan.md step 5's second way out, sits here and
-  asks for the startup passphrase (`ToggleAccountStatus`,
-  [`client/core/account.go:51`][dex:client/core/account.go:51]). Once disabled, "Enable account"
-  takes its place and also asks for the startup passphrase (`ToggleAccountStatus` with disable
-  false).
+- **Disable and enable account.** "Disable VARDEX account", plan.md step 5's second way out, sits
+  here and asks for the startup passphrase (`ToggleAccountStatus`,
+  [`client/core/account.go:51`][dex:client/core/account.go:51]). Once disabled, "Enable VARDEX
+  account" takes its place and also asks for the startup passphrase (`ToggleAccountStatus` with
+  disable false). While an order is active, disabling is refused: "The VARDEX account cannot be
+  disabled while an order is active." Accepted limit: a failed enable leaves the account logged out
+  until Skarb restarts.
 - **Suspended.** The server takes the account's penalties off its bonded tier
   ([`server/account/account.go:187-189`][dex:server/account/account.go:187-189]) and refuses its
   orders below tier 1 ([`server/market/orderrouter.go:234`][dex:server/market/orderrouter.go:234],
   [`:343`][dex:server/market/orderrouter.go:343]); core refuses them first
   ([`client/core/core.go:5971-5972`][dex:client/core/core.go:5971-5972]). Matches already made go
   on. When the account has penalties and its effective tier is below 1, the Bond screen shows
-  "Account suspended": the penalties, the score, the last penalty's broken rule and time (core's
-  `Penalized` notification,
+  "VARDEX account suspended": the penalties, the score, the last penalty's broken rule and time
+  (core's `Penalized` notification,
   [`client/core/locale_ntfn.go:277-280`][dex:client/core/locale_ntfn.go:277-280]), and the way out,
   an extra bond for each penalty, with its amount and the balance it needs, counted as for the first
-  bond. With less available, the control does not submit: core checks the balance only when the tier
-  or the bond coin changes ([`client/core/bond.go:1263-1264`][dex:client/core/bond.go:1263-1264]),
-  and a failed post is a log line only.
+  bond. With less available, the control does not submit and says to fund it first, as the Bond coin
+  card does: core checks the balance only when the tier or the bond coin changes
+  ([`client/core/bond.go:1263-1264`][dex:client/core/bond.go:1263-1264]), and a failed post is a log
+  line only.
 - **Extra bond.** The control sets core's penalty compensation (`UpdateBondOptions` with
   `PenaltyComps`, [`client/core/types.go:212-218`][dex:client/core/types.go:212-218]) to the
   account's current penalties; it does not post a one-off bond (`PostBond`). Why:
@@ -164,8 +188,8 @@ shows the new wallet's turn-on dialog.
 
 **Tests:**
 
-- **`TestBondChoices`.** For fixed bond assets and fee buffers, the three choices show each amount
-  and the balance each needs.
+- **`TestBondChoices`.** For fixed bond assets and fee buffers, the choices show each amount and the
+  balance each needs.
 - **`TestSuspendedView`.** At a bonded tier of 1 with 1 penalty the suspended view shows, naming 1
   penalty and one bond's amount; with 0 penalties it does not.
 - **`TestExtraBondForm`.** The control's form sets `PenaltyComps` to the penalties and
@@ -185,8 +209,8 @@ Disabling the account and enabling it again brings the order form back.
 
 Over DCRDEX's native SPV wallets in core (plan.md step 5). Each page has:
 
-- **Info:** the balance, split as core reports it: available, immature, locked in orders, in swap
-  contracts, in bonds, reserved for bond renewal (`BondReserves`) (DEX
+- **Info:** the balance, split as core reports it: available (labelled "Spendable"), immature,
+  locked in orders, in swap contracts, in bonds, reserved for bond renewal (`BondReserves`) (DEX
   [`client/core/types.go:106-118`][dex:client/core/types.go:106-118], `AssetBalance`
   [`client/core/core.go:7180`][dex:client/core/core.go:7180]), and the sync state.
 - **Receive:** `NewDepositAddress` ([`client/core/core.go:4019`][dex:client/core/core.go:4019]),
@@ -206,8 +230,8 @@ Over DCRDEX's native SPV wallets in core (plan.md step 5). Each page has:
 
 ## Step 4. Markets
 
-- **Content.** The pairs the server lists (VAR/BTC, VAR/LTC); for the one picked: price, its USD
-  value, 24h change, high, low and volume, from core's spot price (`msgjson.Spot`, DEX
+- **Content.** The pairs the server lists (VAR/BTC, VAR/LTC); for the one picked, in
+  coin amounts: price, 24h change, high, low and volume, from core's spot price (`msgjson.Spot`, DEX
   [`dex/msgjson/types.go:1288-1298`][dex:dex/msgjson/types.go:1288-1298]); "—" while the market has
   no trades.
 - **24h change.** CP shows high minus low as the change and the fraction as the percent (CP
@@ -218,21 +242,14 @@ Over DCRDEX's native SPV wallets in core (plan.md step 5). Each page has:
   as `Rate − Rate / (1 + Change24)`, rounded to the nearest atom of the quote coin, and the percent
   as `100 × Change24` to two decimals (Bison shows it to one,
   [`client/webserver/site/src/js/markets.ts:3619`][dex:client/webserver/site/src/js/markets.ts:3619]).
-- **Volume.** In VAR, `Vol24`; in the quote coin, `calc.BaseToQuote(Rate, Vol24)`
+- **Volume.** In the base coin, `Vol24`; in the quote coin, `calc.BaseToQuote(Rate, Vol24)`
   ([`dex/calc/convert.go:24`][dex:dex/calc/convert.go:24]), the `Vol24 × Rate / 10⁸` Bison computes
   in floats
   ([`client/webserver/site/src/js/wallets.ts:1581`][dex:client/webserver/site/src/js/wallets.ts:1581]).
   CP divides by the rate instead (CP
   [`ui/page/dcrdex/market.go:671-672`][cp:ui/page/dcrdex/market.go:671-672]), a third fix.
-- **USD value.** The price times the quote coin's USD rate from core
-  (`FiatConversionRates`, DEX [`client/core/core.go:10443`][dex:client/core/core.go:10443]). Core
-  turns its rate sources on at start unless they are stored as off
-  ([`:1732-1747`][dex:client/core/core.go:1732-1747]); Skarb sets them with
-  `ToggleRateSourceStatus` ([`:10479`][dex:client/core/core.go:10479]) to follow its own setting: on
-  only while Skarb's currency conversion is on and privacy mode is off (SKARB
-  [`libwallet/assets_config.go:175-182`][skarb:libwallet/assets_config.go:175-182]). Otherwise the
-  price shows with no USD value. Known limit: at core's first start, when trading is turned on, core
-  fetches the rates once before Skarb can turn its sources off.
+- **No USD value**, proposed for the first release, not decided. Core starts with no fiat rate
+  sources (plan.md step 5's second core fix), so it fetches no rate.
 
 **Tests:**
 
@@ -246,8 +263,8 @@ Over DCRDEX's native SPV wallets in core (plan.md step 5). Each page has:
 
 The 9 best bids and the 9 best asks, as CP showed (CP
 [`ui/page/dcrdex/market.go:43-45`][cp:ui/page/dcrdex/market.go:43-45],
-[`:1150-1178`][cp:ui/page/dcrdex/market.go:1150-1178]): price and VAR quantity, the asks above the
-bids, empty rows where a side has fewer. From core's book feed (`SyncBook`, DEX
+[`:1150-1178`][cp:ui/page/dcrdex/market.go:1150-1178]): price and base-coin quantity, the asks above
+the bids, empty rows where a side has fewer. From core's book feed (`SyncBook`, DEX
 [`client/core/bookie.go:535`][dex:client/core/bookie.go:535]) and `BestNOrders`
 ([`client/orderbook/orderbook.go:480`][dex:client/orderbook/orderbook.go:480]), on the Markets
 screen beside the order form.
@@ -264,15 +281,16 @@ step 1's refusal names a screen that is not there.
 
 - **Kinds.** Buy or sell; limit or market. CP offered both kinds on desktop and market only on the
   phone (CP [`ui/page/dcrdex/market.go:142-157`][cp:ui/page/dcrdex/market.go:142-157]).
-- **Quantity** in whole lots, with the lot size ("1 lot = 200 VAR") and the most lots the wallet can
-  fund (`MaxBuy` at the limit price, or at the best ask for a market buy; `MaxSell`, DEX
+- **Quantity** in whole lots, with the market's lot size ("1 Lot = 200 VAR") and the most lots the
+  wallet can fund (`MaxBuy` at the limit price, or at the best ask for a market buy; `MaxSell`, DEX
   [`client/core/core.go:5081`][dex:client/core/core.go:5081],
   [`:5143`][dex:client/core/core.go:5143]). The order's quantity is lots × lot size.
 - **Limit price**, prefilled with the best price on the other side of the book: the best ask for a
   buy, the best bid for a sell, as for the phone, so an order at it fills now as far as the book
   holds it and books the rest. It is set when the form opens and on every side or market change,
-  replacing a typed price; a book update leaves a typed price as it is; empty while that side of the
-  book is empty. CP prefilled the mid-gap for a buy and the last trade's rate for a sell (CP
+  replacing a typed price; a book update leaves a typed price as it is. While that side of the book
+  is empty, it is the last trade's price, and with no trades yet the field is empty. CP prefilled
+  the mid-gap for a buy and the last trade's rate for a sell (CP
   [`ui/page/dcrdex/market.go:1983-2000`][cp:ui/page/dcrdex/market.go:1983-2000]), which books an
   order that may not fill.
 - **Limit text:** a limit order stays in the book only while Skarb runs and is online; once Skarb
@@ -281,6 +299,9 @@ step 1's refusal names a screen that is not there.
   [`server/dex/dex.go:943`][dex:server/dex/dex.go:943]). The text names no figure, since core does
   not export the server's timeout (DCRDEX's default is 12 minutes,
   [`server/cmd/dcrdex/config.go:56`][dex:server/cmd/dcrdex/config.go:56]).
+- **Immediate**, a checkbox on the limit form (core's `TifNow`,
+  [`client/core/types.go:1047`][dex:client/core/types.go:1047]): the order fills now at its price
+  or better, and the rest is not booked.
 - **Market buy.** Core and the server read a market buy's quantity in the quote coin
   ([`client/core/core.go:6243-6264`][dex:client/core/core.go:6243-6264],
   [`server/market/orderrouter.go:583-589`][dex:server/market/orderrouter.go:583-589]); CP sent the
@@ -289,9 +310,9 @@ step 1's refusal names a screen that is not there.
   quote coin for the matcher to fill N lots: over the ask levels the N lots take (`BestFill`, DEX
   [`client/orderbook/orderbook.go:698`][dex:client/orderbook/orderbook.go:698]), the sum of each
   level's `rate × base / 10⁸` for the lots taken from it, rounded up to the atom where
-  `calc.BaseToQuote` rounds down. The matcher converts what is left back to VAR at each level's rate
-  ([`server/matcher/match.go:453-478`][dex:server/matcher/match.go:453-478]), and with a truncated
-  sum the last lot falls short. The volume-weighted price (`VWAP`,
+  `calc.BaseToQuote` rounds down. The matcher converts what is left back to the base coin at each
+  level's rate ([`server/matcher/match.go:453-478`][dex:server/matcher/match.go:453-478]), and with
+  a truncated sum the last lot falls short. The volume-weighted price (`VWAP`,
   [`client/orderbook/orderbook.go:532`][dex:client/orderbook/orderbook.go:532]) is rounded down, so
   it serves the shown estimate only. If the asks hold fewer than N lots, the form says how many are
   on offer and does not submit. The server refuses a market buy below its market-buy buffer, in lots
@@ -312,9 +333,11 @@ step 1's refusal names a screen that is not there.
   [`ui/page/dcrdex/market.go:1679-1716`][cp:ui/page/dcrdex/market.go:1679-1716]). Core's refusal, if
   any, shows in the dialog.
 - **In place of the form**, as CP had overlays
-  ([`ui/page/dcrdex/market.go:809-848`][cp:ui/page/dcrdex/market.go:809-848]): the server is not
-  reached; no bond posted yet, with a link to Bond; a bond waiting for confirmations, with the
-  count; suspended (step 2); the market's BTC or LTC wallet still syncing. CP's login and add-wallet
+  ([`ui/page/dcrdex/market.go:809-848`][cp:ui/page/dcrdex/market.go:809-848]): the VARDEX account
+  disabled, with a link to Bond; the server not reached; no bond posted yet, with a link to Bond; a
+  bond waiting for confirmations, with the count; suspended (step 2), with a link to Bond; the
+  market's BTC or LTC wallet still syncing. When more than one applies, one
+  shows, in the order the approved screens set. CP's login and add-wallet
   overlays are not needed: plan.md step 5 logs in at start and creates the wallets at turn-on.
 
 **Tests:**
@@ -325,8 +348,9 @@ step 1's refusal names a screen that is not there.
   of 1 lot at 0.00000123 and 2 lots at 0.00000124 BTC, a market buy of 3 lots has a quantity of
   0.00074200 BTC, the sum of the two levels; with 2 lots of asks it does not submit; with a buffer
   of 1.2 and a best bid of 0.00000122, the minimum market buy is 2 lots.
-- **`TestLimitPrefill`.** A buy gets the best ask, a sell the best bid, an empty side nothing; a
-  book update after the user has typed a price leaves it.
+- **`TestLimitPrefill`.** A buy gets the best ask, a sell the best bid, an empty side the last
+  trade's price, and an empty side with no trades nothing; a book update after the user has typed a
+  price leaves it.
 - **`TestOrderKinds`**, against the harnesses: a limit buy, a limit sell, a market buy and a market
   sell of 2 lots each, against standing orders a second core places at known rates: each fills 2
   lots, and the market buy's quantity is the quote of those 2 lots. After Skarb's lock following a
@@ -344,7 +368,14 @@ step 1's refusal names a screen that is not there.
   lists, [`ui/page/dcrdex/market.go:1906-1941`][cp:ui/page/dcrdex/market.go:1906-1941]). A limit
   order the server removed while Skarb was offline shows there as revoked: core takes the status the
   server reports when it reconnects
-  ([`client/core/core.go:1052-1113`][dex:client/core/core.go:1052-1113]).
+  ([`client/core/core.go:1052-1113`][dex:client/core/core.go:1052-1113]). So do a suspended
+  account's booked orders: the server unbooks them as revoked
+  ([`server/auth/auth.go:1031-1033`][dex:server/auth/auth.go:1031-1033],
+  [`server/market/market.go:2211-2214`][dex:server/market/market.go:2211-2214]), and core marks
+  them revoked ([`client/core/core.go:8633-8639`][dex:client/core/core.go:8633-8639]).
+- **Status.** An executed order with an active match shows "Settling", core's own status text
+  ([`client/core/helpers.go:305-312`][dex:client/core/helpers.go:305-312]), in Open orders; it
+  moves to History as Executed once its matches end.
 - **Swap state.** CP showed none beyond the settled percent. Each order opens into its matches (DEX
   [`client/core/types.go:245-261`][dex:client/core/types.go:245-261]): maker or taker, quantity,
   rate, the state in words (from the match status,
@@ -362,8 +393,8 @@ step 1's refusal names a screen that is not there.
 - **`TestMatchStateLines`.** Each match status gives its words; a revoked match with a refund coin
   reads refunded; on mainnet a maker's active match matched at T shows a redeem deadline of T + 7
   hours and a refund time of T + 20 hours, a taker's T + 20 and T + 8 hours.
-- **`TestOrderLists`.** Booked orders and any order with an active match are open; canceled, revoked
-  and executed orders with no active match are history.
+- **`TestOrderLists`.** Booked orders and any order with an active match are open, an executed one
+  reading Settling; canceled, revoked and executed orders with no active match are history.
 
 **Check**, by hand on the harnesses: a match moves through its states on screen to complete; a
 limit order booked, Skarb quit for longer than the harness's 1-minute broadcast timeout, then
@@ -376,7 +407,7 @@ shows.
 
 | plan.md | Text | Screen |
 | --- | --- | --- |
-| Step 5 | Turn-on refused: no stored mnemonic, watch-only, hex seed; core already initialized, with "Reset trading data" as its way out | Turn-on dialog (step 1) |
+| Step 5 | Turn-on refused: no stored mnemonic, watch-only; core already initialized, with "Reset trading data" as its way out; trading not available on this network | Turn-on dialog (step 1) |
 | Step 5 | A startup passphrase is required | Turn-on dialog, then app settings' startup passphrase (SKARB [`ui/page/settings/app_settings_page.go:419`][skarb:ui/page/settings/app_settings_page.go:419]) |
 | Step 5 | One install at a time, a lost DEX database, after a restore, a bond in its last ~30 days or one not yet stored by the server, keep the computer on, the first BTC and LTC sync | Turn-on dialog, before the confirm |
 | Step 5 | The login stage; a failed login or wallet unlock, with its error | Start screen, in place of the wallet pages ([`ui/page/start_page.go:254-259`][skarb:ui/page/start_page.go:254-259]) |
@@ -385,19 +416,21 @@ shows.
 | Step 5 | A send refused because an order locked a picked coin | Send confirm dialog ([`ui/page/send/send_confirm_modal.go:100`][skarb:ui/page/send/send_confirm_modal.go:100]) |
 | Step 5 | A send from the trading account whose amount and fee together exceed core's available VAR is refused, naming the available amount; with renewal on, VAR the configured bond asset and no bond reserve reported yet, any send from it is refused, naming that | Send confirm dialog |
 | Step 5 | A ticket purchase from the trading account is refused | Manual purchase dialog ([`ui/page/staking/manual_purchase_modal.go:69`][skarb:ui/page/staking/manual_purchase_modal.go:69]); the ticket buyer's account choice ([`ui/page/staking/stake_modal.go:197`][skarb:ui/page/staking/stake_modal.go:197]) |
-| Step 5 | Delete, reset and switch: the refusal with each blocker's way out; the warning | Remove wallet dialog; the Trading section's reset and switch (step 1) |
+| Step 5 | Delete, reset and switch: the refusal with each blocker's way out; the wait line during turn-on (delete and switch); the trading-data line and the dust line | Remove wallet dialog; the Trading section's reset and switch (step 1) |
 | Step 5 | Bond renewal off and what follows | Bond (step 2) |
 | Step 5 | Disable the account, when Skarb has not reached the server | Bond (step 2), named by the refusal |
 | Step 6 | Quit with an active match: which swap, until when | plan.md step 6's own warning window, with the redeem deadline step 7 shows; while the user's swap or redeem is due, also that quitting can fail the match and draw a strike |
 | Step 6 | Sync off with an active match | The wallet's sync toggle ([`ui/page/root/home_page.go:255`][skarb:ui/page/root/home_page.go:255]), same warning |
-| Step 6 | Skarb cannot keep the computer awake | A banner on every screen of the Trading group |
-| Step 7 | Restoring the trading account | Turn-on progress (step 1) |
+| Step 6 | Network switch with an active match: the line that the current network's swaps do not progress while Skarb is on the new one | App settings' network switch ([`ui/page/settings/app_settings_page.go:893`][skarb:ui/page/settings/app_settings_page.go:893]), same warning |
+| Step 6 | "Skarb cannot keep this computer awake. Turn off sleep in your system settings until your swaps complete." | A banner on every screen of the Trading group |
+| Step 7 | "Restoring VARDEX account" | Turn-on progress (step 1) |
 
 Passphrase prompts: the spending and startup passphrases at turn-on (step 1), the startup passphrase
-at start (plan.md step 5); the startup passphrase for an order (step 6), a BTC or LTC send (step 3),
-a first bond, disabling and enabling the account (step 2), and a spending passphrase change (plan.md
-step 5); the spending passphrase for Skarb's own sends from the trading account, as today. Turning
-renewal on or off and the extra bond take none.
+at start (plan.md step 5) and for the reset the turn-on refusal offers, which logs in first (step
+1); the startup passphrase for an order (step 6), a BTC or LTC send (step 3), a first bond,
+disabling and enabling the account (step 2), and a spending passphrase change (plan.md step 5); the
+spending passphrase for Skarb's own sends from the trading account, as today. Turning renewal on or
+off and the extra bond take none. The startup passphrase's field is labelled "Startup Password".
 
 ## Placed, or dropped with a reason
 
@@ -405,12 +438,13 @@ renewal on or off and the extra bond take none.
 - **Server choice:** one server, VARDEX, so CP's server picker and add-server flow
   (CP [`ui/page/dcrdex/market.go:576`][cp:ui/page/dcrdex/market.go:576]) go.
 - **CP's "Centralized Exchange" tab and mobile:** out.
-- **Immediate-or-cancel** (CP's checkbox, `TifNow`): dropped; a market order fills only now, as far
-  as the book holds it, and its rest is not booked, and the two kinds are the agreed scope.
 - **A one-off extra bond (`PostBond`):** dropped for penalty compensation, step 2.
 - **CP's full order book view:** it was never built (CP
   [`ui/page/dcrdex/market.go:1621-1623`][cp:ui/page/dcrdex/market.go:1621-1623]); dropped.
-- **USD rates at core's first start:** a known limit, step 4.
+- **USD values:** proposed for the first release, not decided: none. Markets, the BTC and LTC pages
+  and the wallet header show coin amounts only; the wallet header stays as Skarb has it, VAR, then a
+  line per SKA. Skarb's own rate source is a stub (SKARB
+  [`libwallet/phase1_stubs.go:15-34`][skarb:libwallet/phase1_stubs.go:15-34]).
 
 ## Order and dependencies
 
@@ -454,9 +488,6 @@ account.
 [dex:client/core/bond.go:646-648]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/bond.go#L646-L648
 [dex:client/core/bookie.go:535]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/bookie.go#L535
 [dex:client/core/core.go:1052-1113]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L1052-L1113
-[dex:client/core/core.go:10443]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L10443
-[dex:client/core/core.go:10479]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L10479
-[dex:client/core/core.go:1732-1747]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L1732-L1747
 [dex:client/core/core.go:2198-2201]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L2198-L2201
 [dex:client/core/core.go:4019]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L4019
 [dex:client/core/core.go:5081]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L5081
@@ -492,7 +523,6 @@ account.
 [dex:server/market/orderrouter.go:234]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/market/orderrouter.go#L234
 [dex:server/market/orderrouter.go:343]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/market/orderrouter.go#L343
 [dex:server/market/orderrouter.go:583-589]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/market/orderrouter.go#L583-L589
-[skarb:libwallet/assets_config.go:175-182]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/libwallet/assets_config.go#L175-L182
 [skarb:ui/page/root/home_page.go:255]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/root/home_page.go#L255
 [skarb:ui/page/root/home_page.go:534-614]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/root/home_page.go#L534-L614
 [skarb:ui/page/root/home_page.go:659]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/root/home_page.go#L659
@@ -512,3 +542,12 @@ account.
 [dex:client/orderbook/orderbook.go:698]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/orderbook/orderbook.go#L698
 [dex:server/matcher/match.go:453-478]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/matcher/match.go#L453-L478
 [dex:client/core/bond.go:1263-1264]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/bond.go#L1263-L1264
+[skarb:ui/page/wallet/single_wallet_main_page.go:816]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/wallet/single_wallet_main_page.go#L816
+[skarb:ui/page/receive/receive_page.go:164-172]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/receive/receive_page.go#L164-L172
+[skarb:ui/page/settings/app_settings_page.go:893]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/settings/app_settings_page.go#L893
+[skarb:libwallet/phase1_stubs.go:15-34]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/libwallet/phase1_stubs.go#L15-L34
+[dex:client/core/types.go:1047]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/types.go#L1047
+[dex:server/auth/auth.go:1031-1033]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/auth/auth.go#L1031-L1033
+[dex:server/market/market.go:2211-2214]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/market/market.go#L2211-L2214
+[dex:client/core/core.go:8633-8639]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L8633-L8639
+[dex:client/core/helpers.go:305-312]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/helpers.go#L305-L312

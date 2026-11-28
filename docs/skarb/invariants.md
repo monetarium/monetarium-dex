@@ -40,9 +40,9 @@ accepted risks below on 2026-11-26. SKA trading is a separate, later stage.
   and a change to it changes the DEX password
   ([`:3493`][dex:client/core/core.go:3493]). So trades resume with the app, and a restart without
   login is not listed among the accepted risks.
-- **Lock times:** DCRDEX's defaults, 8 hours for the taker and 20 hours for the maker (DEX
-  [`dex/asset.go:17-18`][dex:dex/asset.go:17-18]). They are global and fixed on mainnet, so VAR
-  cannot have its own.
+- **Lock times:** on mainnet, DCRDEX's defaults, 8 hours for the taker and 20 hours for the maker
+  (DEX [`dex/asset.go:17-18`][dex:dex/asset.go:17-18]). They are global and fixed on mainnet, so VAR
+  cannot have its own. On testnet they are 4 and 10 hours (plan.md step 5).
 - **Accepted risks:** a lost DEX database is not recoverable from the seed for swaps in flight or
   for a bond in its last ~30 days, whose coins are lost, and there is no database export (item 14),
   and a bond stays locked while the server is gone with an order booked (item 14), and a bond
@@ -194,10 +194,13 @@ Moved here from the PoC file; the number is kept.
   while a swap is in flight or a bond is in its last ~30 days. There is no database export. Skarb
   states this limit in its user-facing text, and a deletion, reset or switch with no active match,
   no unrefunded bond and no BTC or LTC balance that one send can move out, by plan.md step 5's rule,
-  goes ahead only after a warning. Also accepted: if the server goes away while an order is booked,
-  the account cannot be disabled and the order cannot be canceled, so the bond stays locked until
-  the server returns. Also accepted: a bond broadcast but not yet stored by the server is lost on a
-  restore from the seed. Also accepted: after a seed restore into a fresh profile, core does not
+  goes ahead only after a confirm that says it deletes this computer's trading data, with a line for
+  each BTC or LTC remainder too small to send. Also accepted: if the server goes away while an order
+  is booked, the account cannot be disabled and the order cannot be canceled, so the bond stays
+  locked until the server returns. Also accepted: a bond broadcast but not yet stored by the server
+  is lost on a restore from the seed. Also accepted: discovery after a restore waits for the BTC and
+  LTC syncs, so a stalled sync can hold it until the server no longer reports a bond, which is then
+  lost (plan.md step 7). Also accepted: after a seed restore into a fresh profile, core does not
   refund the bond of an account the server has suspended, since discovery skips that account's key
   and its bonds with it.
 - **Exposed by:**
@@ -214,7 +217,7 @@ Moved here from the PoC file; the number is kept.
 
 - **Side:** client.
 - **Why it can break:** each side must redeem before the other side's lock time, counted from
-  the match: 8 hours for the taker's contract, 20 hours for the maker's (DEX
+  the match: on mainnet 8 hours for the taker's contract, 20 hours for the maker's (DEX
   [`client/core/trade.go:2333-2339`][dex:client/core/trade.go:2333-2339]).
   - **The taker** redeems second. If Skarb does not run between the maker's redeem and the
     maker's lock time, the maker can redeem the taker's contract and then refund its own.
