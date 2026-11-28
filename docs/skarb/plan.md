@@ -338,15 +338,29 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   swaps complete. The same text also says that, once trading is turned on, the BTC and LTC wallets
   first sync from the network, which on mainnet takes time and disk space; it names no time or disk
   figure.
-- **Known limit: LTC on testnet.** The native LTC wallet did not sync on Litecoin's testnet4 on
-  2026-11-24: the peers it connected to dropped within seconds, over and over; the seven peers
-  DCRDEX hardcodes for testnet4 were unreachable (DEX
-  [`client/asset/ltc/spv.go:61-70`][dex:client/asset/ltc/spv.go:61-70]). Peers are reachable: on
-  2026-11-28 the `dnsseed-testnet.thrasher.io` seed returned peers that serve compact filters. The
-  cause of the drops is not known. A testnet trial with LTC trading cannot run until that changes;
-  BTC syncs on testnet3. This plan's
-  tests run on simnet, apart from the quit-time measurement after step 6, on mainnet, and the
-  testnet run in step 1 carries no DEX code, so none of them is affected.
+- **Known limit: LTC on testnet.** The native LTC wallet does not sync on Litecoin's testnet4, for
+  two causes found in debug-level runs on 2026-11-28. First, the testnet4 nodes close inbound
+  connections: a client that only completed the handshake and answered pings was closed by each of
+  the five peers the `dnsseed-testnet.thrasher.io` seed returned, 50 connections of 50, within 0.4
+  to 13 seconds, while the same client kept 4 of 5 mainnet peers for a whole 150-second run. That
+  the nodes evict the newest peer because their inbound slots are full is inferred from Litecoin
+  Core's eviction code, not seen on the nodes. Second, the wallet's SPV library then stalls until
+  the wallet restarts: neutrino, in `dcrlabs/ltcwallet`'s copy, reports a peer's end from its own
+  goroutine, so a peer that dies right after the handshake can be torn down before it is registered;
+  `handleNewPeerMsg` then registers it and makes it the sync peer, which is never cleared, and
+  `startSync` returns early from then on, so no headers are requested whatever peers connect (read
+  in the code and seen in the runs). A guard in `handleNewPeerMsg` that skips a peer already
+  disconnected would stop the stall but not the drops; it is not taken: it needs a fork or a replace
+  of that dependency. The seven peers DCRDEX hardcodes for testnet4 are unreachable (DEX
+  [`client/asset/ltc/spv.go:61-70`][dex:client/asset/ltc/spv.go:61-70]), which is not a cause, since
+  DNS seeding gives reachable peers. The testnet trial runs VAR/BTC only (proposed, not decided);
+  BTC syncs on testnet3.
+- **Known limit: a stalled BTC sync.** The native BTC wallet uses `lightninglabs/neutrino`, whose
+  `handleNewPeerMsg`, `startSync` and per-peer done handler are the same, so a peer that dies right
+  after the handshake can stall that wallet's sync until Skarb restarts (read in the code, not seen
+  on BTC). This plan's tests run on simnet, apart from the quit-time measurement after step 6, on
+  mainnet, and the testnet run in step 1 carries no DEX code, so none of them is affected but that
+  measurement, which a BTC or LTC stall can delay until a restart.
 
 **Tests**, in `skarb-wallet`, those that trade against this repository's VAR, BTC, LTC and
 `dcrdex` simnet harnesses:
@@ -616,8 +630,8 @@ pass in each run.
   developer's testnet run, with the wallet release work; the Skarb maintainer's review of steps
   2, 5, 6 and 7 and the Skarb releases, agreed with the client at the first Skarb PR.
 - **The Skarb release that offers trading** needs steps 5-7.
-- **Proposed, not decided:** a VARDEX testnet server with VAR/BTC before the mainnet release, and
-  VAR/LTC on it once the LTC wallet syncs on testnet4 (step 5's known limit).
+- **Proposed, not decided:** a VARDEX testnet server with VAR/BTC only before the mainnet release,
+  with no VAR/LTC on testnet (step 5's known limit).
 
 [dex:client/asset/mon/mon.go:284]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/asset/mon/mon.go#L284
 [dex:client/asset/mon/wallet.go:38]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/asset/mon/wallet.go#L38
