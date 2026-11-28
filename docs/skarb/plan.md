@@ -186,8 +186,9 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   ([`client/core/wallet.go:151`][dex:client/core/wallet.go:151]). Turning trading on is refused
   while core is initialized, and the refusal offers resetting the trading data as its way out: the
   reset runs only after core's `Login` returns without error, a failed one refusing it with the
-  error, and then runs its own checks below (accepted limit: if the startup passphrase no longer
-  opens core's database, the reset cannot run); otherwise Skarb calls `InitializeClient` with the
+  error, and then runs its own checks below (accepted limit: a startup passphrase that no longer
+  opens core's database leaves trading on that network stuck, since a reset with no login would
+  skip the bond check); otherwise Skarb calls `InitializeClient` with the
   seed derived below (DEX [`client/core/core.go:4442`][dex:client/core/core.go:4442]). The call is
   the same for a new wallet and a restored one, so a restore into a fresh profile starts DEX init
   the same way.
@@ -273,11 +274,11 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   means to skip, at the first wallet that can bond but is no bond asset
   ([`:226-229`][dex:client/core/bond.go:226-229]), so VAR's reserve can go unset; the first fix here
   makes it skip that wallet.
-- **No fiat rate sources.** The first release shows no USD value ([`screens.md`](screens.md)). Core
-  turns on every rate source not stored as off and fetches from them at start (DEX
-  [`client/core/core.go:1732-1748`][dex:client/core/core.go:1732-1748]), so the first turn-on
-  would query them before Skarb could turn them off. The second fix here adds a core `Config` field
-  that starts core with no rate sources; Skarb always sets it.
+- **No fiat rate sources.** Core turns on every rate source not stored as off and fetches from them
+  at start (DEX [`client/core/core.go:1732-1748`][dex:client/core/core.go:1732-1748]), so the first
+  turn-on would query them before Skarb could turn them off. The second fix here adds a core
+  `Config` field that starts core with no rate sources; Skarb always sets it. Whether the first
+  release shows any USD value is proposed, not decided: none ([`screens.md`](screens.md)).
 - **Testnet lock times.** A test network takes its lock times from linker flags, else mainnet's 8
   and 20 hours (DEX [`dex/asset.go:27-60`][dex:dex/asset.go:27-60],
   [`:62-80`][dex:dex/asset.go:62-80]). A fix here in package `dex` makes `dex.Testnet`'s 4 hours for

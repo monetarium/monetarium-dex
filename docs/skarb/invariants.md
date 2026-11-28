@@ -40,9 +40,9 @@ accepted risks below on 2026-11-26. SKA trading is a separate, later stage.
   and a change to it changes the DEX password
   ([`:3493`][dex:client/core/core.go:3493]). So trades resume with the app, and a restart without
   login is not listed among the accepted risks.
-- **Lock times:** DCRDEX's defaults, 8 hours for the taker and 20 hours for the maker (DEX
-  [`dex/asset.go:17-18`][dex:dex/asset.go:17-18]). They are global and fixed on mainnet, so VAR
-  cannot have its own.
+- **Lock times:** on mainnet, DCRDEX's defaults, 8 hours for the taker and 20 hours for the maker
+  (DEX [`dex/asset.go:17-18`][dex:dex/asset.go:17-18]). They are global and fixed on mainnet, so VAR
+  cannot have its own. On testnet they are 4 and 10 hours (plan.md step 5).
 - **Accepted risks:** a lost DEX database is not recoverable from the seed for swaps in flight or
   for a bond in its last ~30 days, whose coins are lost, and there is no database export (item 14),
   and a bond stays locked while the server is gone with an order booked (item 14), and a bond
@@ -217,7 +217,7 @@ Moved here from the PoC file; the number is kept.
 
 - **Side:** client.
 - **Why it can break:** each side must redeem before the other side's lock time, counted from
-  the match: 8 hours for the taker's contract, 20 hours for the maker's (DEX
+  the match: on mainnet 8 hours for the taker's contract, 20 hours for the maker's (DEX
   [`client/core/trade.go:2333-2339`][dex:client/core/trade.go:2333-2339]).
   - **The taker** redeems second. If Skarb does not run between the maker's redeem and the
     maker's lock time, the maker can redeem the taker's contract and then refund its own.

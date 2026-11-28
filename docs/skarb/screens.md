@@ -90,8 +90,9 @@ steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin the server l
   that estimate returns its dust error, it also has the dust line, naming that remainder in BTC.
   Before discovery has returned, removing and switching are refused with the wait line.
 - **`TestTurnOnStage`.** With `InitializeClient` not yet returned, trading is off; with it returned,
-  then logged in, wallets created, wallets synced, and discovery returned, the next start resumes at
-  logging in, wallet creation, sync, discovery, and the Trading group respectively.
+  then logged in, the listed coins' wallets created, those wallets synced, and discovery returned,
+  the next start resumes at logging in, wallet creation, sync, discovery, and the Trading group
+  respectively.
 - `TestTradingStringsLocalized`.
 
 **Check**, by hand on the harnesses: turning trading on with a fresh wallet shows the progress
@@ -132,7 +133,9 @@ shows the new wallet's turn-on dialog.
   here and asks for the startup passphrase (`ToggleAccountStatus`,
   [`client/core/account.go:51`][dex:client/core/account.go:51]). Once disabled, "Enable VARDEX
   account" takes its place and also asks for the startup passphrase (`ToggleAccountStatus` with
-  disable false).
+  disable false). While an order is active, disabling is refused: "The VARDEX account cannot be
+  disabled while an order is active." Accepted limit: a failed enable leaves the account logged out
+  until Skarb restarts.
 - **Suspended.** The server takes the account's penalties off its bonded tier
   ([`server/account/account.go:187-189`][dex:server/account/account.go:187-189]) and refuses its
   orders below tier 1 ([`server/market/orderrouter.go:234`][dex:server/market/orderrouter.go:234],
@@ -245,8 +248,8 @@ Over DCRDEX's native SPV wallets in core (plan.md step 5). Each page has:
   ([`client/webserver/site/src/js/wallets.ts:1581`][dex:client/webserver/site/src/js/wallets.ts:1581]).
   CP divides by the rate instead (CP
   [`ui/page/dcrdex/market.go:671-672`][cp:ui/page/dcrdex/market.go:671-672]), a third fix.
-- **No USD value.** Core starts with no fiat rate sources (plan.md step 5's second core fix), so it
-  fetches no rate.
+- **No USD value**, proposed for the first release, not decided. Core starts with no fiat rate
+  sources (plan.md step 5's second core fix), so it fetches no rate.
 
 **Tests:**
 
@@ -438,9 +441,9 @@ off and the extra bond take none. The startup passphrase's field is labelled "St
 - **A one-off extra bond (`PostBond`):** dropped for penalty compensation, step 2.
 - **CP's full order book view:** it was never built (CP
   [`ui/page/dcrdex/market.go:1621-1623`][cp:ui/page/dcrdex/market.go:1621-1623]); dropped.
-- **USD values:** none in this release. Markets, the BTC and LTC pages and the wallet header show
-  coin amounts only; the wallet header stays as Skarb has it, VAR, then a line per SKA. Skarb's own
-  rate source is a stub (SKARB
+- **USD values:** proposed for the first release, not decided: none. Markets, the BTC and LTC pages
+  and the wallet header show coin amounts only; the wallet header stays as Skarb has it, VAR, then a
+  line per SKA. Skarb's own rate source is a stub (SKARB
   [`libwallet/phase1_stubs.go:15-34`][skarb:libwallet/phase1_stubs.go:15-34]).
 
 ## Order and dependencies
