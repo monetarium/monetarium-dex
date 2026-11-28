@@ -186,10 +186,11 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   ([`client/core/wallet.go:151`][dex:client/core/wallet.go:151]). Turning trading on is refused
   while core is initialized, and the refusal offers resetting the trading data as its way out: the
   reset runs only after core's `Login` returns without error, a failed one refusing it with the
-  error, and then runs its own checks below; otherwise Skarb calls `InitializeClient` with the seed
-  derived below (DEX [`client/core/core.go:4442`][dex:client/core/core.go:4442]). The call is the
-  same for a new wallet and a restored one, so a restore into a fresh profile starts DEX init the
-  same way.
+  error, and then runs its own checks below (accepted limit: if the startup passphrase no longer
+  opens core's database, the reset cannot run); otherwise Skarb calls `InitializeClient` with the
+  seed derived below (DEX [`client/core/core.go:4442`][dex:client/core/core.go:4442]). The call is
+  the same for a new wallet and a restored one, so a restore into a fresh profile starts DEX init
+  the same way.
 - **The DEX app seed.** A 15-word DEX mnemonic (DEX
   [`client/mnemonic/seed.go:94`][dex:client/mnemonic/seed.go:94]):
   - its 18 bytes of entropy are the first 18 bytes of HMAC-SHA256, keyed with the ASCII string
@@ -311,11 +312,12 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   ([`client/core/bond.go:724-743`][dex:client/core/bond.go:724-743]). A BTC or LTC balance: send it
   out. From turn-on until discovery returns (step 7), deleting and switching are also refused (the
   reset is not offered then), with "Wait for turning trading on to finish.": until then core has not
-  found the server's bonds, and until the BTC and LTC syncs finish it does not have their balances.
-  Otherwise deleting, resetting and switching go ahead on a confirm that says "This deletes this
-  computer's trading data: order history and the BTC and LTC wallets' history."; for each coin with
-  a remainder too small to send, the confirm also has a line saying only the old trading wallet's
-  seed recovers it.
+  found the server's bonds, and until the syncs of the BTC and LTC wallets it created finish it does
+  not have their balances. Known limit: a BTC or LTC sync that never finishes keeps deleting and
+  switching refused. Otherwise deleting, resetting and switching go ahead on a confirm that says
+  "This deletes this computer's trading data: order history and the BTC and LTC wallets' history.";
+  for each coin with a remainder too small to send, the confirm also has a line saying only the old
+  trading wallet's seed recovers it.
 - **Bond renewal.** Skarb has a control that turns bond renewal off, setting the target tier to
   0 ([`client/core/bond.go:1137`][dex:client/core/bond.go:1137]); core then posts no new bond,
   and the ones posted refund after their lock times, on the same conditions.
@@ -515,21 +517,23 @@ no pass condition. Closing a wallet right after its sync was slow in step 5's me
 ## Step 7. Restore from the trading wallet's seed, `skarb-wallet`, with a `client/core` fix here
 
 Item 14's restore case, against simnet harnesses: this repository's VAR, BTC, LTC and `dcrdex`
-harnesses. A Skarb profile trades, holds a bond the server still reports and BTC and LTC
-balances, and is then closed and restored from the trading wallet's seed into a fresh profile. A
-fresh profile has no DEX account, so the server's bonds are found by account discovery
-(`DiscoverAccount`), not by `Login`. Each time trading is turned on, a restore included, Skarb
-runs `InitializeClient` and `Login`, hands the VAR trading wallet to step 3's type and creates
-it in core, creates the BTC and LTC wallets, syncs all three, and only then runs discovery: core
-needs a connected wallet for a bond's coin, and the bond keys `Login` derives. Discovery runs on
-every turn-on because Skarb cannot tell whether a seed already had a DEX account. A wallet that
-does not hold the bond's transaction walks back from its tip until a day before a bond with
-core's default lock time was posted, about 61 days before the lock time on mainnet (DEX
+harnesses. A Skarb profile trades, holds a bond the server still reports and BTC and LTC balances,
+and is then closed and restored from the trading wallet's seed into a fresh profile. A fresh profile
+has no DEX account, so the server's bonds are found by account discovery (`DiscoverAccount`), not by
+`Login`. Each time trading is turned on, a restore included, Skarb runs `InitializeClient` and
+`Login`, hands the VAR trading wallet to step 3's type and creates it in core, creates the native
+wallets of only the coins the network's VARDEX server lists (BTC, LTC or both), syncs them and the
+VAR wallet, and only then runs discovery: core needs a connected wallet for a bond's coin, and the
+bond keys `Login` derives. So a server with VAR/BTC alone needs no LTC sync, and turn-on finishes on
+testnet although LTC does not sync on testnet4 (step 5's known limit). Discovery runs on every
+turn-on because Skarb cannot tell whether a seed already had a DEX account. A wallet that does not
+hold the bond's transaction walks back from its tip until a day before a bond with core's default
+lock time was posted, about 61 days before the lock time on mainnet (DEX
 [`client/core/core.go:6710-6713`][dex:client/core/core.go:6710-6713]). Until discovery returns,
-Skarb shows a restoring state, not a frozen window. **Known limit:** discovery waits for the
-three syncs, so a stalled BTC or LTC sync holds it back, and a bond whose last report by the server
-passes meanwhile is lost, as one in its last ~30 days is (step 5's user-facing text); the turn-on
-progress shows the BTC and LTC wallets' sync progress, so a stalled one shows.
+Skarb shows a restoring state, not a frozen window. **Known limit:** discovery waits for the syncs,
+so a stalled BTC or LTC sync holds it back, and a bond whose last report by the server passes
+meanwhile is lost, as one in its last ~30 days is (step 5's user-facing text); the turn-on progress
+shows each of those wallets' sync progress, so a stalled one shows.
 
 On a fresh profile, core's discovery keeps none of the on-chain bonds the server reports: `findBond`
 saves each to the DB before the restored account is there, fails and drops it (DEX

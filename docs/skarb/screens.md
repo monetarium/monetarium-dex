@@ -37,8 +37,8 @@ Skarb's sidebar has Overview, then the wallet list; a selected wallet expands in
 [`ui/page/wallet/single_wallet_main_page.go:85-108`][skarb:ui/page/wallet/single_wallet_main_page.go:85-108]).
 Once trading is on and its turn-on progress is done (step 1), the sidebar gets a "Trading" group
 between Overview and the wallet list: Markets (the market stats, the order book and the order form,
-steps 4-6), Orders (step 7), BTC, LTC (step 3) and Bond (step 2). Before that, and with trading off,
-the group is absent.
+steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin the server lists) and Bond (step
+2). Before that, and with trading off, the group is absent.
 
 ## Step 1. Turning trading on, the Trading group and the badge
 
@@ -52,13 +52,13 @@ the group is absent.
   checks below; a network with no VARDEX server: "Trading is not available on [network].", and there
   is no Trading group (plan.md step 5). With no startup passphrase set, the dialog says one is
   required and opens app settings' startup passphrase, as plan.md step 5 requires.
-- **Progress.** After the confirm, until `Login` has returned, the three wallets are created and
-  synced and discovery has returned (plan.md step 7), the wallet's Trading section shows the stage
-  in place of "Reset trading data": logging in to VARDEX, the BTC and LTC wallets' sync progress,
-  then "Restoring VARDEX account" (plan.md step 7's account discovery: the VARDEX account, not a
-  wallet's Account). The Trading group appears once it is done. Trading counts as on once
-  `InitializeClient` has returned, and a turn-on cut short after that resumes at the next start from
-  the stage reached.
+- **Progress.** After the confirm, until `Login` has returned, the VAR wallet and the native wallets
+  of the coins the server lists are created and synced and discovery has returned (plan.md step 7),
+  the wallet's Trading section shows the stage in place of "Reset trading data": logging in to
+  VARDEX, the sync progress of each of those BTC and LTC wallets, then "Restoring VARDEX account"
+  (plan.md step 7's account discovery: the VARDEX account, not a wallet's Account). The Trading
+  group appears once it is done. Trading counts as on once `InitializeClient` has returned, and a
+  turn-on cut short after that resumes at the next start from the stage reached.
 - **Badge.** A "Trading" badge next to the trading wallet's name in its sidebar entry (the caption
   row, SKARB [`ui/page/root/home_page.go:659`][skarb:ui/page/root/home_page.go:659]) and next to the
   wallet selector in the top bar
@@ -103,7 +103,8 @@ shows the new wallet's turn-on dialog.
 
 **Needs** step 3 for a BTC or LTC bond.
 
-- **Bond coin.** VAR, BTC or LTC, with the amount the server sets for each (`Exchange.BondAssets`,
+- **Bond coin.** Each coin, among VAR and the coins of the server's markets, that the server sets a
+  bond amount for, with that amount (`Exchange.BondAssets`,
   DEX [`client/core/types.go:710`][dex:client/core/types.go:710]; VARDEX's values are in plan.md,
   "Lot and bond") and the balance it needs: twice the amount plus core's fee buffer, since core
   holds back funds for the renewal bond (`BondsFeeBuffer`,
@@ -184,8 +185,8 @@ shows the new wallet's turn-on dialog.
 
 **Tests:**
 
-- **`TestBondChoices`.** For fixed bond assets and fee buffers, the three choices show each amount
-  and the balance each needs.
+- **`TestBondChoices`.** For fixed bond assets and fee buffers, the choices show each amount and the
+  balance each needs.
 - **`TestSuspendedView`.** At a bonded tier of 1 with 1 penalty the suspended view shows, naming 1
   penalty and one bond's amount; with 0 penalties it does not.
 - **`TestExtraBondForm`.** The control's form sets `PenaltyComps` to the penalties and
