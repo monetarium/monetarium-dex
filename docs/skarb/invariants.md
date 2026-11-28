@@ -194,10 +194,13 @@ Moved here from the PoC file; the number is kept.
   while a swap is in flight or a bond is in its last ~30 days. There is no database export. Skarb
   states this limit in its user-facing text, and a deletion, reset or switch with no active match,
   no unrefunded bond and no BTC or LTC balance that one send can move out, by plan.md step 5's rule,
-  goes ahead only after a warning. Also accepted: if the server goes away while an order is booked,
-  the account cannot be disabled and the order cannot be canceled, so the bond stays locked until
-  the server returns. Also accepted: a bond broadcast but not yet stored by the server is lost on a
-  restore from the seed. Also accepted: after a seed restore into a fresh profile, core does not
+  goes ahead only after a confirm that says it deletes this computer's trading data, with a line for
+  each BTC or LTC remainder too small to send. Also accepted: if the server goes away while an order
+  is booked, the account cannot be disabled and the order cannot be canceled, so the bond stays
+  locked until the server returns. Also accepted: a bond broadcast but not yet stored by the server
+  is lost on a restore from the seed. Also accepted: discovery after a restore waits for the BTC and
+  LTC syncs, so a stalled sync can hold it until the server no longer reports a bond, which is then
+  lost (plan.md step 7). Also accepted: after a seed restore into a fresh profile, core does not
   refund the bond of an account the server has suspended, since discovery skips that account's key
   and its bonds with it.
 - **Exposed by:**
