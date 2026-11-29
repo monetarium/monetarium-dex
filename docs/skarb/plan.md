@@ -39,8 +39,9 @@ The port into wallet main, with related wallet fixes, is merged at WAL: wallet P
 PRs #34-#37, #39, #40 and #47-#52, with #54 (a test fix) and #56 (a vspd client bump), and the
 follow-up fixes, PRs #64-#71, #78, #81, #83 and #84. The copy's change for duplicate
 transaction messages is dropped, and wallet main still disconnects a peer for an unrequested transaction
-(WAL [`p2p/peering.go:1255-1259`][wallet:p2p/peering.go:1255-1259]): the disconnect it worked
-around came from the protocol version that wallet PR #24, in `v1.3.14`, moves to 13.
+(WAL [`p2p/peering.go:1255-1259`][wallet:p2p/peering.go:1255-1259]): the dropped change
+tolerated the same transaction arriving twice, and wallet PR #24, in `v1.3.14`, fixed a
+different cause of the same disconnect.
 What remains is the release:
 
 - A release candidate, built by hand with no tag: a wallet main commit at or past WAL, taken
