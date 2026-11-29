@@ -248,11 +248,104 @@ Over DCRDEX's native SPV wallets in core (plan.md step 5). Each page has:
   ([`client/webserver/site/src/js/wallets.ts:1581`][dex:client/webserver/site/src/js/wallets.ts:1581]).
   CP divides by the rate instead (CP
   [`ui/page/dcrdex/market.go:671-672`][cp:ui/page/dcrdex/market.go:671-672]), a third fix.
-- **No USD value**, proposed for the first release, not decided. Core starts with no fiat rate
-  sources (plan.md step 5's second core fix), so it fetches no rate.
+- **USD value.** A small grey "≈ $…" under the price: the price in the quote coin times that coin's
+  USD rate from Skarb's rate source (below). "≈ $—" while there is no price or no rate, or the rate
+  is older than 2 hours by the ticker's own fetch time (not the source's `LastUpdate`, which every
+  refresh moves). With "Show USD value" off, or on testnet or simnet, nothing is drawn. Step 6 shows
+  a "≈ $…" of its own at "You give" and "You get".
+- **Skarb's rate source.** Cryptopower's `libwallet/ext` and its hourly refresh loop (CP
+  [`libwallet/assets_manager.go:283-318`][cp:libwallet/assets_manager.go:283-318]) come back in
+  place of Skarb's stub (SKARB
+  [`libwallet/phase1_stubs.go:15-34`][skarb:libwallet/phase1_stubs.go:15-34]) with Coinpaprika only;
+  `ext` fetches only in the loop's refresh and in a `GetTicker` with `cacheOnly` false (CP
+  [`libwallet/ext/rate_source.go:406-418`][cp:libwallet/ext/rate_source.go:406-418]); the trading
+  screens pass true. The loop runs only while trading is on and only on mainnet: from the end of
+  turn-on progress (step 1), and at start when trading is on. A user who never trades sends no rate
+  request. The trading screens read its cache, as CP's market page did (CP
+  [`ui/page/dcrdex/market.go:724`][cp:ui/page/dcrdex/market.go:724]). Core keeps starting with no
+  fiat rate sources (plan.md step 5's second core fix): core runs only once trading is on, and a
+  second source would show other figures and make a request no switch stops. Against CP's `ext`:
+  - no fallback to the other sources, `none` included (CP
+    [`libwallet/ext/rate_source.go:453-476`][cp:libwallet/ext/rate_source.go:453-476],
+    [`:696-706`][cp:libwallet/ext/rate_source.go:696-706]): in CP the fallback ends on `none`, which
+    never fails and leaves the source "none" for the session
+    ([`:468`][cp:libwallet/ext/rate_source.go:468], [`:342`][cp:libwallet/ext/rate_source.go:342],
+    [`:644`][cp:libwallet/ext/rate_source.go:644]), so the stored switch to "none"
+    ([`libwallet/assets_manager.go:274-279`][cp:libwallet/assets_manager.go:274-279]) is never
+    reached. Without the fallback, every Coinpaprika failure reaches it
+    ([`libwallet/ext/rate_source.go:477-479`][cp:libwallet/ext/rate_source.go:477-479]); Skarb
+    passes no such callback, so there is no switch to "none" and no message. The next hourly refresh
+    tries Coinpaprika again.
+  - A rate kept after a failed refresh
+    ([`libwallet/ext/rate_source.go:378-380`][cp:libwallet/ext/rate_source.go:378-380],
+    [`:414-421`][cp:libwallet/ext/rate_source.go:414-421]) shows for up to 2 hours.
+  - Coinpaprika's tickers are matched by id, `btc-bitcoin` and `ltc-litecoin`, not by symbol
+    ([`:531-550`][cp:libwallet/ext/rate_source.go:531-550]): a second "LTC" entry,
+    `ltc-litecoin-token`, comes later in Coinpaprika's list and wins today. The ids are one table, a
+    coin a row. VAR has no row: Skarb's VAR wallet has the asset type `DCR` with the market
+    `DCR-USDT` (SKARB [`libwallet/utils/config.go:45`][skarb:libwallet/utils/config.go:45],
+    [`ui/values/arrays.go:16-20`][skarb:ui/values/arrays.go:16-20]), Decred's price, and a VAR rate
+    would need a source of its own.
+  - The rate choice Skarb's quick setup stores, "Binance"
+    ([`ui/page/start_page.go:901`][skarb:ui/page/start_page.go:901]), is not read: the refresh loop
+    starts `ext` on Coinpaprika whatever is stored, where CP's passes the stored choice in (CP
+    [`libwallet/assets_manager.go:287-290`][cp:libwallet/assets_manager.go:287-290]).
+- **Skarb's own USD spots: no USD, off at `ExchangeRateFetchingEnabled`.** The wallet list's total,
+  the wallet page's balance and the send form ask the rate source for any coin, BTC and LTC included
+  ([`ui/page/root/wallet_selector_page.go:141-152`][skarb:ui/page/root/wallet_selector_page.go:141-152],
+  [`ui/page/wallet/single_wallet_main_page.go:386`][skarb:ui/page/wallet/single_wallet_main_page.go:386],
+  [`ui/page/send/page.go:633`][skarb:ui/page/send/page.go:633]), each behind
+  `ExchangeRateFetchingEnabled`
+  ([`libwallet/assets_config.go:175-181`][skarb:libwallet/assets_config.go:175-181];
+  [`ui/page/root/wallet_list.go:298`][skarb:ui/page/root/wallet_list.go:298],
+  [`ui/page/root/wallet_selector_page.go:406`][skarb:ui/page/root/wallet_selector_page.go:406],
+  [`ui/page/wallet/single_wallet_main_page.go:366`][skarb:ui/page/wallet/single_wallet_main_page.go:366],
+  [`ui/page/send/page.go:575-577`][skarb:ui/page/send/page.go:575-577]), which is true once quick
+  setup has stored "Binance". It returns false whatever is stored, and the spots' code stays, so USD
+  on balances can come later through that one gate. False hides their USD, and the wallet list's
+  line under each coin's balance, which reads "$ --" today when it is false
+  ([`ui/page/root/wallet_selector_page.go:404-409`][skarb:ui/page/root/wallet_selector_page.go:404-409],
+  [`ui/page/components/coinformat.go:106-108`][skarb:ui/page/components/coinformat.go:106-108]), is
+  not drawn, off at the same gate. The trading screens and the refresh loop read "Show USD value"
+  instead.
+- **Network Privacy.** App settings' hidden section
+  ([`ui/page/settings/app_settings_page.go:217-228`][skarb:ui/page/settings/app_settings_page.go:217-228],
+  [`:348-383`][skarb:ui/page/settings/app_settings_page.go:348-383]) returns with one new row, "Show
+  USD value", on by default and read from its own stored value only: the Coinpaprika request; off,
+  the loop makes none. The section's other rows (the rate choice, Governance API, Exchange API, Fee
+  Rate API, VSP API, Update API) and the privacy master switch stay hidden: a switch appears only
+  with the request it stops, and not every request gets one.
+- **External fee rate estimates stay on, with no row.** DEX's `apifeefallback` option, on by default
+  for the BTC and LTC SPV wallets (DEX
+  [`client/asset/btc/btc.go:222-231`][dex:client/asset/btc/btc.go:222-231],
+  [`:194`][dex:client/asset/btc/btc.go:194], [`:276`][dex:client/asset/btc/btc.go:276],
+  [`client/asset/ltc/ltc.go:68`][dex:client/asset/ltc/ltc.go:68],
+  [`client/core/core.go:2983-2998`][dex:client/core/core.go:2983-2998]), asks mempool.space for BTC
+  ([`client/asset/btc/btc.go:1960-1967`][dex:client/asset/btc/btc.go:1960-1967]) and blockcypher.com
+  on mainnet and simnet or bitcore.io on testnet for LTC
+  ([`client/asset/ltc/ltc.go:264-280`][dex:client/asset/ltc/ltc.go:264-280]). Skarb never turns it
+  off: off, a bond refund takes the fallback fee every time
+  ([`client/asset/btc/btc.go:5342`][dex:client/asset/btc/btc.go:5342]), and a refund and the split
+  funding transaction take it when neither the book nor the server gives a rate
+  ([`client/core/trade.go:3277-3281`][dex:client/core/trade.go:3277-3281],
+  [`client/core/core.go:5327-5378`][dex:client/core/core.go:5327-5378],
+  [`client/asset/btc/btc.go:4296-4297`][dex:client/asset/btc/btc.go:4296-4297],
+  [`:2519-2524`][dex:client/asset/btc/btc.go:2519-2524]). The fallback is 100 sat/vB for BTC and LTC
+  alike, since LTC's SPV wallet takes BTC's options and defaults
+  ([`:53`][dex:client/asset/btc/btc.go:53], [`:242`][dex:client/asset/btc/btc.go:242],
+  [`:465-467`][dex:client/asset/btc/btc.go:465-467]).
 
 **Tests:**
 
+- **`TestUSDValue`.** At 0.00002000 BTC per VAR and a BTC rate of $60 000, the figure is $1.20; with
+  no rate, no price, or a rate 2 hours and 1 second old, "≈ $—"; with "Show USD value" off, or on
+  testnet, nothing.
+- **`TestRateSourceOff`.** With "Show USD value" off at start or turned off while the loop runs,
+  with trading off, or on testnet or simnet, the refresh loop makes no request. With it on, privacy
+  off and "Binance" stored, `ExchangeRateFetchingEnabled` is false.
+- **`TestCoinpaprikaIDs`.** On a fixed Coinpaprika reply with `ltc-litecoin` and a later
+  `ltc-litecoin-token` at another price, LTC's rate is `ltc-litecoin`'s, and `GetTicker(DCR-USDT)`
+  returns nil after two refreshes on that reply.
 - **`TestSpotStats`.** For a spot at 0.00002100 BTC per VAR with `Change24` 0.05 and a 24h volume
   of 1 000 VAR: the change is +0.00000100 BTC, the percent +5.00%, the quote volume 0.021 BTC. With
   `Change24` −0.2 at the same rate: −0.00000525 BTC and −20.00%. CP's formulas fail each.
@@ -323,9 +416,12 @@ step 1's refusal names a screen that is not there.
 - **What you give and get**, each in its coin: a limit order's at its price rounded down to the rate
   step; a market order's at the book's prices for N lots, marked as an estimate; with the swap and
   redeem fee estimates (`PreOrder`, [`client/core/core.go:5669`][dex:client/core/core.go:5669]).
-- **Confirm.** A dialog repeats what you give and get and the fees (for a market buy, the quantity
-  passed to `Trade` is the one the dialog showed, not recomputed from the book), and asks for the
-  startup passphrase, passed to `Trade`
+  Next to each of the two amounts, for buy and sell, limit and market, step 4's "≈ $…": a BTC or
+  LTC amount times that coin's USD rate, a VAR amount times the order's price (for a market order,
+  the estimate's) and the quote coin's USD rate. The fees get none.
+- **Confirm.** A dialog repeats what you give and get with their "≈ $…" and the fees (for a market
+  buy, the quantity passed to `Trade` is the one the dialog showed, not recomputed from the book),
+  and asks for the startup passphrase, passed to `Trade`
   ([`client/core/core.go:5868`][dex:client/core/core.go:5868]). An empty password works only while
   both wallets are unlocked ([`:5954-5958`][dex:client/core/core.go:5954-5958],
   [`:2198-2201`][dex:client/core/core.go:2198-2201]), and Skarb's lock after a send locks the
@@ -441,10 +537,10 @@ off and the extra bond take none. The startup passphrase's field is labelled "St
 - **A one-off extra bond (`PostBond`):** dropped for penalty compensation, step 2.
 - **CP's full order book view:** it was never built (CP
   [`ui/page/dcrdex/market.go:1621-1623`][cp:ui/page/dcrdex/market.go:1621-1623]); dropped.
-- **USD values:** proposed for the first release, not decided: none. Markets, the BTC and LTC pages
-  and the wallet header show coin amounts only; the wallet header stays as Skarb has it, VAR, then a
-  line per SKA. Skarb's own rate source is a stub (SKARB
-  [`libwallet/phase1_stubs.go:15-34`][skarb:libwallet/phase1_stubs.go:15-34]).
+- **USD values:** only on Markets (step 4) and at "You give" and "You get" on the order form and its
+  confirmation (step 6). Balances stay in coins: the wallet header stays as Skarb has it, VAR, then
+  a line per SKA, and the BTC and LTC pages (step 3) show their own coin. No cross-coin total, and
+  no USD on bonds, fees, sends or History: Skarb's own USD spots stay off (step 4).
 
 ## Order and dependencies
 
@@ -458,7 +554,8 @@ off and the extra bond take none. The startup passphrase's field is labelled "St
 Besides step 2's own list, read from code at the versions above, not run: CP's three markets errors
 and its market-buy quantity; an order the server removed while Skarb was offline showing as revoked
 after a restart; core's refusal of an order with an empty password once Skarb has locked the trading
-account.
+account; step 4's rate source and fee facts, except the order of Coinpaprika's two "LTC" entries,
+fetched on 2026-11-29.
 
 [cp:ui/page/dcrdex/dex_onboarding_page.go:765]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/ui/page/dcrdex/dex_onboarding_page.go#L765
 [cp:ui/page/dcrdex/market.go:1150-1178]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/ui/page/dcrdex/market.go#L1150-L1178
@@ -551,3 +648,47 @@ account.
 [dex:server/market/market.go:2211-2214]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/market/market.go#L2211-L2214
 [dex:client/core/core.go:8633-8639]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L8633-L8639
 [dex:client/core/helpers.go:305-312]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/helpers.go#L305-L312
+[cp:libwallet/assets_manager.go:274-279]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/assets_manager.go#L274-L279
+[cp:libwallet/ext/rate_source.go:414-421]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L414-L421
+[cp:libwallet/ext/rate_source.go:453-476]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L453-L476
+[cp:libwallet/ext/rate_source.go:531-550]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L531-L550
+[cp:ui/page/dcrdex/market.go:724]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/ui/page/dcrdex/market.go#L724
+[dex:client/asset/btc/btc.go:194]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L194
+[dex:client/asset/btc/btc.go:1960-1967]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L1960-L1967
+[dex:client/asset/btc/btc.go:222-231]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L222-L231
+[dex:client/asset/btc/btc.go:276]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L276
+[dex:client/asset/btc/btc.go:53]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L53
+[dex:client/asset/ltc/ltc.go:264-280]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/ltc/ltc.go#L264-L280
+[dex:client/asset/ltc/ltc.go:68]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/ltc/ltc.go#L68
+[dex:client/core/core.go:2983-2998]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L2983-L2998
+[skarb:libwallet/utils/config.go:45]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/libwallet/utils/config.go#L45
+[skarb:ui/page/root/wallet_selector_page.go:141-152]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/root/wallet_selector_page.go#L141-L152
+[skarb:ui/page/send/page.go:575-577]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/send/page.go#L575-L577
+[skarb:ui/page/settings/app_settings_page.go:217-228]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/settings/app_settings_page.go#L217-L228
+[skarb:ui/page/settings/app_settings_page.go:348-383]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/settings/app_settings_page.go#L348-L383
+[skarb:ui/page/start_page.go:901]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/start_page.go#L901
+[skarb:ui/page/wallet/single_wallet_main_page.go:386]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/wallet/single_wallet_main_page.go#L386
+[skarb:ui/values/arrays.go:16-20]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/values/arrays.go#L16-L20
+[skarb:libwallet/assets_config.go:175-181]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/libwallet/assets_config.go#L175-L181
+[skarb:ui/page/root/wallet_list.go:298]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/root/wallet_list.go#L298
+[skarb:ui/page/root/wallet_selector_page.go:406]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/root/wallet_selector_page.go#L406
+[skarb:ui/page/send/page.go:633]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/send/page.go#L633
+[skarb:ui/page/wallet/single_wallet_main_page.go:366]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/wallet/single_wallet_main_page.go#L366
+[dex:client/asset/btc/btc.go:242]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L242
+[dex:client/asset/btc/btc.go:4296-4297]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L4296-L4297
+[dex:client/asset/btc/btc.go:465-467]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L465-L467
+[dex:client/asset/btc/btc.go:5342]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L5342
+[skarb:ui/page/components/coinformat.go:106-108]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/components/coinformat.go#L106-L108
+[skarb:ui/page/root/wallet_selector_page.go:404-409]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/root/wallet_selector_page.go#L404-L409
+[cp:libwallet/assets_manager.go:283-318]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/assets_manager.go#L283-L318
+[cp:libwallet/assets_manager.go:287-290]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/assets_manager.go#L287-L290
+[cp:libwallet/ext/rate_source.go:342]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L342
+[cp:libwallet/ext/rate_source.go:378-380]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L378-L380
+[cp:libwallet/ext/rate_source.go:468]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L468
+[cp:libwallet/ext/rate_source.go:644]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L644
+[cp:libwallet/ext/rate_source.go:696-706]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L696-L706
+[dex:client/asset/btc/btc.go:2519-2524]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L2519-L2524
+[dex:client/core/core.go:5327-5378]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L5327-L5378
+[dex:client/core/trade.go:3277-3281]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/trade.go#L3277-L3281
+[cp:libwallet/ext/rate_source.go:406-418]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L406-L418
+[cp:libwallet/ext/rate_source.go:477-479]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L477-L479
