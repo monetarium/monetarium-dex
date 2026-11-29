@@ -348,19 +348,23 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   the wallet restarts: neutrino, in `dcrlabs/ltcwallet`'s copy, reports a peer's end from its own
   goroutine, so a peer that dies right after the handshake can be torn down before it is registered;
   `handleNewPeerMsg` then registers it and makes it the sync peer, which is never cleared, and
-  `startSync` returns early from then on, so no headers are requested whatever peers connect (read
-  in the code and seen in the runs). A guard in `handleNewPeerMsg` that skips a peer already
-  disconnected would stop the stall but not the drops; it is not taken: it needs a fork or a replace
-  of that dependency. The seven peers DCRDEX hardcodes for testnet4 are unreachable (DEX
-  [`client/asset/ltc/spv.go:61-70`][dex:client/asset/ltc/spv.go:61-70]), which is not a cause, since
-  DNS seeding gives reachable peers. The testnet trial runs VAR/BTC only (proposed, not decided);
-  BTC syncs on testnet3.
+  `startSync` returns early from then on, so, while the wallet is behind, no headers are requested
+  whatever peers connect (read in the code and seen in the runs). A guard in `handleNewPeerMsg` that
+  skips a peer already disconnected would stop the stall but not the drops; it is not taken: it
+  needs a fork or a replace of that dependency. The seven peers DCRDEX hardcodes for testnet4 are
+  unreachable (DEX [`client/asset/ltc/spv.go:61-70`][dex:client/asset/ltc/spv.go:61-70]), which is
+  not a cause, since DNS seeding gives reachable peers. The testnet trial runs VAR/BTC only
+  (proposed, not decided); BTC syncs on testnet3.
 - **Known limit: a stalled BTC sync.** The native BTC wallet uses `lightninglabs/neutrino`, whose
   `handleNewPeerMsg`, `startSync` and per-peer done handler are the same, so a peer that dies right
-  after the handshake can stall that wallet's sync until Skarb restarts (read in the code, not seen
-  on BTC). This plan's tests run on simnet, apart from the quit-time measurement after step 6, on
-  mainnet, and the testnet run in step 1 carries no DEX code, so none of them is affected but that
-  measurement, which a BTC or LTC stall can delay until a restart.
+  after the handshake can stall that wallet's sync while it is behind (a first sync or a catch-up
+  after Skarb was off), until Skarb restarts; once it is current, other peers are still asked for
+  headers (read in the code, not seen on BTC). It is fixed on neutrino's master (`8334ad3`) and in
+  no release yet: before the Skarb release that offers trading, check for a neutrino release that
+  contains it, and bump this repository's pin to it if there is one ("Order and dependencies"). This
+  plan's tests run on simnet, apart from the quit-time measurement after step 6, on mainnet, and the
+  testnet run in step 1 carries no DEX code, so none of them is affected but that measurement, which
+  a BTC or LTC stall can delay until a restart.
 
 **Tests**, in `skarb-wallet`, those that trade against this repository's VAR, BTC, LTC and
 `dcrdex` simnet harnesses:
@@ -629,7 +633,10 @@ pass in each run.
 - **Handled outside this plan:** who cuts step 1's wallet tag and arranging the Skarb
   developer's testnet run, with the wallet release work; the Skarb maintainer's review of steps
   2, 5, 6 and 7 and the Skarb releases, agreed with the client at the first Skarb PR.
-- **The Skarb release that offers trading** needs steps 5-7.
+- **The Skarb release that offers trading** needs steps 5-7, plus a check for a neutrino release
+  containing `8334ad3` (step 5's BTC known limit); if one exists, the bump lands first: its own PR
+  with tests, moving this repository's pin ([`go.mod:58`][dex:go.mod:58]; it may need a btcwallet
+  bump), which Skarb follows by its next pin of this repository.
 - **Proposed, not decided:** a VARDEX testnet server with VAR/BTC only before the mainnet release,
   with no VAR/LTC on testnet (step 5's known limit).
 
@@ -702,3 +709,4 @@ pass in each run.
 [dex:client/asset/mon/hostwallet.go:31-39]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/mon/hostwallet.go#L31-L39
 [dex:dex/asset.go:27-60]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/dex/asset.go#L27-L60
 [dex:dex/asset.go:62-80]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/dex/asset.go#L62-L80
+[dex:go.mod:58]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/go.mod#L58
