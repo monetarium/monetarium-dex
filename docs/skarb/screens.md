@@ -49,9 +49,10 @@ steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin the server l
   of the confirm button: a wallet with no stored mnemonic or a watch-only one; core already
   initialized, which offers "Reset trading data" in the refusal itself; that reset runs only after
   core's `Login` returns without error, a failed one refusing it with the error, then runs the
-  checks below; a network with no VARDEX server: "Trading is not available on [network].", and there
-  is no Trading group (plan.md step 5). With no startup passphrase set, the dialog says one is
-  required and opens app settings' startup passphrase, as plan.md step 5 requires.
+  checks below; during turn-on progress the wait line (below) shows in its place, before any
+  passphrase or login; a network with no VARDEX server: "Trading is not available on [network].",
+  and there is no Trading group (plan.md step 5). With no startup passphrase set, the dialog says
+  one is required and opens app settings' startup passphrase, as plan.md step 5 requires.
 - **Progress.** After the confirm, until `Login` has returned, the VAR wallet and the native wallets
   of the coins the server lists are created and synced and discovery has returned (plan.md step 7),
   the wallet's Trading section shows the stage in place of "Reset trading data": logging in to
@@ -72,14 +73,14 @@ steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin the server l
   screen that holds it: an active match, wait for it to finish (Orders); a bond, turn renewal off
   and its refund date and, when Skarb has not reached the server since it started, disable the
   account (Bond); a BTC or LTC balance, send it out (that coin's page). From turn-on until its
-  progress is done, removing and switching are refused with "Wait for turning trading on to finish."
-  (plan.md step 5). Without a blocker, each asks to confirm with "This deletes this computer's
-  trading data: order history and the BTC and LTC wallets' history.", then goes ahead; for each coin
-  with a remainder too small to send, the confirm also has "[amount] [coin] remains and is too small
-  to send. Only the trading wallet's seed, in Skarb, recovers it." A confirmed reset turns trading
-  off: the Trading group and the badge go. A switch checks the new wallet's turn-on refusals (no
-  stored mnemonic, watch-only) first, then the blockers, then asks to confirm; only then does it
-  reset and open the new wallet's turn-on dialog.
+  progress is done, removing, resetting and switching are refused with "Wait for turning trading on
+  to finish." (plan.md step 5). Without a blocker, each asks to confirm with "This deletes this
+  computer's trading data: order history and the BTC and LTC wallets' history.", then goes ahead;
+  for each coin with a remainder too small to send, the confirm also has "[amount] [coin] remains
+  and is too small to send. Only the trading wallet's seed, in Skarb, recovers it." A confirmed
+  reset turns trading off: the Trading group and the badge go. A switch checks the new wallet's
+  turn-on refusals (no stored mnemonic, watch-only) first, then the blockers, then asks to confirm;
+  only then does it reset and open the new wallet's turn-on dialog.
 
 **Tests:**
 
@@ -88,7 +89,7 @@ steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin the server l
   the refusal has one line for each, naming its way out, its screen and, for a bond, its refund
   date. With none, the confirm has only the trading-data line; with only a BTC balance for which
   that estimate returns its dust error, it also has the dust line, naming that remainder in BTC.
-  Before discovery has returned, removing and switching are refused with the wait line.
+  Before discovery has returned, removing, resetting and switching are refused with the wait line.
 - **`TestTurnOnStage`.** With `InitializeClient` not yet returned, trading is off; with it returned,
   then logged in, the listed coins' wallets created, those wallets synced, and discovery returned,
   the next start resumes at logging in, wallet creation, sync, discovery, and the Trading group
@@ -512,7 +513,7 @@ shows.
 | Step 5 | A send refused because an order locked a picked coin | Send confirm dialog ([`ui/page/send/send_confirm_modal.go:100`][skarb:ui/page/send/send_confirm_modal.go:100]) |
 | Step 5 | A send from the trading account whose amount and fee together exceed core's available VAR is refused, naming the available amount; with renewal on, VAR the configured bond asset and no bond reserve reported yet, any send from it is refused, naming that | Send confirm dialog |
 | Step 5 | A ticket purchase from the trading account is refused | Manual purchase dialog ([`ui/page/staking/manual_purchase_modal.go:69`][skarb:ui/page/staking/manual_purchase_modal.go:69]); the ticket buyer's account choice ([`ui/page/staking/stake_modal.go:197`][skarb:ui/page/staking/stake_modal.go:197]) |
-| Step 5 | Delete, reset and switch: the refusal with each blocker's way out; the wait line during turn-on (delete and switch); the trading-data line and the dust line | Remove wallet dialog; the Trading section's reset and switch (step 1) |
+| Step 5 | Delete, reset and switch: the refusal with each blocker's way out; the wait line during turn-on (delete, reset and switch); the trading-data line and the dust line | Remove wallet dialog; the Trading section's reset and switch (step 1) |
 | Step 5 | Bond renewal off and what follows | Bond (step 2) |
 | Step 5 | Disable the account, when Skarb has not reached the server | Bond (step 2), named by the refusal |
 | Step 6 | Quit with an active match: which swap, until when | plan.md step 6's own warning window, with the redeem deadline step 7 shows; while the user's swap or redeem is due, also that quitting can fail the match and draw a strike |

@@ -39,8 +39,9 @@ The port into wallet main, with related wallet fixes, is merged at WAL: wallet P
 PRs #34-#37, #39, #40 and #47-#52, with #54 (a test fix) and #56 (a vspd client bump), and the
 follow-up fixes, PRs #64-#71, #78, #81, #83 and #84. The copy's change for duplicate
 transaction messages is dropped, and wallet main still disconnects a peer for an unrequested transaction
-(WAL [`p2p/peering.go:1255-1259`][wallet:p2p/peering.go:1255-1259]): the disconnect it worked
-around came from the protocol version that wallet PR #24, in `v1.3.14`, moves to 13.
+(WAL [`p2p/peering.go:1255-1259`][wallet:p2p/peering.go:1255-1259]): the dropped change
+tolerated the same transaction arriving twice, and wallet PR #24, in `v1.3.14`, fixed a
+different cause of the same disconnect.
 What remains is the release:
 
 - A release candidate, built by hand with no tag: a wallet main commit at or past WAL, taken
@@ -184,14 +185,14 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   Skarb's lock after a send locks every account, the trading account included, and core unlocks it
   again before each swap, redeem and refund
   ([`client/core/wallet.go:151`][dex:client/core/wallet.go:151]). Turning trading on is refused
-  while core is initialized, and the refusal offers resetting the trading data as its way out: the
-  reset runs only after core's `Login` returns without error, a failed one refusing it with the
-  error, and then runs its own checks below (accepted limit: a startup passphrase that no longer
-  opens core's database leaves trading on that network stuck, since a reset with no login would
-  skip the bond check); otherwise Skarb calls `InitializeClient` with the
-  seed derived below (DEX [`client/core/core.go:4442`][dex:client/core/core.go:4442]). The call is
-  the same for a new wallet and a restored one, so a restore into a fresh profile starts DEX init
-  the same way.
+  while core is initialized, and the refusal offers resetting the trading data as its way out:
+  during turn-on progress the reset is refused with the wait line first (below); otherwise it runs
+  only after core's `Login` returns without error, a failed one refusing it with the error, and then
+  runs its own checks below (accepted limit: a startup passphrase that no longer opens core's
+  database leaves trading on that network stuck, since a reset with no login would skip the bond
+  check); otherwise Skarb calls `InitializeClient` with the seed derived below (DEX
+  [`client/core/core.go:4442`][dex:client/core/core.go:4442]). The call is the same for a new wallet
+  and a restored one, so a restore into a fresh profile starts DEX init the same way.
 - **The DEX app seed.** A 15-word DEX mnemonic (DEX
   [`client/mnemonic/seed.go:94`][dex:client/mnemonic/seed.go:94]):
   - its 18 bytes of entropy are the first 18 bytes of HMAC-SHA256, keyed with the ASCII string
@@ -311,10 +312,13 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   ([`client/core/account.go:69-78`][dex:client/core/account.go:69-78]); core then refunds its bonds
   after their lock times without the server
   ([`client/core/bond.go:724-743`][dex:client/core/bond.go:724-743]). A BTC or LTC balance: send it
-  out. From turn-on until discovery returns (step 7), deleting and switching are also refused (the
-  reset is not offered then), with "Wait for turning trading on to finish.": until then core has not
-  found the server's bonds, and until the syncs of the BTC and LTC wallets it created finish it does
-  not have their balances. Known limit: a BTC or LTC sync that never finishes keeps deleting and
+  out. From turn-on until discovery returns (step 7), deleting, resetting and switching are also
+  refused with "Wait for turning trading on to finish." (the reset button is not shown then; the
+  refusal covers any other path to a reset, the reset the turn-on refusal offers included, checked
+  before that reset's login: the wait line shows in place of the reset offer, with no passphrase
+  asked and no `Login` called until discovery returns): until then core has not found the server's
+  bonds, and until the syncs of the BTC and LTC wallets it created finish it does not have their
+  balances. Known limit: a BTC or LTC sync that never finishes keeps deleting, resetting and
   switching refused. Otherwise deleting, resetting and switching go ahead on a confirm that says
   "This deletes this computer's trading data: order history and the BTC and LTC wallets' history.";
   for each coin with a remainder too small to send, the confirm also has a line saying only the old
@@ -336,8 +340,7 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   and after a restore from the seed a bond in its last ~30 days, or one sent and not yet stored by
   the server, is not found and its coins are lost; keep the computer on with Skarb running until
   swaps complete. The same text also says that, once trading is turned on, the BTC and LTC wallets
-  first sync from the network, which on mainnet takes time and disk space; it names no time or disk
-  figure.
+  first sync from the network, which takes time and disk space; it names no time or disk figure.
 - **Known limit: LTC on testnet.** The native LTC wallet does not sync on Litecoin's testnet4, for
   two causes found in debug-level runs on 2026-11-28. First, the testnet4 nodes close inbound
   connections: a client that only completed the handshake and answered pings was closed by each of
@@ -350,8 +353,9 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   `handleNewPeerMsg` then registers it and makes it the sync peer, which is never cleared, and
   `startSync` returns early from then on, so, while the wallet is behind, no headers are requested
   whatever peers connect (read in the code and seen in the runs). A guard in `handleNewPeerMsg` that
-  skips a peer already disconnected would stop the stall but not the drops; it is not taken: it
-  needs a fork or a replace of that dependency. The seven peers DCRDEX hardcodes for testnet4 are
+  skips a peer already disconnected would stop the stall but not the drops; it is proposed
+  upstream as `dcrlabs/ltcwallet` PR #12 (from `edshav/ltcwallet`, head `f38a34d`, open), with no
+  fork or replace of that dependency here. The seven peers DCRDEX hardcodes for testnet4 are
   unreachable (DEX [`client/asset/ltc/spv.go:61-70`][dex:client/asset/ltc/spv.go:61-70]), which is
   not a cause, since DNS seeding gives reachable peers. The testnet trial runs VAR/BTC only
   (proposed, not decided); BTC syncs on testnet3.
@@ -395,7 +399,7 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   on with another wallet then initializes core from that wallet's seed. Turning trading on while
   core is initialized is refused, offering the reset as its way out, and the reset with a wrong
   startup passphrase is refused with the login's error. During turn-on, before discovery returns,
-  delete and switch are each refused with their wait line. The cases with a bond (the
+  delete, reset and switch are each refused with their wait line. The cases with a bond (the
   refusal, renewal off, the disabled account's refund) each run three times, with a VAR, a BTC and
   an LTC bond the test posts through core; with a BTC or LTC bond the refusal names the bond among
   its blockers. Core refunds a BTC or LTC bond only once the median time of its chain's recent
@@ -636,7 +640,10 @@ pass in each run.
 - **The Skarb release that offers trading** needs steps 5-7, plus a check for a neutrino release
   containing `8334ad3` (step 5's BTC known limit); if one exists, the bump lands first: its own PR
   with tests, moving this repository's pin ([`go.mod:58`][dex:go.mod:58]; it may need a btcwallet
-  bump), which Skarb follows by its next pin of this repository.
+  bump); and a check whether `dcrlabs/ltcwallet` PR #12 is merged into its master (step 5's LTC
+  known limit; this repository pins ltcwallet by commit, [`go.mod:21`][dex:go.mod:21], and it has no
+  release tags): if it is, a bump of that pin to the merged commit lands first, its own PR with
+  tests; if not, the LTC stall stays. Skarb follows each bump by its next pin of this repository.
 - **Proposed, not decided:** a VARDEX testnet server with VAR/BTC only before the mainnet release,
   with no VAR/LTC on testnet (step 5's known limit).
 
@@ -709,4 +716,5 @@ pass in each run.
 [dex:client/asset/mon/hostwallet.go:31-39]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/mon/hostwallet.go#L31-L39
 [dex:dex/asset.go:27-60]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/dex/asset.go#L27-L60
 [dex:dex/asset.go:62-80]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/dex/asset.go#L62-L80
+[dex:go.mod:21]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/go.mod#L21
 [dex:go.mod:58]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/go.mod#L58
