@@ -252,7 +252,7 @@ Over DCRDEX's native SPV wallets in core (plan.md step 5). Each page has:
   USD rate from Skarb's rate source (below). "≈ $—" while there is no price or no rate, or the rate
   is older than 2 hours by the ticker's own fetch time (not the source's `LastUpdate`, which every
   refresh moves). With "Show USD value" off, or on testnet or simnet, nothing is drawn. Step 6 shows
-  a "≈ $…" of its own at "You give" and "You get".
+  a "≈ $…" of its own at "You give" only.
 - **Skarb's rate source.** Cryptopower's `libwallet/ext` and its hourly refresh loop (CP
   [`libwallet/assets_manager.go:283-318`][cp:libwallet/assets_manager.go:283-318]) come back in
   place of Skarb's stub (SKARB
@@ -416,12 +416,12 @@ step 1's refusal names a screen that is not there.
 - **What you give and get**, each in its coin: a limit order's at its price rounded down to the rate
   step; a market order's at the book's prices for N lots, marked as an estimate; with the swap and
   redeem fee estimates (`PreOrder`, [`client/core/core.go:5669`][dex:client/core/core.go:5669]).
-  Next to each of the two amounts, for buy and sell, limit and market, step 4's "≈ $…": a BTC or
-  LTC amount times that coin's USD rate, a VAR amount times the order's price (for a market order,
-  the estimate's) and the quote coin's USD rate. The fees get none.
-- **Confirm.** A dialog repeats what you give and get with their "≈ $…" and the fees (for a market
-  buy, the quantity passed to `Trade` is the one the dialog showed, not recomputed from the book),
-  and asks for the startup passphrase, passed to `Trade`
+  Next to "You give" only, for buy and sell, limit and market, step 4's "≈ $…": the BTC or LTC a buy
+  gives times that coin's USD rate, the VAR a sell gives times the order's price (for a market
+  order, the estimate's) and the quote coin's USD rate. "You get" and the fees get none.
+- **Confirm.** A dialog repeats what you give, with its "≈ $…", what you get and the fees (for a
+  market buy, the quantity passed to `Trade` is the one the dialog showed, not recomputed from the
+  book), and asks for the startup passphrase, passed to `Trade`
   ([`client/core/core.go:5868`][dex:client/core/core.go:5868]). An empty password works only while
   both wallets are unlocked ([`:5954-5958`][dex:client/core/core.go:5954-5958],
   [`:2198-2201`][dex:client/core/core.go:2198-2201]), and Skarb's lock after a send locks the
@@ -537,10 +537,10 @@ off and the extra bond take none. The startup passphrase's field is labelled "St
 - **A one-off extra bond (`PostBond`):** dropped for penalty compensation, step 2.
 - **CP's full order book view:** it was never built (CP
   [`ui/page/dcrdex/market.go:1621-1623`][cp:ui/page/dcrdex/market.go:1621-1623]); dropped.
-- **USD values:** only on Markets (step 4) and at "You give" and "You get" on the order form and its
-  confirmation (step 6). Balances stay in coins: the wallet header stays as Skarb has it, VAR, then
-  a line per SKA, and the BTC and LTC pages (step 3) show their own coin. No cross-coin total, and
-  no USD on bonds, fees, sends or History: Skarb's own USD spots stay off (step 4).
+- **USD values:** only on Markets (step 4) and at "You give" on the order form and its confirmation
+  (step 6). Balances stay in coins: the wallet header stays as Skarb has it, VAR, then a line per
+  SKA, and the BTC and LTC pages (step 3) show their own coin. No cross-coin total, and no USD at
+  "You get" or on bonds, fees, sends or History: Skarb's own USD spots stay off (step 4).
 
 ## Order and dependencies
 
