@@ -277,8 +277,8 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
 - **No fiat rate sources.** Core turns on every rate source not stored as off and fetches from them
   at start (DEX [`client/core/core.go:1732-1748`][dex:client/core/core.go:1732-1748]), so the first
   turn-on would query them before Skarb could turn them off. The second fix here adds a core
-  `Config` field that starts core with no rate sources; Skarb always sets it. Whether the first
-  release shows any USD value is proposed, not decided: none ([`screens.md`](screens.md)).
+  `Config` field that starts core with no rate sources; Skarb always sets it. The trading screens'
+  USD values come from Skarb's own rate source ([`screens.md`](screens.md) step 4).
 - **Testnet lock times.** A test network takes its lock times from linker flags, else mainnet's 8
   and 20 hours (DEX [`dex/asset.go:27-60`][dex:dex/asset.go:27-60],
   [`:62-80`][dex:dex/asset.go:62-80]). A fix here in package `dex` makes `dex.Testnet`'s 4 hours for
