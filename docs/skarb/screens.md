@@ -44,15 +44,16 @@ steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin the server l
 
 - **Turn-on.** A wallet's Settings tab gets a Trading section with "Trade with this wallet". Its
   dialog shows plan.md step 5's user-facing text (one install at a time, a lost DEX database, after
-  a restore, a bond in its last ~30 days or one not yet stored by the server, keeping the computer
-  on, the first BTC and LTC sync) before the user confirms, and plan.md step 5's refusals in place
-  of the confirm button: a wallet with no stored mnemonic or a watch-only one; core already
-  initialized, which offers "Reset trading data" in the refusal itself; that reset runs only after
-  core's `Login` returns without error, a failed one refusing it with the error, then runs the
-  checks below; during turn-on progress the wait line (below) shows in its place, before any
-  passphrase or login; a network with no VARDEX server: "Trading is not available on [network].",
-  and there is no Trading group (plan.md step 5). With no startup passphrase set, the dialog says
-  one is required and opens app settings' startup passphrase, as plan.md step 5 requires.
+  a restore, a bond not yet stored by the server or one with less than ~30 days left until its
+  refund date when trading is turned on, keeping the computer on, the first BTC and LTC sync) before
+  the user confirms, and plan.md step 5's refusals in place of the confirm button: a wallet with no
+  stored mnemonic or a watch-only one; core already initialized, which offers "Reset trading data"
+  in the refusal itself; that reset runs only after core's `Login` returns without error, a failed
+  one refusing it with the error, then runs the checks below; during turn-on progress the wait line
+  (below) shows in its place, before any passphrase or login; a network with no VARDEX server:
+  "Trading is not available on [network].", and there is no Trading group (plan.md step 5). With no
+  startup passphrase set, the dialog says one is required and opens app settings' startup
+  passphrase, as plan.md step 5 requires.
 - **Progress.** After the confirm, until `Login` has returned, the VAR wallet and the native wallets
   of the coins the server lists are created and synced and discovery has returned (plan.md step 7),
   the wallet's Trading section shows the stage in place of "Reset trading data": logging in to
@@ -506,7 +507,7 @@ shows.
 | --- | --- | --- |
 | Step 5 | Turn-on refused: no stored mnemonic, watch-only; core already initialized, with "Reset trading data" as its way out; trading not available on this network | Turn-on dialog (step 1) |
 | Step 5 | A startup passphrase is required | Turn-on dialog, then app settings' startup passphrase (SKARB [`ui/page/settings/app_settings_page.go:419`][skarb:ui/page/settings/app_settings_page.go:419]) |
-| Step 5 | One install at a time, a lost DEX database, after a restore, a bond in its last ~30 days or one not yet stored by the server, keep the computer on, the first BTC and LTC sync | Turn-on dialog, before the confirm |
+| Step 5 | One install at a time, a lost DEX database, after a restore, a bond not yet stored by the server or one with less than ~30 days left until its refund date when trading is turned on, keep the computer on, the first BTC and LTC sync | Turn-on dialog, before the confirm |
 | Step 5 | The login stage; a failed login or wallet unlock, with its error | Start screen, in place of the wallet pages ([`ui/page/start_page.go:254-259`][skarb:ui/page/start_page.go:254-259]) |
 | Step 5 | Removing the startup passphrase is refused while trading is on | App settings' startup passphrase switch |
 | Step 5 | A spending passphrase change asks for the startup passphrase; on failure the wallet is as before | The wallet's change spending passphrase dialog ([`ui/page/wallet/wallet_settings_page.go:440`][skarb:ui/page/wallet/wallet_settings_page.go:440]) |

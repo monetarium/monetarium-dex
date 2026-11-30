@@ -337,10 +337,11 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   refunded after a restart. If an unlock fails, Skarb treats it as a failed `Login`: it shows the
   error and opens no wallet page.
 - **User-facing text:** trade from one install at a time; a lost DEX database loses swaps in flight,
-  and after a restore from the seed a bond in its last ~30 days, or one sent and not yet stored by
-  the server, is not found and its coins are lost; keep the computer on with Skarb running until
-  swaps complete. The same text also says that, once trading is turned on, the BTC and LTC wallets
-  first sync from the network, which takes time and disk space; it names no time or disk figure.
+  and after a restore from the seed a bond with less than ~30 days left until its refund date when
+  trading is turned on, or one sent and not yet stored by the server, is not found, and its coins
+  are lost; keep the computer on with Skarb running until swaps complete. The same text also says
+  that, once trading is turned on, the BTC and LTC wallets first sync from the network, which takes
+  time and disk space; it names no time or disk figure.
 - **Known limit: LTC on testnet.** The native LTC wallet does not sync on Litecoin's testnet4, for
   two causes found in debug-level runs on 2026-11-28. First, the testnet4 nodes close inbound
   connections: a client that only completed the handshake and answered pings was closed by each of
@@ -358,7 +359,7 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   fork or replace of that dependency here. The seven peers DCRDEX hardcodes for testnet4 are
   unreachable (DEX [`client/asset/ltc/spv.go:61-70`][dex:client/asset/ltc/spv.go:61-70]), which is
   not a cause, since DNS seeding gives reachable peers. The testnet trial runs VAR/BTC only
-  (proposed, not decided); BTC syncs on testnet3.
+  (decided 2026-11-29); BTC syncs on testnet3.
 - **Known limit: a stalled BTC sync.** The native BTC wallet uses `lightninglabs/neutrino`, whose
   `handleNewPeerMsg`, `startSync` and per-peer done handler are the same, so a peer that dies right
   after the handshake can stall that wallet's sync while it is behind (a first sync or a catch-up
@@ -555,8 +556,9 @@ lock time was posted, about 61 days before the lock time on mainnet (DEX
 [`client/core/core.go:6710-6713`][dex:client/core/core.go:6710-6713]). Until discovery returns,
 Skarb shows a restoring state, not a frozen window. **Known limit:** discovery waits for the syncs,
 so a stalled BTC or LTC sync holds it back, and a bond whose last report by the server passes
-meanwhile is lost, as one in its last ~30 days is (step 5's user-facing text); the turn-on progress
-shows each of those wallets' sync progress, so a stalled one shows.
+meanwhile is lost, as one with less than ~30 days left until its refund date is (step 5's
+user-facing text); the turn-on progress shows each of those wallets' sync progress, so a stalled one
+shows.
 
 On a fresh profile, core's discovery keeps none of the on-chain bonds the server reports: `findBond`
 saves each to the DB before the restored account is there, fails and drops it (DEX
@@ -644,7 +646,7 @@ pass in each run.
   known limit; this repository pins ltcwallet by commit, [`go.mod:21`][dex:go.mod:21], and it has no
   release tags): if it is, a bump of that pin to the merged commit lands first, its own PR with
   tests; if not, the LTC stall stays. Skarb follows each bump by its next pin of this repository.
-- **Proposed, not decided:** a VARDEX testnet server with VAR/BTC only before the mainnet release,
+- **Decided 2026-11-29:** a VARDEX testnet server with VAR/BTC only before the mainnet release,
   with no VAR/LTC on testnet (step 5's known limit).
 
 [dex:client/asset/mon/mon.go:284]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/asset/mon/mon.go#L284
