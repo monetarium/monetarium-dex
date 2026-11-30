@@ -620,6 +620,18 @@ func testOrderStatusReconciliation(s *simulationTest) error {
 
 	s.client1.isSeller, s.client2.isSeller = false, true
 
+	// The four orders below must land in one epoch. With an epoch boundary
+	// between them, client 1's buy books first, the server counts client 2's
+	// sells as takers, and they exceed client 2's parcel limit. So place them
+	// just after an epoch starts. The wait comes before the locked-balance
+	// snapshot, so it does not widen the window that snapshot covers.
+	epochLen := int64(s.client1.dc().marketEpochDuration(s.marketName))
+	if epochLen == 0 {
+		return fmt.Errorf("no epoch duration for market %s", s.marketName)
+	}
+	untilNext := epochLen - time.Now().UnixMilli()%epochLen
+	time.Sleep(time.Duration(untilNext+250) * time.Millisecond)
+
 	// Record client 2's locked balance before placing trades
 	// to determine the amount locked for the placed trades.
 	c2Balance, err := s.client2.core.AssetBalance(s.base.id) // client 2 is seller
