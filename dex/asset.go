@@ -16,6 +16,10 @@ const (
 
 	defaultLockTimeTaker = 8 * time.Hour
 	defaultlockTimeMaker = 20 * time.Hour
+	// Testnet keeps mainnet's taker/maker ratio. A constant, so client and
+	// server builds cannot disagree.
+	testnetLockTimeTaker = 4 * time.Hour
+	testnetLockTimeMaker = 10 * time.Hour
 
 	secondsPerMinute  int64 = 60
 	secondsPerDay           = 24 * 60 * secondsPerMinute
@@ -27,8 +31,8 @@ const (
 var (
 	// These string variables are defined to enable setting custom locktime values
 	// that may be used instead of `DefaultLockTimeTaker` and `DefaultLockTimeMaker`
-	// IF running on a test network (testnet or regtest) AND both values are set to
-	// valid duration strings.
+	// IF running on regtest or simnet AND both values are set to valid duration
+	// strings. Testnet uses constants.
 	// Values for both variables may be set at build time using linker flags e.g:
 	// go build -ldflags "-X 'decred.org/dcrdex/dex.testLockTimeTaker=10m' \
 	// -X 'decred.org/dcrdex/dex.testLockTimeMaker=20m'"
@@ -60,21 +64,27 @@ func init() {
 }
 
 // LockTimeTaker returns the taker locktime value that should be used by both
-// client and server for the specified network. Mainnet uses a constant value
-// while test networks support setting a custom value during build.
+// client and server for the specified network. Mainnet and testnet use constant
+// values while regtest and simnet support setting a custom value during build.
 func LockTimeTaker(network Network) time.Duration {
-	if network == Mainnet {
+	switch network {
+	case Mainnet:
 		return defaultLockTimeTaker
+	case Testnet:
+		return testnetLockTimeTaker
 	}
 	return testLockTime.taker
 }
 
 // LockTimeMaker returns the maker locktime value that should be used by both
-// client and server for the specified network. Mainnet uses a constant value
-// while test networks support setting a custom value during build.
+// client and server for the specified network. Mainnet and testnet use constant
+// values while regtest and simnet support setting a custom value during build.
 func LockTimeMaker(network Network) time.Duration {
-	if network == Mainnet {
+	switch network {
+	case Mainnet:
 		return defaultlockTimeMaker
+	case Testnet:
+		return testnetLockTimeMaker
 	}
 	return testLockTime.maker
 }
