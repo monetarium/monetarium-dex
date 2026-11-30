@@ -1471,6 +1471,10 @@ type Config struct {
 	// PruneArchive will prune the order archive to the specified number of
 	// orders.
 	PruneArchive uint64
+	// NoRateSources starts core with every fiat rate source off, whatever the
+	// DB stores, so a fresh core makes no fiat rate request before its host
+	// can turn them off. ToggleRateSourceStatus still turns one on.
+	NoRateSources bool
 }
 
 // locale is data associated with the currently selected language.
@@ -1738,6 +1742,9 @@ func (c *Core) Run(ctx context.Context) {
 	// Construct enabled fiat rate sources.
 fetchers:
 	for token, rateFetcher := range fiatRateFetchers {
+		if c.cfg.NoRateSources {
+			break // fetchFiatExchangeRates still runs, to serve a later turn-on.
+		}
 		for _, v := range disabledSources {
 			if token == v {
 				continue fetchers
