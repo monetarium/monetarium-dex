@@ -54,11 +54,11 @@ jobs:
     # step still leaves the log dump.
     timeout-minutes: 65
     env:
-      # The pins in plan.md, Versions. Every node submodule is tagged v1.3.14 on the
-      # root tag's commit, so go install builds the release's code.
-      NODE_VERSION: v1.3.14
-      WALLET_VERSION: 42aa5102b0a29e9e741cad6532d8fce749f120fa
-      CTL_VERSION: v1.3.14
+      # The pins in plan.md, Versions. Every node submodule's v1.3.15 tag sits one commit
+      # before the root tag, which changes only go.sum files, so go install builds the release's code.
+      NODE_VERSION: v1.3.15
+      WALLET_VERSION: v1.3.15
+      CTL_VERSION: v1.3.15
       VAR_BIN: ${{ github.workspace }}/bin-var # untracked, outside dex/testing/var
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 #v6.0.0
