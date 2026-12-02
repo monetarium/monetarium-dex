@@ -7,7 +7,7 @@ library this repository pins. Skarb builds against its own vendored copy of that
 [`go.mod:132`][skarb:go.mod:132]), which also signs the DEX's VAR transactions (DEX
 [`client/asset/mon/spv.go:753`][dex:client/asset/mon/spv.go:753]), so items 1 and 2 carry over to
 Skarb once steps 1-2 of [`plan.md`](plan.md) replace that copy with a wallet release at or past
-the commit this repository pins. This file adds what Skarb changes: the VAR wallet is Skarb's
+the release this repository pins. This file adds what Skarb changes: the VAR wallet is Skarb's
 own, joined to the DEX through a seam; the users are real users on mainnet; and the app runs only
 while the user keeps it open.
 
@@ -62,7 +62,7 @@ Versions read, each citation linking to the file at that commit:
 - DEX = this repository, `main` at `49a91dc7`
 - SKARB = `skarb-wallet` `3e8790cf` (main), which pins DCRDEX `v1.0.6` and replaces
   `monetarium-wallet` with a vendored copy, `v1.3.10` plus local changes
-- WAL = `monetarium-wallet` `42aa5102` (main) and tag `v1.3.14`
+- WAL = `monetarium-wallet` `42aa5102` (main) and tags `v1.3.14` and `v1.3.15`
 - NODE = `monetarium-node` `e1b5d170` (main)
 
 ## Funds at risk
@@ -73,7 +73,7 @@ Moved here from the PoC file; the number is kept.
 
 - **Side:** client, Skarb's embedded wallet.
 - **Why it can break:** Skarb's vendored wallet differs from the node in two places that wallet
-  main has fixed. No wallet tag has either fix: `v1.3.14` still has both bugs.
+  main has fixed. `v1.3.14` still has both bugs; `v1.3.15` has both fixes.
   - **Maturity:** it applies coinbase maturity only to coinbase outputs, not to outputs of
     transactions with an expiry (SKARB
     [`_vendored/monetarium-wallet/wallet/wallet.go:4619-4624`][skarb:_vendored/monetarium-wallet/wallet/wallet.go:4619-4624]);

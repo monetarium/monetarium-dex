@@ -101,7 +101,7 @@ func TestSimnetSPVPeer(t *testing.T) {
 
 // TestCheckRPCConnectionVersions checks the version gate against the keys
 // monetarium-wallet's version RPC returns: its own API as "monwjsonrpcapi"
-// (10.0.0 at the pinned commit) and, in RPC sync mode, the node's as
+// (10.0.0 at 42aa5102 and v1.3.15) and, in RPC sync mode, the node's as
 // "monetariumjsonrpcapi" (8.3.0 at v1.3.14).
 func TestCheckRPCConnectionVersions(t *testing.T) {
 	ver := func(major, minor uint32) chainjson.VersionResult {
