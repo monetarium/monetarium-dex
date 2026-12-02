@@ -637,9 +637,9 @@ pass in each run.
   1 and 2.
 - **Step 5** needs steps 2, 3 and 4. **Steps 6 and 7** need step 5. Steps 5 and 7 also need their
   fixes, which live in this repository and can run alongside steps 1-4.
-- **Skarb Wallet PRs:** the `skarb-wallet` PRs of steps 2, 5, 6 and 7 are written here, with
-  their testnet checks; the Skarb developer reviews and approves them and cuts the Skarb
-  Wallet releases.
+- **Skarb Wallet PRs:** the `skarb-wallet` PRs of steps 2, 5, 6 and 7 are written by this
+  repository's developers, with their testnet checks; the Skarb developer reviews and approves
+  them and cuts the Skarb Wallet releases.
 - **Handled outside this plan:** who cuts step 1's wallet tag, with the wallet release work.
 - **The Skarb release that offers trading** needs steps 5-7, plus a check for a neutrino release
   containing `8334ad3` (step 5's BTC known limit); if one exists, the bump lands first: its own PR
