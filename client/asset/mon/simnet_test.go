@@ -1504,3 +1504,40 @@ func TestStakerFeeRespend(t *testing.T) {
 	t.Logf("%d blocks with staker's votes in %d; %d staker-fee outputs respent; swap %s mined %d blocks after its broadcast",
 		checked, blocks, respent, h, at-from)
 }
+
+// TestSKANotInVARHistory: an SKA1 transaction paying the wallet's account has
+// no place in its VAR history. The native SPV wallet and the host type's
+// trading account are sent SKA1, and trading1 holds what harness.sh sends it; a VAR
+// payment mined after them must reach each wallet's history, so the history
+// scan has passed the SKA1 blocks, and no SKA1 transaction may be in it.
+func TestSKANotInVARHistory(t *testing.T) {
+	native := tNativeWallet(t)
+	sendSKA1(t, native, defaultAccountName, "1000")
+	host, _, _ := tHostWallet(t)
+	sendSKA1(t, host, host.w.wallet.Accounts().PrimaryAccount, "1000")
+	for _, tw := range []*tWallet{tRPCWallet(t), native, host} {
+		ska := make(map[string]bool)
+		for _, u := range unspents(t, tw, ska1) {
+			ska[u.TxID] = true
+		}
+		if len(ska) == 0 {
+			t.Fatalf("%s: holds no SKA1", tw.name)
+		}
+		addr, err := tw.w.DepositAddress()
+		if err != nil {
+			t.Fatal(err)
+		}
+		varTxid := mustCtl(t, "alpha", "sendtoaddress", addr, "1")
+		waitFor(t, tw.name+" VAR payment mined", 2*time.Minute, func() bool { mine(t, 1); return minedAt(t, varTxid) > 0 })
+		var history []*asset.WalletTransaction
+		waitFor(t, tw.name+" VAR payment in history", time.Minute, func() bool {
+			history, err = tw.w.TxHistory(0, nil, false)
+			return err == nil && slices.ContainsFunc(history, func(wt *asset.WalletTransaction) bool { return wt.ID == varTxid })
+		})
+		for _, wt := range history {
+			if ska[wt.ID] {
+				t.Errorf("%s: SKA1 transaction %s in the VAR history as %+v", tw.name, wt.ID, wt)
+			}
+		}
+	}
+}
