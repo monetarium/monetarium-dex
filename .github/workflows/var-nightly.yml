@@ -40,9 +40,9 @@ jobs:
         run: [step8, load]
     env:
       # The pins in plan.md, Versions; the same binary cache as the per-PR harness job.
-      NODE_VERSION: v1.3.14
-      WALLET_VERSION: 42aa5102b0a29e9e741cad6532d8fce749f120fa
-      CTL_VERSION: v1.3.14
+      NODE_VERSION: v1.3.15
+      WALLET_VERSION: v1.3.15
+      CTL_VERSION: v1.3.15
       VAR_BIN: ${{ github.workspace }}/bin-var
       # Core 30 and later cannot create the legacy wallets dex/testing/btc seeds with
       # sethdseed. The hashes are from each release's signed SHA256SUMS.

@@ -4,7 +4,7 @@
 # same way. Monetarium simnet has no premine, so the chain is mined from genesis.
 #
 # Binaries: monetarium-node, monetarium-wallet and monetarium-ctl from VAR_BIN, which is
-# required. The wallet must be monetarium-wallet main at 42aa5102 or later (see
+# required. The wallet must be monetarium-wallet v1.3.15 or later (see
 # docs/var-port/plan.md, Versions).
 set -e
 
@@ -51,8 +51,8 @@ ALPHA_VAR_NEEDED=1600
 
 NODES_ROOT=~/dextest/var
 
-# No PATH fallback: an installed release wallet lacks fixes the invariant tests need,
-# and its version string cannot show that.
+# No PATH fallback: an installed wallet of another version may lack fixes the invariant tests
+# need.
 [ -n "${VAR_BIN:-}" ] || { echo "set VAR_BIN to the directory with the pinned binaries" >&2; exit 1; }
 VAR_BIN=$(cd "${VAR_BIN}" && pwd) # absolute, so tmux windows do not depend on the cwd
 NODE="${VAR_BIN}/monetarium-node"

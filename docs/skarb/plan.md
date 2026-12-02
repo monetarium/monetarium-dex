@@ -30,10 +30,11 @@ back on this repository's fork.
 
 ## Step 1. A wallet release with both of item 11's fixes, `monetarium-wallet`
 
-Item 11's maturity and dust fixes are on wallet main and in no tag. Skarb's vendored copy is
-`v1.3.10` plus local changes, among them one that drops duplicate transaction messages from a
-peer instead of disconnecting it (SKARB [`go.mod:127-132`][skarb:go.mod:127-132]), and others in
-SPV relay, coin selection, the spendable-output list, VSP fee payment and transaction queries.
+Item 11's maturity and dust fixes landed on wallet main; `v1.3.15` is the first tag with both.
+Skarb's vendored copy is `v1.3.10` plus local changes, among them one that drops duplicate
+transaction messages from a peer instead of disconnecting it (SKARB
+[`go.mod:127-132`][skarb:go.mod:127-132]), and others in SPV relay, coin selection, the
+spendable-output list, VSP fee payment and transaction queries.
 
 The port into wallet main, with related wallet fixes, is merged at WAL: wallet PRs #25-#32,
 PRs #34-#37, #39, #40 and #47-#52, with #54 (a test fix) and #56 (a vspd client bump), and the
@@ -42,7 +43,7 @@ transaction messages is dropped, and wallet main still disconnects a peer for an
 (WAL [`p2p/peering.go:1255-1259`][wallet:p2p/peering.go:1255-1259]): the dropped change
 tolerated the same transaction arriving twice, and wallet PR #24, in `v1.3.14`, fixed a
 different cause of the same disconnect.
-What remains is the release:
+The release:
 
 - A release candidate, built by hand with no tag: a wallet main commit at or past WAL, taken
   once one more follow-up PR is merged, built against the node commit the next node release
