@@ -49,8 +49,9 @@ What remains is the release:
   will be tagged at. It passes the simnet check named in wallet PR #32's live check (a relayed VSP fee
   transaction is held published and resent to a new peer) three runs out of three, and the
   wallet daemon on it runs on testnet.
-- The Skarb developer runs a Skarb build on the candidate, step 2's branch built early, on
-  testnet. A "received unrequested tx" disconnect in its SPV log reopens the dropped
+- Skarb was run on testnet on the release, in step 2's PR (`monetarium/skarb-wallet` #74): SPV
+  sync, VAR and SKA1 sends, and a ticket bought through the testnet VSP with its fee mined. No
+  "received unrequested tx" disconnect was seen; one in the SPV log would reopen the dropped
   duplicate-message change above.
 - The tag ships with the next node release, since the release script releases node, wallet and
   ctl together. It is cut on top of the candidate, by a commit that pins the wallet to that node
@@ -62,8 +63,8 @@ What remains is the release:
 ## Step 2. Skarb on the wallet release, `skarb-wallet`
 
 Skarb drops `_vendored/monetarium-wallet` and the `replace` line, takes the step 1 tag and the
-node release that tag pins, and ships a release. Importing this repository later pulls in the
-same node and wallet release; the vendored copy is `v1.3.10` on node modules `v1.3.6`.
+node release that tag pins, and a Skarb Wallet release is cut on it. Importing this repository
+later pulls in the same node and wallet release; the vendored copy is `v1.3.10` on node modules `v1.3.6`.
 
 **Tests**, item 11, on simnet (coinbase maturity 16), in `skarb-wallet`:
 
@@ -630,15 +631,16 @@ pass in each run.
 
 ## Order and dependencies
 
-- **Step 1** first. Step 1's testnet run needs **step 2**'s branch, which the Skarb developer
-  builds on step 1's release candidate; step 2's release needs the tag.
+- **Step 1** first. Step 1's testnet run of Skarb was done in **step 2**'s PR; step 2's
+  release needs the tag.
 - **Steps 3 and 4** live in this repository and need neither, so they can run alongside steps
   1 and 2.
 - **Step 5** needs steps 2, 3 and 4. **Steps 6 and 7** need step 5. Steps 5 and 7 also need their
   fixes, which live in this repository and can run alongside steps 1-4.
-- **Handled outside this plan:** who cuts step 1's wallet tag and arranging the Skarb
-  developer's testnet run, with the wallet release work; the Skarb maintainer's review of steps
-  2, 5, 6 and 7 and the Skarb releases, agreed with the client at the first Skarb PR.
+- **Skarb Wallet PRs:** the `skarb-wallet` PRs of steps 2, 5, 6 and 7 are written here, with
+  their testnet checks; the Skarb developer reviews and approves them and cuts the Skarb
+  Wallet releases.
+- **Handled outside this plan:** who cuts step 1's wallet tag, with the wallet release work.
 - **The Skarb release that offers trading** needs steps 5-7, plus a check for a neutrino release
   containing `8334ad3` (step 5's BTC known limit); if one exists, the bump lands first: its own PR
   with tests, moving this repository's pin ([`go.mod:58`][dex:go.mod:58]; it may need a btcwallet
