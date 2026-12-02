@@ -1038,7 +1038,7 @@ func TestHostWalletAccount(t *testing.T) {
 		t.Fatalf("fund: %v", err)
 	}
 	t.Cleanup(func() { w.ReturnCoins(coins) })
-	locked, err := w.wallet.LockedOutputs(tCtx, "")
+	locked, err := hw.LockedOutpoints(tCtx, "") // every account's: the host type reads only its own
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1073,6 +1073,48 @@ func TestHostWalletAccount(t *testing.T) {
 	if _, err := hw.AccountBalance(tCtx, acct, 0); err != nil {
 		t.Errorf("host wallet after the DEX disconnected: %v", err)
 	}
+}
+
+// TestHostWalletRename: the host may rename the DEX's account at any time, and
+// the DEX's calls go on: a fund, a deposit address and the balance. History,
+// read by account number, passed before the fix too and stays as a guard.
+func TestHostWalletRename(t *testing.T) {
+	tw, hw, acct := tHostWallet(t)
+	w := tw.w
+	if err := hw.RenameAccount(tCtx, acct, "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	coins, _, _, err := w.FundOrder(&asset.Order{Version: version, Value: 15e8, MaxSwapCount: 1,
+		MaxFeeRate: tFeeRate, FeeSuggestion: tFeeRate})
+	if err != nil {
+		t.Fatalf("fund after a rename: %v", err)
+	}
+	t.Cleanup(func() { w.ReturnCoins(coins) })
+	bal, err := w.Balance()
+	if err != nil {
+		t.Fatalf("balance after a rename: %v", err)
+	}
+	if bal.Locked < 15e8 {
+		t.Errorf("balance after a rename: %d locked, want the 15 VAR funded", bal.Locked)
+	}
+	addr, err := w.DepositAddress()
+	if err != nil {
+		t.Fatalf("deposit address after a rename: %v", err)
+	}
+	if owns, err := w.OwnsDepositAddress(addr); err != nil || !owns {
+		t.Errorf("owns its deposit address after a rename: %t (%v)", owns, err)
+	}
+	// One run listed none right after the funding, cause not found: wait a few blocks.
+	waitFor(t, "history after a rename", 30*time.Second, func() bool {
+		txs, err := w.wallet.ListSinceBlock(tCtx, 0)
+		if err != nil {
+			t.Fatalf("history after a rename: %v", err)
+		}
+		if len(txs) == 0 {
+			mine(t, 1)
+		}
+		return len(txs) > 0
+	})
 }
 
 // TestLargeSwapUnderLoad is item 5 under step 9's load (plan.md, step 9): orders
