@@ -359,12 +359,21 @@ gets a real signer.
 - **Item 5, `TestLargeSwapRefused`.**
   - Setup: a wallet holding only 300 outputs of 0.01 VAR, and orders of 2.4 VAR (242 inputs)
     and 2.1 VAR (211 inputs), at `MaxFeeRate` 24 with 0.1 VAR lots.
-  - Pass: the driver must not broadcast a single-contract swap or a split larger than
-    29 500 bytes. Under SKA load VAR's share of a default block is 37 500 bytes, and the node
-    fills it with votes, automatic revocations and tickets before any regular transaction: 5
-    votes and 20 new tickets alone take about 7 950 bytes. A regular transaction larger than
-    what is left is skipped in every block while SKA fills it. A swap of several contracts,
-    one per match, can still be larger, and this test does not build one.
+  - Pass: the driver must not broadcast a single-contract swap or a split larger than 29 500 bytes.
+    Under SKA load on node `v1.3.14`, VAR's share of a default block was 37 500 bytes, and the node
+    filled it with votes, automatic revocations and tickets before any regular transaction: 5 votes
+    and 20 new tickets alone take about 7 950 bytes. A regular transaction larger than what was left
+    was skipped in every block while SKA filled it. On `v1.3.15` the loaded blocks, whose SKA1 load
+    came to 288 944 to 289 820 of SKA1's 337 500 bytes, mined up to 78 566 bytes of VAR load (step
+    9, "Measured" on `v1.3.15`). The `v1.3.15` template also keeps free from every SKA transaction
+    the bytes of queued VAR transactions, other than votes, tickets and automatic revocations, that
+    each fit VAR's 37 500-byte base allocation, up to that allocation (node
+    `internal/mining/mining.go`, `varHoldBack`, read at the tag and not run). Every VAR transaction
+    of that kind the template takes, whatever its size, draws on that one pool in fee-rate order, so
+    the hold-back alone keeps room for a 29 500-byte swap only while the VAR transactions paying the
+    swap's rate or more take no more than about 8 000 bytes of it. It is the template's policy, not
+    consensus. A swap of several contracts, one per match, can still be larger, and this test does
+    not build one.
   - Without the cap, coin selection picks 242 inputs for the 2.4 VAR order at `MaxFeeRate`
     24 with 0.1 VAR lots, a swap of about 40 500 bytes, and 211 for the 2.1 VAR order, about
     35 300 bytes: both must be refused, with and without a split.
@@ -529,10 +538,13 @@ tests.
 **Load:** `dex/testing/var/load.sh` runs two kinds of traffic before every mined block.
 
 - **SKA1:** more than 337 500 bytes of SKA1 transactions in alpha's mempool, so SKA demand
-  fills its share of the default 375 000-byte block. These are `sendmany` transactions with
+  exceeds its share of the default 375 000-byte block. These are `sendmany` transactions with
   many outputs, each under 100 000 bytes.
-- **VAR:** transactions filling VAR's 37 500-byte share at the fee rate alpha's
-  `estimatesmartfee` reports, the estimate the DEX's rate is taken from.
+- **VAR:** transactions filling `VAR_TARGET`, the VAR load kept in the mempool before each block, at
+  the fee rate alpha's `estimatesmartfee` reports, the estimate the DEX's rate is taken from.
+  `VAR_TARGET` has to exceed what a loaded block takes of VAR: 50 000 bytes in the `v1.3.14` runs,
+  above that node's 37 500-byte share, and 90 000 bytes on `v1.3.15`, above the about 86 000 bytes
+  SKA1's four load transactions leave of the block for VAR and stake transactions.
 
 Both go through wallet RPC to alpha.
 
@@ -558,7 +570,8 @@ At 10, swaps would pay less than the VAR traffic they compete with.
   (see the measurements below). Coin selection takes the largest coins first, so otherwise it
   would fund from a few big ones.
   - **Pass:** a 2.1 VAR order, 215 inputs at `MaxFeeRate` 100, which the outputs cover, is
-    refused at funding: its swap, about 35 700 bytes, would never confirm (step 5, item 5).
+    refused at funding: its swap, about 35 700 bytes, would never confirm on node `v1.3.14`
+    (step 5, item 5).
   - **Pass:** the largest order that funds, stepping down 0.01 VAR from 2.1, is within two
     inputs of the 29 500-byte cap by the driver's size estimate, and its swap confirms within
     3 blocks of its broadcast.
@@ -609,8 +622,39 @@ at.
   paying more than the load was mined ahead of it, and a small one paying less fit into the room
   the load transactions left: in block 290, the sweep's transactions at 23.6 atoms/B and up came
   before 9 load transactions at 23.4, and those at 21.2 and 22.4 after them. A near-cap swap has
-  no such room to fit into: at 24 atoms/B it went ahead of the load at 23.1. So no run had the
-  DEX compete with VAR traffic paying its rate or more.
+  no such room to fit into: at 24 atoms/B it went ahead of the load at 23.1. So none of these
+  runs had the DEX compete with VAR traffic paying its rate or more.
+
+**Measured** on 2026-12-02, in CI and not on a local harness: node, wallet and ctl `v1.3.15`, one
+harness, under the load from height 181. Every `v1.3.15` figure below is read from the log of one
+job, or derived from it (the SKA1 transactions per block): the VAR nightly of the pull request that
+moved this repository's pins to `v1.3.15` (#64), run 46907758805, job "VAR trade tests (load)", on
+head `6522e8e7`. Nothing in this paragraph was run for this file, and a figure the log does not
+carry stays as measured at `v1.3.14` above.
+`load.sh check` passed for every block from 181 to 254, 74 blocks.
+
+- **Block space:** each block mined 288 944 to 289 820 bytes of SKA1 load, four transactions,
+  and left 216 711 bytes of SKA1 load in the mempool. It mined 70 630 to 78 566 bytes of VAR load
+  in 73 blocks, and 48 491 in block 253, which carried the large swap; 14 872 to 44 616 bytes of
+  VAR load were left over.
+- **Trade tests:** `success`, `nomakerredeem` and `notakerswap` on `varbtc` pass, each with client
+  1 as maker and then client 2 as maker, within their own timeouts. The
+  load's rate at each broadcast was 23.1 to 25.3 atoms/B.
+- **The VAR transactions:** 6 swaps (the large swap among them), 2 redeems and 3 refunds, every
+  one mined 1 block after its broadcast except one swap, 2 blocks. The report marks 3 swap
+  broadcasts "not seen" by a load step, which means they entered after the last step before the
+  block that mined them. The swaps
+  paid 24, 24, 24.1, 26, 38 and 117.6 atoms/B, the redeems 24.1 and 40.1, the refunds 24.1, 26.1
+  and 41.1. On `v1.3.14` the swaps paid 24 to 24.1, the redeems 24.1 and the refunds 40.3. The
+  swap at 117.6 atoms/B, the one mined 2 blocks after its broadcast, was assigned 38 atoms/B by
+  the client ("Prescribed var fee rate 24 looks low, using 38"); the log does not say why it paid
+  117.6, and it is not explained here.
+- **`TestLargeSwapUnderLoad`:** one run. It refused the 2.1 VAR order at funding (2.4 VAR in 240
+  outputs) and funded 175 inputs, a swap of 29 034 serialized bytes at 24 atoms/B (its estimate
+  24, the load's 23.1), broadcast at height 252 and mined at 253, 1 block later.
+- **Not carried by that log, so the `v1.3.14` figures above stand as measured there:** the
+  estimate's 0.25-second sampling around each block, the fee-rate sweep (the nightly does not run
+  it), the repeats of the large swap and what the runs do not show.
 
 ## Step 10. Item 8: staker-fee outputs
 

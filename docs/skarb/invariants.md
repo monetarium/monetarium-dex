@@ -273,11 +273,10 @@ Moved here from the PoC file; the number is kept.
   the DEX stores for the wallet, which item 15 keeps current (DEX [`client/core/trade.go:2059`][dex:client/core/trade.go:2059],
   [`:2084`][dex:client/core/trade.go:2084], [`:2111`][dex:client/core/trade.go:2111],
   [`:3028`][dex:client/core/trade.go:3028]).
-- **VAR lock times under SKA load:** in the PoC's load runs, with SKA filling its share and VAR
-  traffic filling VAR's 10%, every DEX VAR transaction, paying at or above the load's rate, was
-  mined 1 block after its broadcast
-  ([`../var-port/plan.md`](../var-port/plan.md), step 9). Blocks are 5 minutes apart on
-  mainnet, against lock times of hours.
+- **VAR lock times under SKA load:** in the PoC's load runs on node `v1.3.14`, with SKA filling its
+  share and VAR traffic filling VAR's 10%, every DEX VAR transaction, paying at or above the load's
+  rate, was mined 1 block after its broadcast ([`../var-port/plan.md`](../var-port/plan.md), step
+  9). Blocks are 5 minutes apart on mainnet, against lock times of hours.
 - **Private redeem and refund** come with DCRDEX `release-v1.1`; no invariant here needs them.
 
 [dex:client/asset/mon/mon.go:2875-2888]: https://github.com/monetarium/monetarium-dex/blob/49a91dc7b1d64a28bd35f6da020a5dd70fded300/client/asset/mon/mon.go#L2875-L2888
