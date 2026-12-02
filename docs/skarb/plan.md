@@ -43,23 +43,20 @@ transaction messages is dropped, and wallet main still disconnects a peer for an
 (WAL [`p2p/peering.go:1255-1259`][wallet:p2p/peering.go:1255-1259]): the dropped change
 tolerated the same transaction arriving twice, and wallet PR #24, in `v1.3.14`, fixed a
 different cause of the same disconnect.
-The release:
+The release is done:
 
-- A release candidate, built by hand with no tag: a wallet main commit at or past WAL, taken
-  once one more follow-up PR is merged, built against the node commit the next node release
-  will be tagged at. It passes the simnet check named in wallet PR #32's live check (a relayed VSP fee
-  transaction is held published and resent to a new peer) three runs out of three, and the
-  wallet daemon on it runs on testnet.
+- Wallet `v1.3.15` was released on 2026-11-30 with node and ctl, which the release script
+  releases together. It is cut on a wallet main commit past WAL, by a commit that pins the
+  wallet to node `v1.3.15` and bumps the version constants, so it has the maturity and dust
+  fixes.
 - Skarb was run on testnet on the release, in step 2's PR (`monetarium/skarb-wallet` #74): SPV
   sync, VAR and SKA1 sends, and a ticket bought through the testnet VSP with its fee mined. No
   "received unrequested tx" disconnect was seen; one in the SPV log would reopen the dropped
   duplicate-message change above.
-- The tag ships with the next node release, since the release script releases node, wallet and
-  ctl together. It is cut on top of the candidate, by a commit that pins the wallet to that node
-  release and bumps the version constants, so it has the maturity and dust fixes.
 
-**Done when** the items above are done, the tag's own tests pass, and this repository's pins
-(PoC plan, Versions) move to that release with the PoC plan's step 1a per-PR harness job green.
+**Done:** the wallet's build and test run on the `v1.3.15` tag push passed, and this
+repository's pins (PoC plan, Versions) moved to that release, with the PoC plan's step 1a
+per-PR harness job green, in `monetarium/monetarium-dex` #64.
 
 ## Step 2. Skarb on the wallet release, `skarb-wallet`
 
@@ -641,7 +638,6 @@ pass in each run.
 - **Skarb Wallet PRs:** the `skarb-wallet` PRs of steps 2, 5, 6 and 7 are written by this
   repository's developers, with their testnet checks; the Skarb developer reviews and approves
   them and cuts the Skarb Wallet releases.
-- **Handled outside this plan:** who cuts step 1's wallet tag, with the wallet release work.
 - **The Skarb release that offers trading** needs steps 5-7, plus a check for a neutrino release
   containing `8334ad3` (step 5's BTC known limit); if one exists, the bump lands first: its own PR
   with tests, moving this repository's pin ([`go.mod:58`][dex:go.mod:58]; it may need a btcwallet
