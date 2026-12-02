@@ -1950,15 +1950,24 @@ func (dcr *ExchangeWallet) FundOrder(ord *asset.Order) (asset.Coins, []dex.Bytes
 			// Force a split if funding failure may be due to reserves.
 			dcr.log.Infof("Retrying order funding with a forced split transaction to help respect reserves.")
 			useSplit = true
-			keepForSplitToo := reserves + (bumpedMaxRate * dexmon.P2PKHInputSize) // so we fail before split() if it's really that tight
-			coins, redeemScripts, sum, inputsSize, err = dcr.fund(keepForSplitToo,
-				orderEnough(ord.Value, ord.MaxSwapCount, bumpedMaxRate, useSplit))
 			// And make an extra output for the reserves amount plus additional
 			// fee buffer (double) to help avoid this for a while in the future.
 			// This also deals with mixing wallets not having usable change.
 			extraSplitOutput = reserves + bondsFeeBuffer(cfg.feeRateLimit)
+			// That output holds the reserves, so keep nothing else back, but
+			// select coins that pay it and the split's fees too.
+			splitCost := extraSplitOutput + bumpedMaxRate*(splitTxBaggage+dexmon.P2PKHOutputSize)
+			enough := orderEnough(ord.Value, ord.MaxSwapCount, bumpedMaxRate, true)
+			coins, redeemScripts, sum, inputsSize, err = dcr.fund(0, func(sum uint64, size uint32, unspent *compositeUTXO) (bool, uint64) {
+				ok, excess := enough(sum, size, unspent)
+				return ok && excess >= splitCost, 0
+			})
 		}
 		if err != nil {
+			if extraSplitOutput > 0 {
+				return nil, nil, 0, fmt.Errorf("error funding order value of %s VAR with a split that keeps %s VAR for bonds: %w",
+					amount(ord.Value), amount(extraSplitOutput), err)
+			}
 			return nil, nil, 0, fmt.Errorf("error funding order value of %s VAR: %w",
 				amount(ord.Value), err)
 		}
@@ -6039,6 +6048,10 @@ func isMixTx(tx *wire.MsgTx) (isMix bool, mixDenom int64) {
 	return isMixedSplitTx(tx)
 }
 
+// errNotVAR is idUnknownTx's answer for an SKA transaction, which has no place
+// in the VAR wallet's history.
+var errNotVAR = errors.New("not a VAR transaction")
+
 // idUnknownTx identifies the type and details of a transaction either made
 // or received by the wallet.
 func (dcr *ExchangeWallet) idUnknownTx(ctx context.Context, ltxr *ListTransactionsResult) (*asset.WalletTransaction, error) {
@@ -6049,6 +6062,11 @@ func (dcr *ExchangeWallet) idUnknownTx(ctx context.Context, ltxr *ListTransactio
 	tx, err := dcr.wallet.GetTransaction(ctx, txHash)
 	if err != nil {
 		return nil, fmt.Errorf("GetTransaction error: %v", err)
+	}
+	// The wallet's listing carries no coin type: take the transaction's coin as
+	// consensus does.
+	if wire.GetPrimaryCoinType(tx.MsgTx) != cointype.CoinTypeVAR {
+		return nil, errNotVAR
 	}
 
 	var totalIn uint64
@@ -6397,6 +6415,9 @@ func (dcr *ExchangeWallet) addUnknownTransactionsToHistory(tip uint64) {
 			continue
 		}
 		wt, err := dcr.idUnknownTx(dcr.ctx, &tx)
+		if errors.Is(err, errNotVAR) {
+			continue
+		}
 		if err != nil {
 			dcr.log.Errorf("error identifying transaction: %v", err)
 			continue
@@ -6450,8 +6471,8 @@ func (dcr *ExchangeWallet) syncTxHistory(ctx context.Context, tip uint64) {
 
 	dcr.addUnknownTransactionsToHistory(tip)
 
-	pendingTxsCopy := make(map[chainhash.Hash]btc.ExtendedWalletTx, len(dcr.pendingTxs))
 	dcr.pendingTxsMtx.RLock()
+	pendingTxsCopy := make(map[chainhash.Hash]btc.ExtendedWalletTx, len(dcr.pendingTxs))
 	for hash, tx := range dcr.pendingTxs {
 		pendingTxsCopy[hash] = *tx
 	}
@@ -6554,14 +6575,15 @@ func (dcr *ExchangeWallet) markTxAsSubmitted(txHash *chainhash.Hash) {
 
 	dcr.pendingTxsMtx.Lock()
 	wt, found := dcr.pendingTxs[*txHash]
+	if found {
+		wt.Submitted = true // under the lock: syncTxHistory copies it
+	}
 	dcr.pendingTxsMtx.Unlock()
 
 	if !found {
 		dcr.log.Errorf("Transaction %s not found in pending txs", txHash)
 		return
 	}
-
-	wt.Submitted = true
 
 	dcr.emit.TransactionNote(wt.WalletTransaction, true)
 }
