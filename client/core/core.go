@@ -4537,7 +4537,7 @@ func (c *Core) generateCredentials(pw []byte, optionalSeed *string) (encrypt.Cry
 	}
 
 	var seed []byte
-	defer encode.ClearBytes(seed)
+	defer func() { encode.ClearBytes(seed) }() // the seed set below, not this nil
 	var bday time.Time
 	var mnemonicSeed string
 	if optionalSeed == nil {
