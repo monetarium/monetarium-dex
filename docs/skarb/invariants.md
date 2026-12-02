@@ -3,11 +3,11 @@
 VAR/BTC and VAR/LTC trading inside the Skarb wallet, after the proof of concept (PoC). The PoC's
 invariants, [`../var-port/invariants.md`](../var-port/invariants.md) items 1-10, still hold.
 They were tested on the DEX driver's own RPC and SPV wallets, on the `monetarium-wallet`
-library this repository pins. Skarb builds against its own vendored copy of that library (SKARB
-[`go.mod:132`][skarb:go.mod:132]), which also signs the DEX's VAR transactions (DEX
-[`client/asset/mon/spv.go:753`][dex:client/asset/mon/spv.go:753]), so items 1 and 2 carry over to
-Skarb once steps 1-2 of [`plan.md`](plan.md) replace that copy with a wallet release at or past
-the release this repository pins. This file adds what Skarb changes: the VAR wallet is Skarb's
+library this repository pins. Skarb built against its own vendored copy of that library (SKARB
+[`go.mod:132`][skarb:go.mod:132]), the library that signs the DEX's VAR transactions (DEX
+[`client/asset/mon/spv.go:753`][dex:client/asset/mon/spv.go:753]), until steps 1-2 of
+[`plan.md`](plan.md) replaced that copy with wallet `v1.3.15`, the release this repository pins,
+so items 1 and 2 carry over to Skarb. This file adds what Skarb changes: the VAR wallet is Skarb's
 own, joined to the DEX through a seam; the users are real users on mainnet; and the app runs only
 while the user keeps it open.
 
@@ -72,18 +72,18 @@ Versions read, each citation linking to the file at that commit:
 Moved here from the PoC file; the number is kept.
 
 - **Side:** client, Skarb's embedded wallet.
-- **Why it can break:** Skarb's vendored wallet differs from the node in two places that wallet
+- **Why it can break:** Skarb's vendored wallet differed from the node in two places that wallet
   main has fixed. `v1.3.14` still has both bugs; `v1.3.15` has both fixes.
-  - **Maturity:** it applies coinbase maturity only to coinbase outputs, not to outputs of
+  - **Maturity:** it applied coinbase maturity only to coinbase outputs, not to outputs of
     transactions with an expiry (SKARB
     [`_vendored/monetarium-wallet/wallet/wallet.go:4619-4624`][skarb:_vendored/monetarium-wallet/wallet/wallet.go:4619-4624]);
     the node requires it for both (NODE
     [`validate.go:4247-4258`][node:internal/blockchain/validate.go:4247-4258]; WAL
     [`wallet/wallet.go:4599-4607`][wallet:wallet/wallet.go:4599-4607]). The server accepts
     such a coin; the swap is then rejected (`ErrExpiryTxSpentEarly`).
-  - **Dust:** its dust rule leaves out the coin-type byte (SKARB
+  - **Dust:** its dust rule left out the coin-type byte (SKARB
     [`_vendored/monetarium-wallet/wallet/txrules/rules.go:52-64`][skarb:_vendored/monetarium-wallet/wallet/txrules/rules.go:52-64]),
-    so transactions it builds itself (tickets, VSP fees) can carry change the node calls dust.
+    so transactions it built itself (tickets, VSP fees) could carry change the node calls dust.
 - **Exposed by:** a Skarb wallet that receives a transaction with an expiry and places and
   fills an order within coinbase maturity; a Skarb-built transaction whose change sits just
   above the vendored dust threshold.
