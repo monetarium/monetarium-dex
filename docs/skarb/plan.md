@@ -31,7 +31,7 @@ back on this repository's fork.
 ## Step 1. A wallet release with both of item 11's fixes, `monetarium-wallet`
 
 Item 11's maturity and dust fixes landed on wallet main; `v1.3.15` is the first tag with both.
-Skarb's vendored copy is `v1.3.10` plus local changes, among them one that drops duplicate
+Skarb's vendored copy was `v1.3.10` plus local changes, among them one that drops duplicate
 transaction messages from a peer instead of disconnecting it (SKARB
 [`go.mod:127-132`][skarb:go.mod:127-132]), and others in SPV relay, coin selection, the
 spendable-output list, VSP fee payment and transaction queries.
@@ -61,7 +61,7 @@ plan's step 1a per-PR harness job green, in `monetarium/monetarium-dex` #64.
 
 Skarb drops `_vendored/monetarium-wallet` and the `replace` line, takes the step 1 tag and the
 node release that tag pins, and a Skarb Wallet release is cut on it. Importing this repository
-later pulls in the same node and wallet release; the vendored copy is `v1.3.10` on node modules `v1.3.6`.
+later pulls in the same node and wallet release; the vendored copy was `v1.3.10` on node modules `v1.3.6`.
 
 **Tests**, item 11, on simnet (coinbase maturity 16), in `skarb-wallet`:
 
@@ -73,7 +73,14 @@ later pulls in the same node and wallet release; the vendored copy is `v1.3.10` 
   node calls dust: either no change output, or change of at least the node's threshold. The case
   is change just above the vendored copy's threshold and below the node's.
 
-**Done when** both tests pass and the Skarb release is out.
+**Done:** the tests pass on wallet `v1.3.15`, as `TestSimnetMaturity` and the three
+`TestSimnetDust*` cases in `libwallet/simnet_harness_test.go` (`monetarium/skarb-wallet` #74,
+merged on 2026-12-02). The file is behind the `simnetharness` build tag and needs a
+`monetarium-node` binary, so a plain `go test` does not run it. On the vendored copy the
+maturity case bought the ticket instead of refusing, the node did not hold the send or the ticket
+(the wallet reported both as published), and the VSP fee case failed earlier, so it was not seen
+failing for dust; it pays the fee from a separate coin, not from the split's
+output as mainnet does. Skarb Wallet 0.1.8, built on wallet `v1.3.15`, was released the same day.
 
 ## Step 3. A VAR wallet type over a host's in-process wallet, `client/asset/mon`
 
@@ -431,7 +438,7 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
 
 **Measured** on 2026-11-24, before this step is built: the native BTC and LTC wallets inside Skarb.
 Skarb `3e8790c`, this repository at `22e8b260`, `monetarium-wallet` `2c5d237e` in place of the
-vendored copy (as step 2 will, here at wallet main rather than step 1's tag), node modules
+vendored copy (as step 2 did, here at wallet main rather than step 1's tag), node modules
 `v1.3.14`. The simnet runs used this repository's BTC, LTC and `dcrdex` harnesses, on Bitcoin Core
 v29.5.0 and Litecoin Core v0.21.4. The sync, restore and bond runs used a throwaway main in Skarb's
 module that imports the same packages and calls core's `InitializeClient`, `Login` and
@@ -629,7 +636,7 @@ pass in each run.
 ## Order and dependencies
 
 - **Step 1** first. Step 1's testnet run of Skarb was done in **step 2**'s PR; step 2's
-  release needs the tag.
+  release was cut on the tag.
 - **Steps 3 and 4** live in this repository and need neither, so they can run alongside steps
   1 and 2.
 - **Step 5** needs steps 2, 3 and 4. **Steps 6 and 7** need step 5. Steps 5 and 7 also need their

@@ -36,9 +36,10 @@ SRC=$(cd "$(dirname "$0")" && pwd)
 SKA1_SHARE=337500
 SKA1_TARGET=450000 # SKA1 load kept in the mempool before each block
 # VAR load kept in the mempool before each block. It has to exceed VAR's room in a loaded
-# block: on node v1.3.15 that is what SKA1's four load transactions (about 289 000 B) leave of
-# the 375 000 B block, about 86 000 B (v1.3.14 took VAR's 37 500 B share). 90 000 is that plus
-# one load transaction (about 3 700 B), rounded up.
+# block. On node v1.3.15 that room is at most what SKA1's four load transactions (about
+# 289 000 B) leave of the 375 000 B block, about 86 000 B (v1.3.14 took VAR's 37 500 B share),
+# and the loaded blocks of one run mined at most 78 600 B of VAR load. 90 000 is the 86 000
+# plus one load transaction (about 3 700 B), rounded up.
 VAR_TARGET=90000
 SKA1_OUTS=2000     # outputs per SKA1 transaction: about 72 000 bytes, under the 100 000 standard size
 VAR_OUTS=100       # outputs per VAR transaction: about 3 700 bytes
