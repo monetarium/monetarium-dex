@@ -256,9 +256,9 @@ Item 11 and the Skarb stage's other invariants are in
   [`dcr.go:5794-5806`][dex:client/asset/dcr/dcr.go:5794-5806]), so staking through the DEX wallet
   could pick a Decred VSP; the ticket is published before the VSP fee fails. Staking through
   DCRDEX is outside the PoC, and Skarb has its own VSP client.
-- **SKA activity is invisible or shown as VAR** in the DEX wallet: an SKA receipt shows as a
-  0-VAR receive, and an address that received only SKA is handed out again (it counts VAR
-  only). Display only; for the Skarb screens.
+- **SKA activity is invisible** in the DEX wallet: its history leaves SKA transactions out, and
+  an address that received only SKA is handed out again (it counts VAR only). Display only; for
+  the Skarb screens.
 - **Harness facts** (for the plan): SKA1 on simnet is emitted only at heights 150-250 with a fixed
   key (NODE [`chaincfg/simnetparams.go:653-668`][node:chaincfg/simnetparams.go:653-668],
   [`internal/blockchain/ska_emission.go:42-45`][node:internal/blockchain/ska_emission.go:42-45],

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"math/rand"
 	"os"
 	"reflect"
@@ -4803,6 +4804,20 @@ func TestIDUnknownTx(t *testing.T) {
 		tx              *wire.MsgTx
 		validateAddress map[string]*walletjson.ValidateAddressResult
 		exp             *asset.WalletTransaction
+		expErr          error
+	}
+
+	// SKA1 receive: an SKA transaction paying the account is no VAR one.
+	skaReceiveTx := &wire.MsgTx{
+		TxIn:  []*wire.TxIn{wire.NewTxIn(&wire.OutPoint{}, 0, nil)},
+		TxOut: []*wire.TxOut{{CoinType: 1, SKAValue: new(big.Int).Mul(big.NewInt(1000), big.NewInt(1e18)), PkScript: tP2PKH}},
+	}
+	// The same behind a zero-value VAR output: the node's mixed-output rule
+	// counts VAR by value, and a transaction's coin is its first non-VAR output's.
+	skaAfterVARTx := &wire.MsgTx{
+		TxIn: []*wire.TxIn{wire.NewTxIn(&wire.OutPoint{}, 0, nil)},
+		TxOut: []*wire.TxOut{wire.NewTxOut(0, cpPkScript),
+			{CoinType: 1, SKAValue: new(big.Int).Mul(big.NewInt(1000), big.NewInt(1e18)), PkScript: tP2PKH}},
 	}
 
 	// Ticket Tx
@@ -4989,6 +5004,24 @@ func TestIDUnknownTx(t *testing.T) {
 				Amount: toAtoms(1),
 			},
 		},
+		{
+			name: "SKA1 receive",
+			ltr: &ListTransactionsResult{
+				TxType: &regularTx,
+				TxID:   skaReceiveTx.TxHash().String(),
+			},
+			tx:     skaReceiveTx,
+			expErr: errNotVAR,
+		},
+		{
+			name: "SKA1 receive after a zero VAR output",
+			ltr: &ListTransactionsResult{
+				TxType: &regularTx,
+				TxID:   skaAfterVARTx.TxHash().String(),
+			},
+			tx:     skaAfterVARTx,
+			expErr: errNotVAR,
+		},
 	}
 
 	runTest := func(tt *test) {
@@ -5000,6 +5033,12 @@ func TestIDUnknownTx(t *testing.T) {
 				tx: tt.tx,
 			}
 			wt, err := wallet.idUnknownTx(context.Background(), tt.ltr)
+			if tt.expErr != nil {
+				if !errors.Is(err, tt.expErr) {
+					t.Fatalf("%s: want error %v, got %v and %+v", tt.name, tt.expErr, err, wt)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("%s: unexpected error: %v", tt.name, err)
 			}
