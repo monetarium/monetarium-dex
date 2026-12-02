@@ -5138,3 +5138,95 @@ func fromCoinStr(s string) float64 {
 func toCoinStr(v float64) string {
 	return strconv.FormatFloat(v, 'f', 8, 64)
 }
+
+// TestFundOrderForcedSplit funds an order that the reserves force into a split
+// with an extra output for them: from coins that pay that output and the
+// split's fees at the order's maximum rate, the split is sent; from coins an
+// atom short, or short of all but the reserves, the order is refused.
+func TestFundOrderForcedSplit(t *testing.T) {
+	wallet, node, shutdown := tNewWallet()
+	defer shutdown()
+	node.newAddr = tPKHAddr
+	node.changeAddr = tPKHAddr
+	node.signFunc = func(msgTx *wire.MsgTx) (*wire.MsgTx, bool, error) {
+		return signFunc(msgTx, dexmon.P2PKHSigScriptSize)
+	}
+	wallet.config().useSplitTx = false
+	const reserves = 5e7
+	wallet.bondReserves.Store(reserves)
+
+	extraOutput := reserves + bondsFeeBuffer(wallet.config().feeRateLimit)
+	var bump string // the swap fee bump option, none if empty
+	var rate uint64 // the bumped maximum rate the coins are selected at
+	var orderFunds, enough, tooFew uint64
+	setBump := func(b string, bumped uint64) {
+		bump, rate = b, bumped
+		orderFunds = calc.RequiredOrderFunds(tLotSize, dexmon.P2PKHInputSize, 1, dexmon.InitTxSizeBase, dexmon.InitTxSize, rate)
+		enough = orderFunds + extraOutput + rate*(splitTxBaggage+dexmon.P2PKHOutputSize)
+		tooFew = orderFunds + reserves + rate*dexmon.P2PKHInputSize + 1 // more than the reserves and an input's fee, short of the split
+	}
+	fund := func(coins ...uint64) error {
+		t.Helper()
+		node.sentRawTx = nil
+		wallet.fundingCoins = make(map[outPoint]*fundingCoin)
+		node.unspent = nil
+		var total uint64
+		for i, coin := range coins {
+			node.unspent = append(node.unspent, walletjson.ListUnspentResult{
+				TxID:          tTxID,
+				Vout:          uint32(i),
+				Address:       tPKHAddr.String(),
+				Account:       tAcctName,
+				Amount:        toCoinStr(float64(coin) / 1e8),
+				Confirmations: 1,
+				ScriptPubKey:  hex.EncodeToString(tP2PKHScript),
+				Spendable:     true,
+			})
+			total += coin
+		}
+		node.balanceResult = &walletjson.GetBalanceResult{
+			Balances: []walletjson.GetAccountBalanceResult{tAcctBal(toCoinStr(float64(total) / 1e8))},
+		}
+		ord := &asset.Order{
+			Version:       version,
+			Value:         tLotSize,
+			MaxSwapCount:  1,
+			MaxFeeRate:    tDCR.MaxFeeRate,
+			FeeSuggestion: tDCR.MaxFeeRate, // the split pays the rate its coins are selected at, bumped
+		}
+		if bump != "" {
+			ord.Options = map[string]string{"swapfeebump": bump}
+		}
+		_, _, _, err := wallet.FundOrder(ord)
+		return err
+	}
+
+	for _, b := range []struct {
+		bump   string
+		bumped uint64
+	}{{"", tDCR.MaxFeeRate}, {"1.5", tDCR.MaxFeeRate * 3 / 2}} {
+		setBump(b.bump, b.bumped)
+		for _, coins := range [][]uint64{{enough}, {tooFew, 8e6}} {
+			if err := fund(coins...); err != nil {
+				t.Fatalf("forced split from %v atoms, bump %q: %v", coins, bump, err)
+			}
+			if node.sentRawTx == nil || len(node.sentRawTx.TxIn) != len(coins) || len(node.sentRawTx.TxOut) < 2 ||
+				node.sentRawTx.TxOut[1].Value != int64(extraOutput) {
+				t.Fatalf("forced split from %v atoms, bump %q, not sent from all of them with its %d atom reserve output", coins, bump, extraOutput)
+			}
+		}
+
+		for _, coin := range []uint64{tooFew, enough - 1} {
+			err := fund(coin)
+			if !errors.Is(err, asset.ErrInsufficientBalance) {
+				t.Fatalf("funding %d atoms, bump %q, short of the split's reserve output: %v, want insufficient balance", coin, bump, err)
+			}
+			if node.sentRawTx != nil {
+				t.Fatalf("a split was sent from %d atoms, bump %q", coin, bump)
+			}
+			if len(wallet.fundingCoins) != 0 {
+				t.Fatalf("%d coins left locked", len(wallet.fundingCoins))
+			}
+		}
+	}
+}

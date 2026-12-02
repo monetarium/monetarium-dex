@@ -1950,15 +1950,24 @@ func (dcr *ExchangeWallet) FundOrder(ord *asset.Order) (asset.Coins, []dex.Bytes
 			// Force a split if funding failure may be due to reserves.
 			dcr.log.Infof("Retrying order funding with a forced split transaction to help respect reserves.")
 			useSplit = true
-			keepForSplitToo := reserves + (bumpedMaxRate * dexmon.P2PKHInputSize) // so we fail before split() if it's really that tight
-			coins, redeemScripts, sum, inputsSize, err = dcr.fund(keepForSplitToo,
-				orderEnough(ord.Value, ord.MaxSwapCount, bumpedMaxRate, useSplit))
 			// And make an extra output for the reserves amount plus additional
 			// fee buffer (double) to help avoid this for a while in the future.
 			// This also deals with mixing wallets not having usable change.
 			extraSplitOutput = reserves + bondsFeeBuffer(cfg.feeRateLimit)
+			// That output holds the reserves, so keep nothing else back, but
+			// select coins that pay it and the split's fees too.
+			splitCost := extraSplitOutput + bumpedMaxRate*(splitTxBaggage+dexmon.P2PKHOutputSize)
+			enough := orderEnough(ord.Value, ord.MaxSwapCount, bumpedMaxRate, true)
+			coins, redeemScripts, sum, inputsSize, err = dcr.fund(0, func(sum uint64, size uint32, unspent *compositeUTXO) (bool, uint64) {
+				ok, excess := enough(sum, size, unspent)
+				return ok && excess >= splitCost, 0
+			})
 		}
 		if err != nil {
+			if extraSplitOutput > 0 {
+				return nil, nil, 0, fmt.Errorf("error funding order value of %s VAR with a split that keeps %s VAR for bonds: %w",
+					amount(ord.Value), amount(extraSplitOutput), err)
+			}
 			return nil, nil, 0, fmt.Errorf("error funding order value of %s VAR: %w",
 				amount(ord.Value), err)
 		}
