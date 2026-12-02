@@ -54,9 +54,8 @@ The release is done:
   "received unrequested tx" disconnect was seen; one in the SPV log would reopen the dropped
   duplicate-message change above.
 
-**Done:** the wallet's build and test run on the `v1.3.15` tag push passed, and this
-repository's pins (PoC plan, Versions) moved to that release, with the PoC plan's step 1a
-per-PR harness job green, in `monetarium/monetarium-dex` #64.
+**Done:** this repository's pins (PoC plan, Versions) moved to that release, with the PoC
+plan's step 1a per-PR harness job green, in `monetarium/monetarium-dex` #64.
 
 ## Step 2. Skarb on the wallet release, `skarb-wallet`
 
