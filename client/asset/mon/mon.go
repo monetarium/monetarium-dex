@@ -6471,8 +6471,8 @@ func (dcr *ExchangeWallet) syncTxHistory(ctx context.Context, tip uint64) {
 
 	dcr.addUnknownTransactionsToHistory(tip)
 
-	pendingTxsCopy := make(map[chainhash.Hash]btc.ExtendedWalletTx, len(dcr.pendingTxs))
 	dcr.pendingTxsMtx.RLock()
+	pendingTxsCopy := make(map[chainhash.Hash]btc.ExtendedWalletTx, len(dcr.pendingTxs))
 	for hash, tx := range dcr.pendingTxs {
 		pendingTxsCopy[hash] = *tx
 	}
@@ -6575,14 +6575,15 @@ func (dcr *ExchangeWallet) markTxAsSubmitted(txHash *chainhash.Hash) {
 
 	dcr.pendingTxsMtx.Lock()
 	wt, found := dcr.pendingTxs[*txHash]
+	if found {
+		wt.Submitted = true // under the lock: syncTxHistory copies it
+	}
 	dcr.pendingTxsMtx.Unlock()
 
 	if !found {
 		dcr.log.Errorf("Transaction %s not found in pending txs", txHash)
 		return
 	}
-
-	wt.Submitted = true
 
 	dcr.emit.TransactionNote(wt.WalletTransaction, true)
 }
