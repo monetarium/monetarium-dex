@@ -47,6 +47,7 @@ func tOpenWallet(t *testing.T, params *chaincfg.Params, pw []byte) *wallet.Walle
 func tNewHostWallet() (*ExchangeWallet, *tDcrWallet, func()) {
 	nw, dcrw, shutdown := tNewNativeWallet()
 	ew := nw.ExchangeWallet
+	nw.spvw.dcrWallet = &hostAccount{dcrWallet: dcrw}
 	ew.wallet = &hostSPVWallet{spvWallet: nw.spvw}
 	ew.walletType = WalletTypeHost
 	return ew, dcrw, shutdown
@@ -142,6 +143,35 @@ func TestHostWalletHistory(t *testing.T) {
 		(&chainhash.Hash{3}).String(): true}
 	if !maps.Equal(got, want) {
 		t.Errorf("native: listed %v (txid: send), want %v", got, want)
+	}
+}
+
+// TestHostWalletRenamed: after the host renames the account, the DEX's calls
+// read it under its new name, and a name the wallet reads as every account is
+// refused.
+func TestHostWalletRenamed(t *testing.T) {
+	ew, dcrw, shutdown := tNewHostWallet()
+	defer shutdown()
+	dcrw.acctName = "renamed"
+	dcrw.unspents = []*walletjson.ListUnspentResult{{Account: "renamed"}}
+	if us, err := ew.wallet.Unspents(tCtx, tAcctName); err != nil || len(us) != 1 {
+		t.Errorf("%d outputs listed after a rename (%v), want 1", len(us), err)
+	}
+	dcrw.acctName = "*"
+	if _, err := ew.wallet.LockedOutputs(tCtx, tAcctName); err == nil {
+		t.Error(`locked outputs read for an account named "*"`)
+	}
+
+	// With no name, the wallet would read every account.
+	dcrw.acctName, dcrw.acctNameErr = "", tErr
+	if _, err := ew.wallet.Unspents(tCtx, tAcctName); err == nil {
+		t.Error("outputs listed with the account's name unread")
+	}
+	if _, err := ew.wallet.LockedOutputs(tCtx, tAcctName); err == nil {
+		t.Error("locked outputs read with the account's name unread")
+	}
+	if _, err := ew.wallet.AccountOwnsAddress(tCtx, tPKHAddr, tAcctName); err == nil {
+		t.Error("address ownership read with the account's name unread")
 	}
 }
 

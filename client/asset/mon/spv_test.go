@@ -3,6 +3,7 @@
 package mon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -38,6 +39,8 @@ type tDcrWallet struct {
 	spvSyncer
 	knownAddr      wallet.KnownAddress
 	knownAddrErr   error
+	acctName       string // AccountName's answer, tAcctName if unset
+	acctNameErr    error
 	txsByHash      []*wire.MsgTx
 	txsByHashErr   error
 	acctBal        wallet.Balances
@@ -101,6 +104,10 @@ func (w *tDcrWallet) KnownAddress(ctx context.Context, a stdaddr.Address) (walle
 
 func (w *tDcrWallet) AccountNumber(ctx context.Context, accountName string) (uint32, error) {
 	return w.acctNums[accountName], nil
+}
+
+func (w *tDcrWallet) AccountName(ctx context.Context, accountNumber uint32) (string, error) {
+	return cmp.Or(w.acctName, tAcctName), w.acctNameErr
 }
 
 func (w *tDcrWallet) NextAccount(ctx context.Context, name string) (uint32, error) {
