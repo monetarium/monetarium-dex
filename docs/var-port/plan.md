@@ -627,11 +627,11 @@ at.
 
 **Measured** on 2026-12-02, in CI and not on a local harness: node, wallet and ctl `v1.3.15`, one
 harness, under the load from height 181. Every `v1.3.15` figure below is read from the log of one
-job, or derived from it (the SKA1 transactions per block): the VAR nightly of the pull request that
-moved this repository's pins to `v1.3.15` (#64), run 46907758805, job "VAR trade tests (load)", on
-head `6522e8e7`. Nothing in this paragraph was run for this file, and a figure the log does not
-carry stays as measured at `v1.3.14` above.
-`load.sh check` passed for every block from 181 to 254, 74 blocks.
+job, or derived from it (the SKA1 transactions per block, and with the driver's code the cause of
+the 117.6 atoms/B swap): the VAR nightly of the pull request that moved this repository's pins to
+`v1.3.15` (#64), run 46907758805, job "VAR trade tests (load)", on head `6522e8e7`. Nothing in this
+paragraph was run for this file, and a figure the log does not carry stays as measured at `v1.3.14`
+above. `load.sh check` passed for every block from 181 to 254, 74 blocks.
 
 - **Block space:** each block mined 288 944 to 289 820 bytes of SKA1 load, four transactions,
   and left 216 711 bytes of SKA1 load in the mempool. It mined 70 630 to 78 566 bytes of VAR load
@@ -640,15 +640,22 @@ carry stays as measured at `v1.3.14` above.
 - **Trade tests:** `success`, `nomakerredeem` and `notakerswap` on `varbtc` pass, each with client
   1 as maker and then client 2 as maker, within their own timeouts. The
   load's rate at each broadcast was 23.1 to 25.3 atoms/B.
-- **The VAR transactions:** 6 swaps (the large swap among them), 2 redeems and 3 refunds, every
-  one mined 1 block after its broadcast except one swap, 2 blocks. The report marks 3 swap
-  broadcasts "not seen" by a load step, which means they entered after the last step before the
-  block that mined them. The swaps
-  paid 24, 24, 24.1, 26, 38 and 117.6 atoms/B, the redeems 24.1 and 40.1, the refunds 24.1, 26.1
-  and 41.1. On `v1.3.14` the swaps paid 24 to 24.1, the redeems 24.1 and the refunds 40.3. The
-  swap at 117.6 atoms/B, the one mined 2 blocks after its broadcast, was assigned 38 atoms/B by
-  the client ("Prescribed var fee rate 24 looks low, using 38"); the log does not say why it paid
-  117.6, and it is not explained here.
+- **The VAR transactions:** 6 swaps (the large swap among them), 2 redeems and 3 refunds, every one
+  mined 1 block after its broadcast except one swap, 2 blocks. The report marks 3 swap broadcasts
+  "not seen" by a load step, which means they entered after the last step before the block that
+  mined them. The swaps paid 24, 24, 24.1, 26, 38 and 117.6 atoms/B, the redeems 24.1 and 40.1, the
+  refunds 24.1, 26.1 and 41.1. On `v1.3.14` the swaps paid 24 to 24.1, the redeems 24.1 and the
+  refunds 40.3. The swap at 117.6 atoms/B, the one mined 2 blocks after its broadcast, was assigned
+  38 atoms/B by the client ("Prescribed var fee rate 24 looks low, using 38"). Its split output
+  carried 25 400 atoms above the order's size, the funding margin at the market's `maxFeeRate` of
+  100 (254 bytes times 100). At 38 the change would have been about 15 800 atoms, under the driver's
+  dust bound of 606 times the rate it builds the swap at (23 028 atoms at 38), so no change output
+  was made and the whole margin went to the fee: 25 400 over 216 bytes is 117.6. This is the dust
+  rule the driver inherits from upstream's `dcr` driver (`client/asset/mon/mon.go:5247-5255`,
+  `dex/networks/mon/script.go:726-728`); a swap forgoes a change of less than 606 times the rate it
+  is built at this way. It is derived from the balance changes the log shows for the orders at 24
+  and 26 atoms/B and for the one assigned 38 that paid 117.6, and the transaction's outputs were not
+  read.
 - **`TestLargeSwapUnderLoad`:** one run. It refused the 2.1 VAR order at funding (2.4 VAR in 240
   outputs) and funded 175 inputs, a swap of 29 034 serialized bytes at 24 atoms/B (its estimate
   24, the load's 23.1), broadcast at height 252 and mined at 253, 1 block later.
