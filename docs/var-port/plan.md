@@ -52,12 +52,11 @@ Harness tests run on simnet.
 
 **Versions.**
 
-- **Node modules and the node binary:** `monetarium-node` `v1.3.14`.
-- **`monetarium-ctl`:** `v1.3.14`.
-- **Wallet:** `monetarium-wallet` main at a pinned commit, `42aa5102` or later, for both the
-  harness wallet binary and the library the native SPV wallet embeds. `v1.3.14` has neither the
-  maturity fix nor the dust fix that `../skarb/invariants.md` item 11 describes, so the PoC must
-  not embed it. When a wallet release contains both, the pin moves to that release.
+- **Node modules and the node binary:** `monetarium-node` `v1.3.15`.
+- **`monetarium-ctl`:** `v1.3.15`.
+- **Wallet:** `monetarium-wallet` `v1.3.15`, for both the harness wallet binary and the library
+  the native SPV wallet embeds. It contains the maturity fix and the dust fix that
+  `../skarb/invariants.md` item 11 describes; `v1.3.14` has neither.
 
 ## Step 1. Simnet harness, `dex/testing/var/`
 
@@ -73,8 +72,8 @@ premine and its own chain, so the harness mines from genesis.
   - root `~/dextest/var`, wiped on start;
   - credentials `user`/`pass`, wallet passphrase `abc`;
   - ports in the 196xx range, unused by the other harnesses;
-  - binaries from `VAR_BIN`, required: no fallback to `PATH`, where an installed release
-    wallet would pass for the pinned one.
+  - binaries from `VAR_BIN`, required: no fallback to `PATH`, where an installed wallet of
+    another version would pass for the pinned one.
 - **Nodes:** `alpha` (`--txindex` for the server, `--miningaddr`) and `beta` (connected to
   alpha). Both run with `--rejectnonstd`. Simnet accepts non-standard transactions by default,
   which skips the node's dust, 100 000-byte size and non-standard-input checks. Items 4 and 5
@@ -663,8 +662,8 @@ be 15 VAR, and an SKA staker-fee output is not subtracted.
 ## Item 11: Skarb stage, not the PoC
 
 Item 11's tests run in the Skarb stage, step 2 of [`../skarb/plan.md`](../skarb/plan.md). The
-DEX's own native SPV wallet avoids both problems by pinning a wallet commit past `v1.3.14` (see
-Versions).
+DEX's own native SPV wallet avoids both problems by pinning wallet `v1.3.15`, which has both fixes
+(see Versions).
 
 ## Upstream merges
 

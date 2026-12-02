@@ -2,8 +2,8 @@
 # SKA1 and VAR load on the VAR harness (docs/var-port/plan.md, step 9). While it is
 # on, mine-alpha runs `load.sh step` before every block. A step tops alpha's mempool
 # up with more SKA1 transactions than SKA1's share of the default 375 000-byte block
-# (337 500 bytes) takes, and more VAR transactions than VAR's 37 500-byte share
-# takes. The VAR ones pay alpha's estimatesmartfee rate, the rate the DEX uses.
+# (337 500 bytes) takes, and more VAR transactions than VAR's room in a block
+# takes (VAR_TARGET). The VAR ones pay alpha's estimatesmartfee rate, the rate the DEX uses.
 #
 #   load.sh on                start loading before every block
 #   load.sh off               stop
@@ -35,9 +35,13 @@ SRC=$(cd "$(dirname "$0")" && pwd)
 
 SKA1_SHARE=337500
 SKA1_TARGET=450000 # SKA1 load kept in the mempool before each block
-VAR_TARGET=50000   # VAR load kept in the mempool before each block
+# VAR load kept in the mempool before each block. It has to exceed VAR's room in a loaded
+# block: on node v1.3.15 that is what SKA1's four load transactions (about 289 000 B) leave of
+# the 375 000 B block, about 86 000 B (v1.3.14 took VAR's 37 500 B share). 90 000 is that plus
+# one load transaction (about 3 700 B), rounded up.
+VAR_TARGET=90000
 SKA1_OUTS=2000     # outputs per SKA1 transaction: about 72 000 bytes, under the 100 000 standard size
-VAR_OUTS=100       # outputs per VAR transaction: about 3 400 bytes
+VAR_OUTS=100       # outputs per VAR transaction: about 3 700 bytes
 # VAR per output: the wallet's dust limit for a P2SH output rises with the tx fee,
 # about 600 atoms per atom/B, so 0.001 VAR holds up to about 160 atoms/B.
 VAR_OUT_AMT=0.001
