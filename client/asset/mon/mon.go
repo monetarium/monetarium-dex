@@ -6039,6 +6039,10 @@ func isMixTx(tx *wire.MsgTx) (isMix bool, mixDenom int64) {
 	return isMixedSplitTx(tx)
 }
 
+// errNotVAR is idUnknownTx's answer for an SKA transaction, which has no place
+// in the VAR wallet's history.
+var errNotVAR = errors.New("not a VAR transaction")
+
 // idUnknownTx identifies the type and details of a transaction either made
 // or received by the wallet.
 func (dcr *ExchangeWallet) idUnknownTx(ctx context.Context, ltxr *ListTransactionsResult) (*asset.WalletTransaction, error) {
@@ -6049,6 +6053,11 @@ func (dcr *ExchangeWallet) idUnknownTx(ctx context.Context, ltxr *ListTransactio
 	tx, err := dcr.wallet.GetTransaction(ctx, txHash)
 	if err != nil {
 		return nil, fmt.Errorf("GetTransaction error: %v", err)
+	}
+	// The wallet's listing carries no coin type: take the transaction's coin as
+	// consensus does.
+	if wire.GetPrimaryCoinType(tx.MsgTx) != cointype.CoinTypeVAR {
+		return nil, errNotVAR
 	}
 
 	var totalIn uint64
@@ -6397,6 +6406,9 @@ func (dcr *ExchangeWallet) addUnknownTransactionsToHistory(tip uint64) {
 			continue
 		}
 		wt, err := dcr.idUnknownTx(dcr.ctx, &tx)
+		if errors.Is(err, errNotVAR) {
+			continue
+		}
 		if err != nil {
 			dcr.log.Errorf("error identifying transaction: %v", err)
 			continue
