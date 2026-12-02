@@ -64,6 +64,7 @@ const (
 type dcrWallet interface {
 	KnownAddress(ctx context.Context, a stdaddr.Address) (wallet.KnownAddress, error)
 	AccountNumber(ctx context.Context, accountName string) (uint32, error)
+	AccountName(ctx context.Context, accountNumber uint32) (string, error)
 	AddressAtIdx(ctx context.Context, account, branch, childIdx uint32) (stdaddr.Address, error)
 	AccountBalance(ctx context.Context, account uint32, confirms int32) (wallet.Balances, error)
 	LockedOutpoints(ctx context.Context, accountName string) ([]chainjson.TransactionInput, error)

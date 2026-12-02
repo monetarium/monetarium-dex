@@ -13,7 +13,10 @@ import (
 	"decred.org/dcrdex/dex"
 	"github.com/monetarium/monetarium-node/chaincfg"
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
+	"github.com/monetarium/monetarium-node/cointype"
+	chainjson "github.com/monetarium/monetarium-node/rpc/jsonrpc/types"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
+	walletjson "github.com/monetarium/monetarium-wallet/rpc/jsonrpc/types"
 	"github.com/monetarium/monetarium-wallet/wallet"
 )
 
@@ -73,7 +76,7 @@ func openHostWallet(chainParams *chaincfg.Params, log dex.Logger) (*hostSPVWalle
 	}
 	return &hostSPVWallet{
 		spvWallet: &spvWallet{
-			dcrWallet:   &extendedWallet{hw},
+			dcrWallet:   &hostAccount{dcrWallet: &extendedWallet{hw}, acct: handOver.acct},
 			spv:         handOver.syncer,
 			chainParams: chainParams,
 			log:         log.SubLogger("HOST"),
@@ -99,8 +102,8 @@ var _ Wallet = (*hostSPVWallet)(nil)
 // Connect starts the wallet's notifications and block cache, not the wallet
 // or a sync.
 func (w *hostSPVWallet) Connect(ctx context.Context) error {
-	// shortcut: the name is read once per connect, so a rename by the host
-	// fails the DEX's account calls until core reconnects the wallet.
+	// The name is only what Accounts reports, error text included: hostAccount
+	// reads every name as the account, so a rename by the host fails no call.
 	name, err := w.w.AccountName(ctx, w.acct)
 	if err != nil {
 		return fmt.Errorf("host account %d: %w", w.acct, err)
@@ -127,7 +130,53 @@ func (w *hostSPVWallet) ListSinceBlock(ctx context.Context, start int32) ([]List
 // WalletOwnsAddress is whether the account owns addr: the host's other
 // accounts are not the DEX's.
 func (w *hostSPVWallet) WalletOwnsAddress(ctx context.Context, addr stdaddr.Address) (bool, error) {
-	return w.AccountOwnsAddress(ctx, addr, w.Accounts().PrimaryAccount)
+	return w.AccountOwnsAddress(ctx, addr, "")
+}
+
+// AccountOwnsAddress is whether the account, under its current name, owns
+// addr, whatever name it is passed.
+func (w *hostSPVWallet) AccountOwnsAddress(ctx context.Context, addr stdaddr.Address, _ string) (bool, error) {
+	name, err := w.AccountName(ctx, w.acct)
+	if err != nil {
+		return false, err
+	}
+	return w.spvWallet.AccountOwnsAddress(ctx, addr, name)
+}
+
+// hostAccount reads every account name as the handed-over account, the only
+// one the host type uses, so that the host may rename it at any time.
+type hostAccount struct {
+	dcrWallet
+	acct uint32
+}
+
+func (w *hostAccount) AccountNumber(context.Context, string) (uint32, error) {
+	return w.acct, nil
+}
+
+// shortcut: the wallet filters these two, and AccountOwnsAddress compares, by
+// name, so a rename between the name read and the wallet's own gives one empty
+// list or false: a fund refused, a balance that counts no locked coins, or at
+// login core's funding coins not found; filter by account number if that is
+// ever seen.
+
+func (w *hostAccount) LockedOutpoints(ctx context.Context, _ string) ([]chainjson.TransactionInput, error) {
+	name, err := w.AccountName(ctx, w.acct)
+	if err != nil {
+		return nil, err
+	}
+	if name == "*" { // the wallet's name for every account
+		return nil, errors.New(`the host account is named "*", which reads every account's locked outputs`)
+	}
+	return w.dcrWallet.LockedOutpoints(ctx, name)
+}
+
+func (w *hostAccount) ListUnspent(ctx context.Context, minconf, maxconf int32, addresses map[string]struct{}, _ string, coinType *cointype.CoinType) ([]*walletjson.ListUnspentResult, error) {
+	name, err := w.AccountName(ctx, w.acct)
+	if err != nil {
+		return nil, err
+	}
+	return w.dcrWallet.ListUnspent(ctx, minconf, maxconf, addresses, name, coinType)
 }
 
 // Reconfigure restarts the wallet only for a change of type.
