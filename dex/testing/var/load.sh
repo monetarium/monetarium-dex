@@ -18,7 +18,8 @@
 #                             the mempool; fail if one took or will take more than 3
 #                             blocks, if there is none at all, or if a KIND given
 #                             (swap, redeem, refund) has none; each with the rate it
-#                             paid and the VAR load's rate at its broadcast
+#                             paid, its inputs and outputs, and the VAR load's rate at
+#                             its broadcast
 #   load.sh sweep on|off      while on, every step also sends one VAR transaction at
 #                             each of SWEEP_PCTS percent of the VAR load's rate
 #   load.sh sweep report      blocks from broadcast to confirmation of every sweep
@@ -62,6 +63,10 @@ kb() { printf '%d.%08d' $(($1 / 100000000)) $(($1 % 100000000)); }
 
 # paid: "atoms/B" a verbose VAR transaction on stdin paid, its fee over its size.
 paid() { jq -r '(([.vin[].amountin] | add) - ([.vout[].value] | add)) * 1e8 / (.hex | length / 2) | . * 10 | round / 10'; }
+
+# io: "N in, M out", the inputs and outputs of a verbose VAR transaction on stdin. A swap with
+# one output has no change output: its change, if any, went to the fee.
+io() { jq -r '"\(.vin | length) in, \(.vout | length) out"'; }
 
 # load_rate <height>: atoms/B the VAR load paid at the last step at that height, the
 # estimate as read then. The estimate moves within a block (20-40 atoms/B seen).
@@ -177,13 +182,13 @@ report() {
     if [ "$h" = 0 ]; then
       # Judged whenever it entered: the next block, tip + 1, is its earliest.
       [ -n "${entry}" ] || entry=${tip} # entered after the last step
-      at="$(paid <<<"${tx}") atoms/B (load at $(load_rate "${entry}"))"
+      at="$(paid <<<"${tx}") atoms/B, $(io <<<"${tx}") (load at $(load_rate "${entry}"))"
       echo "${k} ${txid} at ${at} broadcast at ${entry}, unconfirmed at ${tip}"
       [ $((tip + 1 - entry)) -le "${MAX_BLOCKS}" ] || echo FAIL
     else
       # Not seen by a step: it entered after the last one, at the tip below its block.
       [ -n "${entry}" ] || entry="$((h - 1)) (not seen)"
-      at="$(paid <<<"${tx}") atoms/B (load at $(load_rate "${entry%% *}"))"
+      at="$(paid <<<"${tx}") atoms/B, $(io <<<"${tx}") (load at $(load_rate "${entry%% *}"))"
       echo "${k} ${txid} at ${at} broadcast at ${entry}, mined at ${h}: $((h - ${entry%% *})) blocks"
       [ $((h - ${entry%% *})) -le "${MAX_BLOCKS}" ] || echo FAIL
     fi
