@@ -47,7 +47,8 @@ steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin the server l
   a restore, a bond not yet stored by the server or one with less than ~30 days left until its
   refund date when trading is turned on, keeping the computer on, the first BTC and LTC sync) before
   the user confirms, and plan.md step 5's refusals in place of the confirm button: a wallet with no
-  stored mnemonic or a watch-only one; core already initialized, which offers "Reset trading data"
+  stored mnemonic or a watch-only one; core already initialized, other than a turn-on cut short
+  that resumes (plan.md step 5), which offers "Reset trading data"
   in the refusal itself; that reset runs only after core's `Login` returns without error, a failed
   one refusing it with the error, then runs the checks below; during turn-on progress the wait line
   (below) shows in its place, before any passphrase or login; a network with no VARDEX server:
@@ -59,8 +60,9 @@ steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin the server l
   the wallet's Trading section shows the stage in place of "Reset trading data": logging in to
   VARDEX, the sync progress of each of those BTC and LTC wallets, then "Restoring VARDEX account"
   (plan.md step 7's account discovery: the VARDEX account, not a wallet's Account). The Trading
-  group appears once it is done. Trading counts as on once `InitializeClient` has returned, and a
-  turn-on cut short after that resumes at the next start from the stage reached.
+  group appears once it is done. Trading counts as on once core's VAR wallet exists, not at
+  `InitializeClient`, and a turn-on cut short after that resumes at the next start from the stage
+  reached; one cut short before it resumes at the next turn-on (plan.md step 5).
 - **Badge.** A "Trading" badge next to the trading wallet's name in its sidebar entry (the caption
   row, SKARB [`ui/page/root/home_page.go:659`][skarb:ui/page/root/home_page.go:659]) and next to the
   wallet selector in the top bar
@@ -91,9 +93,9 @@ steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin the server l
   date. With none, the confirm has only the trading-data line; with only a BTC balance for which
   that estimate returns its dust error, it also has the dust line, naming that remainder in BTC.
   Before discovery has returned, removing, resetting and switching are refused with the wait line.
-- **`TestTurnOnStage`.** With `InitializeClient` not yet returned, trading is off; with it returned,
-  then logged in, the listed coins' wallets created, those wallets synced, and discovery returned,
-  the next start resumes at logging in, wallet creation, sync, discovery, and the Trading group
+- **`TestTurnOnStage`.** With core's VAR wallet not yet created, trading is off; with it created,
+  then the listed coins' wallets created, those wallets synced, and discovery returned, the next
+  start resumes at the listed coins' wallet creation, sync, discovery, and the Trading group
   respectively.
 - `TestTradingStringsLocalized`.
 
@@ -505,14 +507,14 @@ shows.
 
 | plan.md | Text | Screen |
 | --- | --- | --- |
-| Step 5 | Turn-on refused: no stored mnemonic, watch-only; core already initialized, with "Reset trading data" as its way out; trading not available on this network | Turn-on dialog (step 1) |
+| Step 5 | Turn-on refused: no stored mnemonic, watch-only; core already initialized, other than a turn-on that resumes, with "Reset trading data" as its way out; trading not available on this network | Turn-on dialog (step 1) |
 | Step 5 | A startup passphrase is required | Turn-on dialog, then app settings' startup passphrase (SKARB [`ui/page/settings/app_settings_page.go:419`][skarb:ui/page/settings/app_settings_page.go:419]) |
 | Step 5 | One install at a time, a lost DEX database, after a restore, a bond not yet stored by the server or one with less than ~30 days left until its refund date when trading is turned on, keep the computer on, the first BTC and LTC sync | Turn-on dialog, before the confirm |
-| Step 5 | The login stage; a failed login or wallet unlock, with its error | Start screen, in place of the wallet pages ([`ui/page/start_page.go:254-259`][skarb:ui/page/start_page.go:254-259]) |
-| Step 5 | Removing the startup passphrase is refused while trading is on | App settings' startup passphrase switch |
+| Step 5 | The login stage; a failed login or wallet unlock, with its error, a retry and continuing without trading; the line that swaps and bond refunds wait until trading starts | Start screen, in place of the wallet pages ([`ui/page/start_page.go:254-259`][skarb:ui/page/start_page.go:254-259]) |
+| Step 5 | Removing the startup passphrase is refused while core is initialized | App settings' startup passphrase switch |
 | Step 5 | A spending passphrase change asks for the startup passphrase; on failure the wallet is as before | The wallet's change spending passphrase dialog ([`ui/page/wallet/wallet_settings_page.go:440`][skarb:ui/page/wallet/wallet_settings_page.go:440]) |
 | Step 5 | A send refused because an order locked a picked coin | Send confirm dialog ([`ui/page/send/send_confirm_modal.go:100`][skarb:ui/page/send/send_confirm_modal.go:100]) |
-| Step 5 | A send from the trading account whose amount and fee together exceed core's available VAR is refused, naming the available amount; with renewal on, VAR the configured bond asset and no bond reserve reported yet, any send from it is refused, naming that | Send confirm dialog |
+| Step 5 | A send from the trading account whose amount and fee together exceed core's available VAR is refused, naming the available amount; with renewal on, VAR the configured bond asset and no bond reserve reported yet, any send from it is refused, naming that; while core has no server config, any VAR send from it is refused, naming the cause | Send confirm dialog |
 | Step 5 | A ticket purchase from the trading account is refused | Manual purchase dialog ([`ui/page/staking/manual_purchase_modal.go:69`][skarb:ui/page/staking/manual_purchase_modal.go:69]); the ticket buyer's account choice ([`ui/page/staking/stake_modal.go:197`][skarb:ui/page/staking/stake_modal.go:197]) |
 | Step 5 | Delete, reset and switch: the refusal with each blocker's way out; the wait line during turn-on (delete, reset and switch); the trading-data line and the dust line | Remove wallet dialog; the Trading section's reset and switch (step 1) |
 | Step 5 | Bond renewal off and what follows | Bond (step 2) |
