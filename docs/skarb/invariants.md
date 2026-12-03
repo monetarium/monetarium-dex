@@ -34,12 +34,12 @@ accepted risks below on 2026-11-26. SKA trading is a separate, later stage.
   purchase excludes it. Changing the trading wallet is a reset of the DEX data.
 - **VAR seam:** `client/asset/mon` wraps Skarb's in-process `monetarium-wallet` wallet, so the
   Monetarium rules of the driver's SPV wallet apply unchanged. Skarb does not re-implement them.
-- **DEX login:** Skarb logs in to the DEX when it starts, with its startup passphrase as the
-  DEX app password. Trading requires a startup passphrase, which Skarb otherwise leaves optional
-  and core requires (DEX [`client/core/core.go:4525-4526`][dex:client/core/core.go:4525-4526]),
-  and a change to it changes the DEX password
-  ([`:3493`][dex:client/core/core.go:3493]). So trades resume with the app, and a restart without
-  login is not listed among the accepted risks.
+- **DEX login:** Skarb logs in to the DEX when it starts, with its startup passphrase as the DEX app
+  password. Trading requires a startup passphrase, which Skarb otherwise leaves optional and core
+  requires (DEX [`client/core/core.go:4525-4526`][dex:client/core/core.go:4525-4526]), and a change
+  to it changes the DEX password ([`:3493`][dex:client/core/core.go:3493]). So trades resume with
+  the app once login succeeds; after a failed login the user may continue without trading, and swaps
+  and bond refunds then wait until trading starts (plan.md step 5).
 - **Lock times:** on mainnet, DCRDEX's defaults, 8 hours for the taker and 20 hours for the maker
   (DEX [`dex/asset.go:17-18`][dex:dex/asset.go:17-18]). They are global and fixed on mainnet, so VAR
   cannot have its own. On testnet they are 4 and 10 hours (plan.md step 5).
@@ -55,7 +55,14 @@ accepted risks below on 2026-11-26. SKA trading is a separate, later stage.
   the margin and still unconfirmed when the taker can refund. Idle sleep after the computer refuses
   Skarb's sleep inhibitor is accepted too (item 15). Two installs restored from one seed and run at
   once share one DEX account and the same coins (item 13); Skarb's user-facing text says to trade
-  from one install at a time.
+  from one install at a time. Also accepted on 2026-12-02, separately from the client's acceptance
+  on 2026-11-26: with trading on, the startup passphrase also guards the spending passphrase. The
+  trading account's passphrase equals the spending passphrase and core stores it encrypted with the
+  app password, the startup passphrase, in its database (DEX
+  [`client/core/core.go:3912`][dex:client/core/core.go:3912]); so the VAR wallet is guarded by the
+  weaker of the two, and the startup passphrase can be guessed offline against that file. A random
+  account passphrase held only in core was rejected, because a lost DEX database (an ordinary
+  failure, not an attack) would lock the trading account's VAR until a seed restore.
 
 Versions read, each citation linking to the file at that commit:
 
@@ -233,44 +240,47 @@ Moved here from the PoC file; the number is kept.
     this concerns a maker redeeming a BTC or LTC contract.
 
   Skarb has no background process, and core resumes its trades only at DEX login (DEX
-  [`client/core/core.go:4669`][dex:client/core/core.go:4669]). So a swap step runs only while
-  Skarb is open, logged in to the DEX and online, on a computer that is awake. DEX core refuses
-  to log out while an order is active (DEX
-  [`client/core/core.go:4918-4921`][dex:client/core/core.go:4918-4921]), and a shutdown that
-  stops core without that check bypasses the refusal. On mobile the operating system stops
-  background apps. Core unlocks the trading wallet with the password the DEX stores for it,
-  and does not check it while the wallet is unlocked (DEX
+  [`client/core/core.go:4669`][dex:client/core/core.go:4669]). So a swap step runs only while Skarb
+  is open, logged in to the DEX and online, on a computer that is awake. DEX core refuses to log out
+  while an order is active (DEX
+  [`client/core/core.go:4918-4921`][dex:client/core/core.go:4918-4921]), and a shutdown that stops
+  core without that check bypasses the refusal. On mobile the operating system stops background
+  apps. Core unlocks the trading wallet with the copy of the password the DEX stores for it that it
+  decrypted at its last unlock, and does not check it while the wallet is unlocked (DEX
   [`client/core/wallet.go:167-169`][dex:client/core/wallet.go:167-169]): a spending passphrase
-  changed in Skarb shows only when core next unlocks the locked wallet, to place an order, at
-  each login by Skarb's unlock after it, or run a swap, redeem or refund.
-- **What Skarb does:** while any match of this account is active (neither complete nor
-  refunded), Skarb warns on quit, naming the swap and its deadline and asking to confirm, gives
-  the same warning when the user turns off the trading wallet's sync, which stops its network
-  backend (SKARB [`ui/page/root/home_page.go:259-265`][skarb:ui/page/root/home_page.go:259-265],
+  changed in Skarb shows only when core next unlocks the locked wallet: to place an order, at each
+  login by Skarb's unlock after it, or to run a swap, redeem or refund, which uses the cached copy
+  until Skarb has core reopen the wallet (plan.md step 5).
+- **What Skarb does:** while any match of this account is active (neither complete nor refunded),
+  Skarb warns on quit, naming the swap and its deadline and asking to confirm, gives the same
+  warning when the user turns off the trading wallet's sync, which stops its network backend (SKARB
+  [`ui/page/root/home_page.go:259-265`][skarb:ui/page/root/home_page.go:259-265],
   [`libwallet/assets/dcr/sync.go:346`][skarb:libwallet/assets/dcr/sync.go:346]), and holds an
-  idle-sleep inhibitor on macOS, Windows and Linux. Its user-facing text says to keep
-  the computer on with Skarb running until swaps complete. No build without the quit warning and
-  the idle-sleep inhibitor offers trading, which leaves mobile out. When the user changes the
-  trading wallet's spending passphrase, Skarb updates the password the DEX stores for it (DEX
-  [`client/core/core.go:3912`][dex:client/core/core.go:3912]).
+  idle-sleep inhibitor on macOS, Windows and Linux. Its user-facing text says to keep the computer
+  on with Skarb running until swaps complete. No build without the quit warning and the idle-sleep
+  inhibitor offers trading, which leaves mobile out. When the user changes the trading wallet's
+  spending passphrase, Skarb updates the password the DEX stores for it (DEX
+  [`client/core/core.go:3912`][dex:client/core/core.go:3912]) and, with the account locked, has core
+  reopen the VAR wallet so that its cached copy is the new one (plan.md step 5).
 - **Accepted risk:** a closed lid, a shutdown or restart (an operating-system update included),
   a power loss, a forced quit, a crash or a network loss that keeps Skarb from running a redeem
   before its deadline; idle sleep after the computer refuses Skarb's sleep inhibitor; and the
   maker's late BTC or LTC redeem above only when it was sent before the margin the plan guards
   it with and is still unconfirmed when the taker can refund.
-- **Exposed by:** quitting Skarb, or turning off the trading wallet's sync, with an active
-  match: the user is told which swap and until when, and the action waits for confirmation;
-  the computer's idle sleep held off while any match is active and released after the last one
-  ends; removing the startup passphrase while trading is on is refused, and changing it keeps
-  the DEX login at start working; an order, a login and a swap, redeem and refund after the
-  trading wallet's spending passphrase changed and Skarb locked the wallet; a mobile build of
-  Skarb offers no trading.
+- **Exposed by:** quitting Skarb, or turning off the trading wallet's sync, with an active match:
+  the user is told which swap and until when, and the action waits for confirmation; the computer's
+  idle sleep held off while any match is active and released after the last one ends; removing the
+  startup passphrase while core is initialized is refused, and changing it keeps the DEX login at
+  start working; an order, a login and a swap, redeem and refund after the trading wallet's spending
+  passphrase changed and Skarb locked the wallet, and the swap of a match made before the change; a
+  mobile build of Skarb offers no trading.
 
 ## Not invariants
 
-- **Skarb locks the wallet** on its own actions (signing a message, creating an account,
-  restarting sync). Before each swap, redeem and refund, core unlocks it again with the password
-  the DEX stores for the wallet, which item 15 keeps current (DEX [`client/core/trade.go:2059`][dex:client/core/trade.go:2059],
+- **Skarb locks the wallet** on its own actions (signing a message, creating an account, restarting
+  sync). Before each swap, redeem and refund, core unlocks it again with its cached copy of the
+  password the DEX stores for the wallet; item 15 keeps both current (DEX
+  [`client/core/trade.go:2059`][dex:client/core/trade.go:2059],
   [`:2084`][dex:client/core/trade.go:2084], [`:2111`][dex:client/core/trade.go:2111],
   [`:3028`][dex:client/core/trade.go:3028]).
 - **VAR lock times under SKA load:** in the PoC's load runs on node `v1.3.14`, with SKA filling its
