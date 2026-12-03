@@ -42,12 +42,36 @@ vF8Ti1x2vTkD
 -----END CERTIFICATE-----
 `)
 
+// vardexTestnetCert is the self-signed certificate of VARDEX, Monetarium's
+// exchange, on testnet.
+var vardexTestnetCert = []byte(`-----BEGIN CERTIFICATE-----
+MIIC2TCCAjugAwIBAgIQeY/7aOoSwPQwdGdoHS0BszAKBggqhkjOPQQDBDA4MSIw
+IAYDVQQKExlkY3JkZXggYXV0b2dlbmVyYXRlZCBjZXJ0MRIwEAYDVQQDEwl0ZXN0
+bm9kZTIwHhcNMjYxMjAyMTQwODE1WhcNMzYxMTMwMTQwODE1WjA4MSIwIAYDVQQK
+ExlkY3JkZXggYXV0b2dlbmVyYXRlZCBjZXJ0MRIwEAYDVQQDEwl0ZXN0bm9kZTIw
+gZswEAYHKoZIzj0CAQYFK4EEACMDgYYABABg761kGSnJWnx7FePbMwSs42kAjI2o
+3xU6LRBzQbaOYnM/lXYr8T8hDj/71nJpCuh2hmEDfjAdwFW6/42duJDVKQHYIZ4O
+A41RKUzK7vi5v4OjxMJ5u9oCiWtGxsvOvj6Vn2DA1TrKRey/1Sc8g7xK0spy1I5j
+weoT0ozog1CNC+aMRaOB4zCB4DAOBgNVHQ8BAf8EBAMCAqQwDwYDVR0TAQH/BAUw
+AwEB/zAdBgNVHQ4EFgQU+cADJDtuh/QDmW7VS523Q73g7yIwgZ0GA1UdEQSBlTCB
+koIJdGVzdG5vZGUygglsb2NhbGhvc3SCIHZhcmRleC50ZXN0bmV0Lm1vbmV0YXJp
+dW0ub25saW5lhwR/AAABhxAAAAAAAAAAAAAAAAAAAAABhwSwCRwVhwSsEQABhxAq
+AQT4AVAwCgAAAAAAAAAChxD+gAAAAAAAAKqhWf/+FVZBhxD+gAAAAAAAAEC7yf/+
+G3hoMAoGCCqGSM49BAMEA4GLADCBhwJBNO/Zjo0CXRb2Zwr372P4X8StuiRQGFVK
+I+hJu+x3yEgerK9FCe5BbeavnMGF/DKwr5weT5xkIhI5rpOTnejcsTYCQgDcoiNL
++PBMEt3Vj4U/pujO08ue+itKIluN5LtuUxHNf6yq5+MjFnUL3kZJ38P6dRrxn5+k
+49+1TbKU7ZxZ4LmY9w==
+-----END CERTIFICATE-----
+`)
+
 var CertStore = map[dex.Network]map[string][]byte{
 	dex.Mainnet: {
 		"dex.decred.org:7232": dexDotDecredCert,
 	},
 	dex.Testnet: {
 		"bison.exchange:17232": nil, // Uses certificate authority
+
+		"vardex.testnet.monetarium.online:7232": vardexTestnetCert,
 	},
 	dex.Simnet: {
 		"127.0.0.1:17273": simnetHarnessCert,

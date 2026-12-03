@@ -236,15 +236,16 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   per-network root (SKARB
   [`libwallet/assets_manager.go:104-137`][skarb:libwallet/assets_manager.go:104-137]), so turning
   trading on, the VARDEX account, its bonds and the startup passphrase are each per network.
-  VARDEX's address and TLS certificate for each network are set by this project: the fork's
-  `CertStore` holds only upstream's servers (DEX
-  [`client/core/certs.go:45-55`][dex:client/core/certs.go:45-55]). On a network with no VARDEX
+  VARDEX's address and TLS certificate for each network are set by this project. The certificate
+  is in the fork's `CertStore`, keyed by the address, next to upstream's servers (upstream's: DEX
+  [`client/core/certs.go:45-55`][dex:client/core/certs.go:45-55]): testnet's is
+  `vardex.testnet.monetarium.online:7232`; mainnet has none yet. On a network with no VARDEX
   server there is no trading: no Trading group, and "Trade with this wallet" says trading is not
   available on that network. Bond and lock-time figures in screen texts come from the network's
   parameters, and this plan quotes mainnet's: on testnet a bond expires after 3 hours, not 30 days
-  ([`dex/asset.go:22-23`][dex:dex/asset.go:22-23], [`:83-92`][dex:dex/asset.go:83-92]), and with
-  the `dex` fix below the swap lock times are 4 hours for the taker and 10 for the maker, not 8 and
-  20, so step 4's maker redeem margin is 30 minutes.
+  ([`dex/asset.go:22-23`][dex:dex/asset.go:22-23], [`:83-92`][dex:dex/asset.go:83-92]), and with the
+  `dex` fix below the swap lock times are 4 hours for the taker and 10 for the maker, not 8 and 20,
+  so step 4's maker redeem margin is 30 minutes.
 - **DEX login at start.** With trading on, Skarb's startup passphrase is the DEX app password:
   the one prompt at start also calls `Login`, and Skarb opens its wallet pages only after it
   returns without error. Until then Skarb shows a progress state with the stage core reports
