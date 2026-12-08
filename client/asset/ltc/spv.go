@@ -9,7 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"decred.org/dcrdex/client/asset"
@@ -119,6 +119,11 @@ func createSPVWallet(privPass []byte, seed []byte, bday time.Time, walletDir str
 	if err := logNeutrino(walletDir, log); err != nil {
 		return fmt.Errorf("error initializing dcrwallet+neutrino logging: %w", err)
 	}
+	defer func() {
+		if err := neutrinoLog.Close(); err != nil {
+			log.Errorf("error closing neutrino log: %v", err)
+		}
+	}()
 
 	// timeout and recoverWindow arguments borrowed from btcwallet directly.
 	loader := wallet.NewLoader(net, walletDir, true, dbTimeout, 250)
@@ -178,6 +183,10 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 	if err := logNeutrino(w.dir, w.log); err != nil {
 		return nil, fmt.Errorf("error initializing dcrwallet+neutrino logging: %v", err)
 	}
+	errCloser := dex.NewErrorCloser()
+	defer errCloser.Done(w.log)
+	errCloser.Add(neutrinoLog.Close)
+
 	// recoverWindow arguments borrowed from ltcwallet directly.
 
 	w.loader = wallet.NewLoader(w.walletParams(), w.dir, true, dbTimeout, 250)
@@ -196,8 +205,6 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 		return nil, fmt.Errorf("couldn't load wallet: %w", err)
 	}
 
-	errCloser := dex.NewErrorCloser()
-	defer errCloser.Done(w.log)
 	errCloser.Add(w.loader.UnloadWallet)
 
 	neutrinoDBPath := filepath.Join(w.dir, neutrinoDBName)
@@ -582,6 +589,10 @@ func (w *ltcSPVWallet) Stop() {
 	}
 
 	w.log.Info("SPV wallet closed")
+
+	if err := neutrinoLog.Close(); err != nil {
+		w.log.Errorf("error closing neutrino log: %v", err)
+	}
 }
 
 func (w *ltcSPVWallet) AccountProperties(_ waddrmgr.KeyScope, acct uint32) (*waddrmgr.AccountProperties, error) {
@@ -1029,35 +1040,31 @@ func extendAddresses(extIdx, intIdx uint32, ltcw *wallet.Wallet) error {
 }
 
 var (
-	loggingInited uint32
-	logFileName   = "neutrino.log"
+	logFileName = "neutrino.log"
+	// neutrinoLog is the log file of the neutrino and ltcwallet packages, open
+	// while a wallet is created or runs.
+	neutrinoLog     dex.LogFile
+	neutrinoLogOnce sync.Once
 )
 
-// logNeutrino initializes logging in the neutrino + wallet packages. Logging
-// only has to be initialized once, so an atomic flag is used internally to
-// return early on subsequent invocations.
-//
-// In theory, the rotating file logger must be Closed at some point, but
-// there are concurrency issues with that since btcd and btcwallet have
-// unsupervised goroutines still running after shutdown. So we leave the rotator
-// running at the risk of losing some logs.
+// logNeutrino opens the neutrino log file in walletDir, and on its first call
+// points the neutrino and ltcwallet package loggers at it and at baseLogger.
+// Each call needs a neutrinoLog.Close. Upstream leaves the file open for the
+// process's life because btcd and btcwallet have unsupervised goroutines that
+// log after shutdown; neutrinoLog drops those writes instead, so the wallet
+// folder can be moved once the wallet stops.
 func logNeutrino(walletDir string, baseLogger dex.Logger) error {
-	if !atomic.CompareAndSwapUint32(&loggingInited, 0, 1) {
-		return nil
-	}
+	neutrinoLogOnce.Do(func() {
+		fileLogger := baseLogger.FileLogger(&neutrinoLog)
+		log := newFileLoggerPlus(baseLogger, fileLogger)
 
-	logDir := filepath.Join(walletDir, logDirName)
-	logSpinner, err := dex.LogRotator(logDir, logFileName)
-	if err != nil {
+		neutrino.UseLogGenerator(log)
+		wallet.UseLogger(log)
+	})
+
+	if err := neutrinoLog.Open(filepath.Join(walletDir, logDirName), logFileName); err != nil {
 		return fmt.Errorf("error initializing log rotator: %w", err)
 	}
-
-	fileLogger := baseLogger.FileLogger(logSpinner)
-	log := newFileLoggerPlus(baseLogger, fileLogger)
-
-	neutrino.UseLogGenerator(log)
-	wallet.UseLogger(log)
-
 	return nil
 }
 

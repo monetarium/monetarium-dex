@@ -40,7 +40,7 @@ const (
 type Logger interface {
 	slog.Logger
 	SubLogger(name string) Logger
-	FileLogger(r *rotator.Rotator) Logger
+	FileLogger(w io.Writer) Logger
 	Meter(callerID string, delay time.Duration) Logger
 }
 
@@ -71,10 +71,10 @@ func (lggr *logger) SubLogger(name string) Logger {
 	return lggr.newLoggerWithBackend(lggr.backend, name)
 }
 
-// FileLogger creates a logger that logs to a file rotator. Subloggers will also
-// log to the file only.
-func (lggr *logger) FileLogger(r *rotator.Rotator) Logger {
-	return lggr.newLoggerWithBackend(slog.NewBackend(r), "F")
+// FileLogger creates a logger that logs to w, such as a file rotator.
+// Subloggers will also log to w only.
+func (lggr *logger) FileLogger(w io.Writer) Logger {
+	return lggr.newLoggerWithBackend(slog.NewBackend(w), "F")
 }
 
 func (lggr *logger) newLoggerWithBackend(backend *slog.Backend, name string) *logger {
