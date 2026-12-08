@@ -8,18 +8,19 @@ import (
 	"fmt"
 	"os"
 	"reflect"
-	"unsafe"
 )
 
 // CloseHeaderFiles closes the flat files under a stopped neutrino
 // ChainService's header stores (its BlockHeaders and RegFilterHeaders), which
 // ChainService.Stop leaves open: on Windows an open file keeps its folder from
 // being renamed or deleted. A store's own lock is not taken, so a late read
-// gets a closed-file error.
+// gets an error.
 //
 // shortcut: neutrino (through v0.17.1) and ltcwallet's spv copy have no Close
 // for a header store, so this reaches each store's unexported `file *os.File`
-// through reflect and unsafe. Drop it for a Close upstream once one exists.
+// through reflect and unsafe. A start that fails inside NewChainService, before
+// it returns a ChainService, still leaves block_headers.bin open. Drop this for
+// a Close upstream once one exists.
 func CloseHeaderFiles(stores ...any) error {
 	osFileType := reflect.TypeOf((*os.File)(nil))
 	var errs []error
@@ -37,10 +38,10 @@ func CloseHeaderFiles(stores ...any) error {
 				return nil, fmt.Errorf("header store %T has no file *os.File field", s)
 			}
 			f, err := v.FieldByIndexErr(sf.Index)
-			if err != nil || !f.CanAddr() {
-				return nil, fmt.Errorf("header store %T: file field not reachable: %v", s, err)
+			if err != nil {
+				return nil, fmt.Errorf("header store %T: file field not reachable: %w", s, err)
 			}
-			file := reflect.NewAt(osFileType, unsafe.Pointer(f.UnsafeAddr())).Elem().Interface().(*os.File)
+			file := (*os.File)(f.UnsafePointer())
 			if file == nil {
 				return nil, fmt.Errorf("header store %T has a nil file", s)
 			}

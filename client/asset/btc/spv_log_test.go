@@ -94,17 +94,11 @@ func TestNeutrinoLogClosed(t *testing.T) {
 				t.Fatalf("start %d: %T open after stop: %v", i+1, store, err)
 			}
 		}
-		readErr := make(chan error, 2)
-		go func() {
-			_, err := cl.BlockHeaders.FetchHeaderByHeight(0)
-			readErr <- err
-			_, err = cl.RegFilterHeaders.FetchHeaderByHeight(0)
-			readErr <- err
-		}()
-		for range 2 {
-			if err := <-readErr; err == nil {
-				t.Fatalf("start %d: header read after stop succeeded", i+1)
-			}
+		if _, err := cl.BlockHeaders.FetchHeaderByHeight(0); err == nil {
+			t.Fatalf("start %d: block header read after stop succeeded", i+1)
+		}
+		if _, err := cl.RegFilterHeaders.FetchHeaderByHeight(0); err == nil {
+			t.Fatalf("start %d: filter header read after stop succeeded", i+1)
 		}
 	}
 }
@@ -117,7 +111,7 @@ func TestCloseHeaderFilesRefuses(t *testing.T) {
 	type noFile struct{ x int }
 	type wrongType struct{ file string }
 	var nilStore *inner
-	for _, store := range []any{nil, 5, nilStore, &embedsNil{}, &noFile{}, &wrongType{"not a file"}, &inner{}} {
+	for _, store := range []any{nil, 5, nilStore, &embedsNil{}, &noFile{}, &wrongType{"not a file"}, &inner{}, inner{}} {
 		if err := CloseHeaderFiles(store); err == nil {
 			t.Errorf("%T: closed with no error", store)
 		}
