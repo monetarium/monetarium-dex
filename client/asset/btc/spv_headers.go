@@ -13,8 +13,8 @@ import (
 // CloseHeaderFiles closes the flat files under a stopped neutrino
 // ChainService's header stores (its BlockHeaders and RegFilterHeaders), which
 // ChainService.Stop leaves open: on Windows an open file keeps its folder from
-// being renamed or deleted. A store's own lock is not taken, so a late read
-// gets an error.
+// being renamed or deleted. A read after the close gets an error; os.File
+// allows the close alongside a read, so the store's own lock is not needed.
 //
 // shortcut: neutrino (through v0.17.1) and ltcwallet's spv copy have no Close
 // for a header store, so this reaches each store's unexported `file *os.File`
