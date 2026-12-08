@@ -3,6 +3,7 @@
 package btc
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,7 +17,8 @@ import (
 )
 
 // TestNeutrinoLogClosed checks that each path that opens the neutrino log
-// closes it, and that a wallet started again logs to its own dir.
+// closes it, that a wallet started again logs to its own dir, and that Stop
+// closes the neutrino header files.
 func TestNeutrinoLogClosed(t *testing.T) {
 	net := &chaincfg.RegressionNetParams
 	// Default scrypt takes seconds per wallet, minutes under -race.
@@ -83,5 +85,41 @@ func TestNeutrinoLogClosed(t *testing.T) {
 		}
 		w.Stop()
 		closed("stop", dir)
+
+		// Stop closes the header files too: a second close finds each
+		// closed, and a late read gets an error.
+		cl := w.(*btcSPVWallet).cl
+		for _, store := range []any{cl.BlockHeaders, cl.RegFilterHeaders} {
+			if err := CloseHeaderFiles(store); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("start %d: %T open after stop: %v", i+1, store, err)
+			}
+		}
+		readErr := make(chan error, 2)
+		go func() {
+			_, err := cl.BlockHeaders.FetchHeaderByHeight(0)
+			readErr <- err
+			_, err = cl.RegFilterHeaders.FetchHeaderByHeight(0)
+			readErr <- err
+		}()
+		for range 2 {
+			if err := <-readErr; err == nil {
+				t.Fatalf("start %d: header read after stop succeeded", i+1)
+			}
+		}
+	}
+}
+
+// TestCloseHeaderFilesRefuses checks that a header store of another layout, as
+// a neutrino version bump could bring, gets an error and not a panic in Stop.
+func TestCloseHeaderFilesRefuses(t *testing.T) {
+	type inner struct{ file *os.File }
+	type embedsNil struct{ *inner }
+	type noFile struct{ x int }
+	type wrongType struct{ file string }
+	var nilStore *inner
+	for _, store := range []any{nil, 5, nilStore, &embedsNil{}, &noFile{}, &wrongType{"not a file"}, &inner{}} {
+		if err := CloseHeaderFiles(store); err == nil {
+			t.Errorf("%T: closed with no error", store)
+		}
 	}
 }

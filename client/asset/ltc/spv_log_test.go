@@ -3,11 +3,13 @@
 package ltc
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"decred.org/dcrdex/client/asset/btc"
 	"decred.org/dcrdex/dex"
 	"decred.org/dcrdex/dex/encode"
 	dexltc "decred.org/dcrdex/dex/networks/ltc"
@@ -17,7 +19,8 @@ import (
 )
 
 // TestNeutrinoLogClosed checks that each path that opens the neutrino log
-// closes it, and that a wallet started again logs to its own dir.
+// closes it, that a wallet started again logs to its own dir, and that Stop
+// closes the neutrino header files.
 func TestNeutrinoLogClosed(t *testing.T) {
 	net := &ltcchaincfg.RegressionNetParams
 	log := dex.StdOutLogger("T", dex.LevelInfo)
@@ -85,5 +88,26 @@ func TestNeutrinoLogClosed(t *testing.T) {
 		}
 		w.Stop()
 		closed("stop", dir)
+
+		// Stop closes the header files too: a second close finds each
+		// closed, and a late read gets an error.
+		cl := w.(*ltcSPVWallet).cl
+		for _, store := range []any{cl.BlockHeaders, cl.RegFilterHeaders} {
+			if err := btc.CloseHeaderFiles(store); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("start %d: %T open after stop: %v", i+1, store, err)
+			}
+		}
+		readErr := make(chan error, 2)
+		go func() {
+			_, err := cl.BlockHeaders.FetchHeaderByHeight(0)
+			readErr <- err
+			_, err = cl.RegFilterHeaders.FetchHeaderByHeight(0)
+			readErr <- err
+		}()
+		for range 2 {
+			if err := <-readErr; err == nil {
+				t.Fatalf("start %d: header read after stop succeeded", i+1)
+			}
+		}
 	}
 }
