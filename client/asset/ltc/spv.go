@@ -229,7 +229,7 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 	if err != nil {
 		return nil, fmt.Errorf("couldn't create Neutrino ChainService: %v", err)
 	}
-	errCloser.Add(w.cl.Stop)
+	errCloser.Add(w.stopChainService)
 
 	w.chainClient = chain.NewNeutrinoClient(w.chainParams, w.cl)
 
@@ -580,7 +580,7 @@ func (w *ltcSPVWallet) Stop() {
 		w.chainClient.WaitForShutdown()
 	}
 	w.log.Trace("Stopping neutrino chain sync service")
-	if err := w.cl.Stop(); err != nil {
+	if err := w.stopChainService(); err != nil {
 		w.log.Errorf("error stopping neutrino chain service: %v", err)
 	}
 	w.log.Trace("Stopping neutrino DB.")
@@ -1133,4 +1133,10 @@ func (f *fileLoggerPlus) Error(v ...any) {
 func (f *fileLoggerPlus) Critical(v ...any) {
 	f.baseLogger.Critical(v...)
 	f.fileLogger.Critical(v...)
+}
+
+// stopChainService stops the neutrino chain service and closes its header
+// files, which its Stop leaves open.
+func (w *ltcSPVWallet) stopChainService() error {
+	return errors.Join(w.cl.Stop(), btc.CloseHeaderFiles(w.cl.BlockHeaders, w.cl.RegFilterHeaders))
 }
