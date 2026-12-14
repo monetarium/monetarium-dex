@@ -4587,13 +4587,23 @@ func (btc *baseWallet) send(address string, val uint64, feeRate uint64, subtract
 	}
 
 	fees := feeRate * (inputsSize + uint64(baseSize))
-	var toSend uint64
+	toSend := val
 	if subtract {
+		if fees >= val {
+			return nil, 0, 0, fmt.Errorf("fees of %d leave nothing of %d to send", fees, val)
+		}
 		toSend = val - fees
-	} else {
-		toSend = val
 	}
-	fundedTx.AddTxOut(wire.NewTxOut(int64(toSend), pay2script))
+	// A rate of 1 is Bitcoin Core's dust rule (3 sat/vB dust relay fee), not
+	// the send's fee rate, which would refuse outputs the network relays.
+	// Clones with a constant dust limit (DOGE) use that instead.
+	// shortcut: Litecoin's dust rule is 10x this, so an LTC output below it
+	// still passes; upgrade with a per-clone dust rate.
+	txOut := wire.NewTxOut(int64(toSend), pay2script)
+	if btc.IsDust(txOut, 1) {
+		return nil, 0, 0, fmt.Errorf("output value %d is dust", toSend)
+	}
+	fundedTx.AddTxOut(txOut)
 
 	changeAddr, err := btc.node.ChangeAddress()
 	if err != nil {
