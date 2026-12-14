@@ -5337,6 +5337,13 @@ func (dcr *ExchangeWallet) signTxAndAddChange(baseTx *wire.MsgTx, feeRate uint64
 		}
 	}
 
+	// The loop checks the subtractee only when it changes its value, and the
+	// fee for added change comes out of it after a dust check on the change.
+	if subtractFrom >= 0 && dexmon.IsDust(baseTx.TxOut[subtractFrom], feeRate) {
+		return nil, nil, "", 0, fmt.Errorf("output %d of %d atoms is dust after fees",
+			subtractFrom, baseTx.TxOut[subtractFrom].Value)
+	}
+
 	// Double check the resulting txns fee and fee rate.
 	_, _, checkFee, checkRate, size := reduceMsgTx(msgTx)
 	if checkFee != lastFee {
