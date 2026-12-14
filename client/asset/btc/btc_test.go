@@ -3937,6 +3937,97 @@ func testSender(t *testing.T, senderType tSenderType, segwit bool, walletType st
 	}
 }
 
+// TestSendFeeFloor checks that a send with the fee taken from the amount is
+// refused, with nothing broadcast, when the fee is at or above the amount, and
+// that any send refuses an output below the network's dust limit but not one
+// below dust at the send's own fee rate.
+func TestSendFeeFloor(t *testing.T) {
+	runRubric(t, testSendFeeFloor)
+}
+
+func testSendFeeFloor(t *testing.T, segwit bool, walletType string) {
+	wallet, node, shutdown := tNewWallet(segwit, walletType)
+	defer shutdown()
+	const feeRate = 100
+
+	node.signFunc = func(tx *wire.MsgTx) {
+		signFunc(tx, 0, wallet.segwit)
+	}
+	addr := btcAddr(segwit)
+	node.setTxFee = true
+	node.changeAddr = btcAddr(segwit).String()
+	pkScript, _ := txscript.PayToAddrScript(addr)
+	tx := makeRawTx([]dex.Bytes{randBytes(5), pkScript}, []*wire.TxIn{dummyInput()})
+	txHash := tx.TxHash()
+
+	// The fee send charges for one input.
+	txSize := dexbtc.MinimumTxOverhead + 2*dexbtc.P2PKHOutputSize + dexbtc.RedeemP2PKHInputSize
+	if segwit {
+		txSize = dexbtc.MinimumTxOverhead + 2*dexbtc.P2WPKHOutputSize + dexbtc.RedeemP2WPKHInputTotalSize
+	}
+	fees := uint64(txSize) * feeRate
+	// Bitcoin Core's smallest relayed outputs, far below dust at feeRate.
+	const minP2PKH, minP2WPKH = 546, 294
+	minOut := uint64(minP2PKH)
+	if segwit {
+		minOut = minP2WPKH
+	}
+
+	tests := []struct {
+		name     string
+		subtract bool
+		legacy   bool // P2PKH recipient whatever the wallet
+		val      uint64
+		expSent  uint64 // 0: refused
+		errHas   string
+	}{
+		{name: "fee above amount", subtract: true, val: fees / 2, errHas: "leave nothing"},
+		{name: "fee equals amount", subtract: true, val: fees, errHas: "leave nothing"},
+		{name: "output one below dust", subtract: true, val: fees + minOut - 1, errHas: "dust"},
+		{name: "smallest output", subtract: true, val: fees + minOut, expSent: minOut},
+		{name: "P2PKH output one below dust", subtract: true, legacy: true, val: fees + minP2PKH - 1, errHas: "dust"},
+		{name: "smallest P2PKH output", subtract: true, legacy: true, val: fees + minP2PKH, expSent: minP2PKH},
+		{name: "exact send of dust", val: minOut - 1, errHas: "dust"},
+		{name: "exact send of smallest output", val: minOut, expSent: minOut},
+	}
+	for _, tt := range tests {
+		node.listUnspent = []*ListUnspentResult{{
+			TxID:          txHash.String(),
+			Address:       addr.String(),
+			Amount:        100,
+			Confirmations: 1,
+			ScriptPubKey:  pkScript,
+			SafePtr:       boolPtr(true),
+			Spendable:     true,
+		}}
+		node.sentRawTx = nil
+		send := wallet.Send
+		if tt.subtract {
+			send = wallet.Withdraw
+		}
+		to := btcAddr(segwit && !tt.legacy).String()
+		coin, err := send(to, tt.val, feeRate)
+		if tt.expSent == 0 {
+			if err == nil {
+				t.Fatalf("%s: no error, sent %d", tt.name, coin.Value())
+			}
+			if !strings.Contains(err.Error(), tt.errHas) {
+				t.Fatalf("%s: error %q does not say %q", tt.name, err, tt.errHas)
+			}
+			if node.sentRawTx != nil {
+				t.Fatalf("%s: tx broadcast despite error", tt.name)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tt.name, err)
+		}
+		if v := node.sentRawTx.TxOut[0].Value; v != int64(tt.expSent) {
+			t.Fatalf("%s: sent output %d, expected %d", tt.name, v, tt.expSent)
+		}
+	}
+}
+
 func TestEstimateSendTxFee(t *testing.T) {
 	runRubric(t, testEstimateSendTxFee)
 }
