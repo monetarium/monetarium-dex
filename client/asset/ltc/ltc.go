@@ -224,7 +224,9 @@ func NewWallet(cfg *asset.WalletConfig, logger dex.Logger, network dex.Network) 
 		InitTxSizeBase:       dexbtc.InitTxSizeBaseSegwit,
 		BlockDeserializer:    dexltc.DeserializeBlockBytes,
 		ExternalFeeEstimator: externalFeeRate,
-		AssetID:              BipID,
+		// Litecoin's dust relay fee is 10x Bitcoin's (ltcd mempool.IsDust).
+		DustRate: 10,
+		AssetID:  BipID,
 	}
 
 	switch cfg.Type {

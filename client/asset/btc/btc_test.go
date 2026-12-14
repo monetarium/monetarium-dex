@@ -3940,7 +3940,10 @@ func testSender(t *testing.T, senderType tSenderType, segwit bool, walletType st
 // TestSendFeeFloor checks that a send with the fee taken from the amount is
 // refused, with nothing broadcast, when the fee is at or above the amount, and
 // that any send refuses an output below the network's dust limit but not one
-// below dust at the send's own fee rate.
+// below dust at the send's own fee rate, for Bitcoin's dust rule and for
+// Litecoin's, 10 times it. EstimateSendTxFee must agree with each send: for a
+// withdraw of the whole balance to the wallet's own kind of address, as a
+// wallet reset does, it accepts exactly the amounts Withdraw sends.
 func TestSendFeeFloor(t *testing.T) {
 	runRubric(t, testSendFeeFloor)
 }
@@ -3960,70 +3963,164 @@ func testSendFeeFloor(t *testing.T, segwit bool, walletType string) {
 	tx := makeRawTx([]dex.Bytes{randBytes(5), pkScript}, []*wire.TxIn{dummyInput()})
 	txHash := tx.TxHash()
 
-	// The fee send charges for one input.
-	txSize := dexbtc.MinimumTxOverhead + 2*dexbtc.P2PKHOutputSize + dexbtc.RedeemP2PKHInputSize
+	// The fee send charges for one input, and the size of the tx without its
+	// change output, which an RPC wallet prices a whole-balance send at.
+	inputSize, outSize := uint64(dexbtc.RedeemP2PKHInputSize), uint64(dexbtc.P2PKHOutputSize)
 	if segwit {
-		txSize = dexbtc.MinimumTxOverhead + 2*dexbtc.P2WPKHOutputSize + dexbtc.RedeemP2WPKHInputTotalSize
+		inputSize, outSize = dexbtc.RedeemP2WPKHInputTotalSize, dexbtc.P2WPKHOutputSize
 	}
-	fees := uint64(txSize) * feeRate
-	// Bitcoin Core's smallest relayed outputs, far below dust at feeRate.
-	const minP2PKH, minP2WPKH = 546, 294
-	minOut := uint64(minP2PKH)
-	if segwit {
-		minOut = minP2WPKH
+	fees := (dexbtc.MinimumTxOverhead + 2*outSize + inputSize) * feeRate
+
+	for _, rate := range []uint64{1, 10} {
+		// Rate 1 runs first, on the rate a clone without DustRate gets.
+		if rate != 1 {
+			wallet.dustRate = rate
+		}
+		// The smallest outputs the network relays: Bitcoin Core's at a rate
+		// of 1, ltcd's (mempool.IsDust) at 10; far below dust at feeRate.
+		minP2PKH, minP2WPKH := 546*rate, 294*rate
+		minOut := minP2PKH
+		if segwit {
+			minOut = minP2WPKH
+		}
+
+		tests := []struct {
+			name     string
+			subtract bool
+			legacy   bool // P2PKH recipient whatever the wallet
+			val      uint64
+			expSent  uint64 // 0: refused
+			errHas   string
+		}{
+			{name: "fee above amount", subtract: true, val: fees / 2, errHas: "leave nothing"},
+			{name: "fee equals amount", subtract: true, val: fees, errHas: "leave nothing"},
+			{name: "output one below dust", subtract: true, val: fees + minOut - 1, errHas: "dust"},
+			{name: "smallest output", subtract: true, val: fees + minOut, expSent: minOut},
+			{name: "P2PKH output one below dust", subtract: true, legacy: true, val: fees + minP2PKH - 1, errHas: "dust"},
+			{name: "smallest P2PKH output", subtract: true, legacy: true, val: fees + minP2PKH, expSent: minP2PKH},
+			{name: "exact send of dust", val: minOut - 1, errHas: "dust"},
+			{name: "exact send of smallest output", val: minOut, expSent: minOut},
+		}
+		for _, tt := range tests {
+			name := fmt.Sprintf("rate %d: %s", rate, tt.name)
+			// A withdraw spends the whole balance; a send leaves change.
+			balance := uint64(100e8)
+			if tt.subtract {
+				balance = tt.val
+			}
+			node.listUnspent = []*ListUnspentResult{{
+				TxID:          txHash.String(),
+				Address:       addr.String(),
+				Amount:        toBTC(balance),
+				Confirmations: 1,
+				ScriptPubKey:  pkScript,
+				SafePtr:       boolPtr(true),
+				Spendable:     true,
+			}}
+			to := btcAddr(segwit && !tt.legacy).String()
+			recipientSize := uint64(dexbtc.P2PKHOutputSize)
+			if segwit && !tt.legacy {
+				recipientSize = dexbtc.P2WPKHOutputSize
+			}
+			node.txFee = (dexbtc.MinimumTxOverhead + recipientSize + inputSize) * feeRate
+
+			// The estimate prices a P2PKH recipient 3 bytes above the segwit
+			// output send charges for, so there it refuses the smallest output.
+			estOK := tt.expSent != 0 && !(tt.legacy && segwit)
+			_, _, err := wallet.EstimateSendTxFee(to, tt.val, feeRate, tt.subtract, false)
+			if estOK && err != nil {
+				t.Fatalf("%s: estimate refused: %v", name, err)
+			}
+			// Skarb Wallet's reset reads this error text as too small to send.
+			if !estOK && (err == nil || err.Error() != "output value is dust") {
+				t.Fatalf("%s: estimate error %v, expected the dust error", name, err)
+			}
+			// With no address, as the reset asks, the estimate prices the
+			// wallet's own kind of output.
+			if !tt.legacy {
+				_, _, noAddrErr := wallet.EstimateSendTxFee("", tt.val, feeRate, tt.subtract, false)
+				if (noAddrErr == nil) != (err == nil) {
+					t.Fatalf("%s: estimate without an address: error %v, with one: %v", name, noAddrErr, err)
+				}
+			}
+
+			node.sentRawTx = nil
+			send := wallet.Send
+			if tt.subtract {
+				send = wallet.Withdraw
+			}
+			coin, err := send(to, tt.val, feeRate)
+			if tt.expSent == 0 {
+				if err == nil {
+					t.Fatalf("%s: no error, sent %d", name, coin.Value())
+				}
+				if !strings.Contains(err.Error(), tt.errHas) {
+					t.Fatalf("%s: error %q does not say %q", name, err, tt.errHas)
+				}
+				if node.sentRawTx != nil {
+					t.Fatalf("%s: tx broadcast despite error", name)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("%s: unexpected error: %v", name, err)
+			}
+			if v := node.sentRawTx.TxOut[0].Value; v != int64(tt.expSent) {
+				t.Fatalf("%s: sent output %d, expected %d", name, v, tt.expSent)
+			}
+		}
 	}
 
-	tests := []struct {
-		name     string
-		subtract bool
-		legacy   bool // P2PKH recipient whatever the wallet
-		val      uint64
-		expSent  uint64 // 0: refused
-		errHas   string
-	}{
-		{name: "fee above amount", subtract: true, val: fees / 2, errHas: "leave nothing"},
-		{name: "fee equals amount", subtract: true, val: fees, errHas: "leave nothing"},
-		{name: "output one below dust", subtract: true, val: fees + minOut - 1, errHas: "dust"},
-		{name: "smallest output", subtract: true, val: fees + minOut, expSent: minOut},
-		{name: "P2PKH output one below dust", subtract: true, legacy: true, val: fees + minP2PKH - 1, errHas: "dust"},
-		{name: "smallest P2PKH output", subtract: true, legacy: true, val: fees + minP2PKH, expSent: minP2PKH},
-		{name: "exact send of dust", val: minOut - 1, errHas: "dust"},
-		{name: "exact send of smallest output", val: minOut, expSent: minOut},
-	}
-	for _, tt := range tests {
-		node.listUnspent = []*ListUnspentResult{{
-			TxID:          txHash.String(),
+	// A whole balance of several small outputs whose fee is above the amount,
+	// which is above the gross dust floor: both refuse, nothing broadcast.
+	const nSmall, smallVal = 8, 1000
+	node.listUnspent = nil
+	for i := 0; i < nSmall; i++ {
+		node.listUnspent = append(node.listUnspent, &ListUnspentResult{
+			TxID:          tTxID,
+			Vout:          uint32(i),
 			Address:       addr.String(),
-			Amount:        100,
+			Amount:        toBTC(uint64(smallVal)),
 			Confirmations: 1,
 			ScriptPubKey:  pkScript,
 			SafePtr:       boolPtr(true),
 			Spendable:     true,
-		}}
-		node.sentRawTx = nil
-		send := wallet.Send
-		if tt.subtract {
-			send = wallet.Withdraw
-		}
-		to := btcAddr(segwit && !tt.legacy).String()
-		coin, err := send(to, tt.val, feeRate)
-		if tt.expSent == 0 {
-			if err == nil {
-				t.Fatalf("%s: no error, sent %d", tt.name, coin.Value())
+		})
+	}
+	smallSum := uint64(nSmall * smallVal)
+	node.txFee = (dexbtc.MinimumTxOverhead + outSize + nSmall*inputSize) * feeRate
+	if node.txFee <= smallSum {
+		t.Fatalf("fee %d does not exceed the balance %d", node.txFee, smallSum)
+	}
+	if _, _, err := wallet.EstimateSendTxFee(addr.String(), smallSum, feeRate, true, false); err == nil || err.Error() != "output value is dust" {
+		t.Fatalf("small inputs: estimate error %v, expected the dust error", err)
+	}
+	node.sentRawTx = nil
+	if _, err := wallet.Withdraw(addr.String(), smallSum, feeRate); err == nil || !strings.Contains(err.Error(), "leave nothing") || node.sentRawTx != nil {
+		t.Fatalf("small inputs: withdraw error %v, broadcast %v", err, node.sentRawTx != nil)
+	}
+
+	// A clone with a constant dust limit (DOGE) uses it in send and estimate.
+	const dustLimit = 1_000_000
+	wallet.dustLimit = dustLimit
+	defer func() { wallet.dustLimit = 0 }()
+	node.txFee = (dexbtc.MinimumTxOverhead + outSize + inputSize) * feeRate
+	for _, subtract := range []bool{false, true} {
+		for _, out := range []uint64{dustLimit - 1, dustLimit} {
+			val, balance := out, uint64(100e8)
+			send := wallet.Send
+			if subtract { // a whole balance, as in the rows above
+				val, balance, send = fees+out, fees+out, wallet.Withdraw
 			}
-			if !strings.Contains(err.Error(), tt.errHas) {
-				t.Fatalf("%s: error %q does not say %q", tt.name, err, tt.errHas)
+			node.listUnspent = node.listUnspent[:1]
+			node.listUnspent[0].Amount = toBTC(balance)
+			_, _, estErr := wallet.EstimateSendTxFee(addr.String(), val, feeRate, subtract, false)
+			node.sentRawTx = nil
+			_, sendErr := send(addr.String(), val, feeRate)
+			if wantDust := out < dustLimit; (estErr != nil) != wantDust || (sendErr != nil) != wantDust {
+				t.Fatalf("constant limit, output %d, subtract %v: estimate error %v, send error %v, dust expected %v",
+					out, subtract, estErr, sendErr, wantDust)
 			}
-			if node.sentRawTx != nil {
-				t.Fatalf("%s: tx broadcast despite error", tt.name)
-			}
-			continue
-		}
-		if err != nil {
-			t.Fatalf("%s: unexpected error: %v", tt.name, err)
-		}
-		if v := node.sentRawTx.TxOut[0].Value; v != int64(tt.expSent) {
-			t.Fatalf("%s: sent output %d, expected %d", tt.name, v, tt.expSent)
 		}
 	}
 }
@@ -6069,6 +6166,143 @@ func TestAddressRecycling(t *testing.T) {
 		t.Fatalf("newly opened wallet didn't load recycled addrs")
 	}
 
+}
+
+// TestChangeDustRate checks that a tx drops change below the network's dust
+// rule even when the change is not dust at the tx's own, lower fee rate: a
+// bond funded at 5 sat/vB keeps change of 2000 under Bitcoin's rule and drops
+// it under Litecoin's, which refuses a P2WPKH output below 2940.
+func TestChangeDustRate(t *testing.T) {
+	wallet, node, shutdown := tNewWallet(true, walletTypeRPC)
+	defer shutdown()
+	node.signFunc = func(tx *wire.MsgTx) {
+		signFunc(tx, 0, wallet.segwit)
+	}
+	addr := btcAddr(true)
+	pkScript, _ := txscript.PayToAddrScript(addr)
+	node.changeAddr = addr.String()
+	node.newAddress = addr.String()
+	privBytes, _ := hex.DecodeString("b07209eec1a8fb6cfe5cb6ace36567406971a75c330db7101fb21bc679bc5330")
+	bondKey, _ := btcec.PrivKeyFromBytes(privBytes)
+	const amt, feeRate, change = 500_000, 5, 2000
+
+	// makeBond funds a bond from one fresh output of value amt+extra and
+	// returns its signed tx.
+	makeBond := func(extra uint64) *wire.MsgTx {
+		t.Helper()
+		var txHash chainhash.Hash
+		copy(txHash[:], randBytes(32))
+		node.listUnspent = []*ListUnspentResult{{
+			TxID:          txHash.String(),
+			Address:       addr.String(),
+			Amount:        toBTC(amt + extra),
+			Confirmations: 1,
+			ScriptPubKey:  pkScript,
+			SafePtr:       boolPtr(true),
+			Spendable:     true,
+		}}
+		bond, _, err := wallet.MakeBondTx(0, amt, feeRate, time.Now().Add(time.Hour), bondKey, make([]byte, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgTx, err := msgTxFromBytes(bond.SignedTx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return msgTx
+	}
+
+	// The fee of a bond tx with change, read off a well-funded one.
+	tx := makeBond(1e6)
+	if len(tx.TxOut) != 3 {
+		t.Fatalf("funded bond has %d outputs, expected 3", len(tx.TxOut))
+	}
+	fee := uint64(1e6) - uint64(tx.TxOut[2].Value)
+
+	for _, tt := range []struct {
+		dustRate uint64
+		outputs  int
+	}{
+		{dustRate: 1, outputs: 3},
+		{dustRate: 10, outputs: 2},
+	} {
+		wallet.dustRate = tt.dustRate
+		tx := makeBond(fee + change)
+		if len(tx.TxOut) != tt.outputs {
+			t.Fatalf("dust rate %d: bond has %d outputs, expected %d", tt.dustRate, len(tx.TxOut), tt.outputs)
+		}
+		if tt.outputs == 3 && tx.TxOut[2].Value != change {
+			t.Fatalf("dust rate %d: change %d, expected %d", tt.dustRate, tx.TxOut[2].Value, change)
+		}
+	}
+}
+
+// TestSPVEstimateChangeDustRate checks that the SPV fee estimate drops change
+// below the clone's dust rule as a send does, so at 5 sat/vB change of 2000 is
+// kept under Bitcoin's rule and paid as fee under Litecoin's.
+func TestSPVEstimateChangeDustRate(t *testing.T) {
+	wallet, node, shutdown := tNewWallet(true, walletTypeSPV)
+	defer shutdown()
+	spvw := wallet.node.(*spvWallet)
+	addr := btcAddr(true)
+	pkScript, _ := txscript.PayToAddrScript(addr)
+	const sendAmt, feeRate, change = 500_000, 5, 2000
+
+	// OpenSPVWallet hands the clone's dust rate to its SPV wallet.
+	opened, err := OpenSPVWallet(&BTCCloneCFG{
+		WalletCFG:   &asset.WalletConfig{DataDir: t.TempDir()},
+		Symbol:      "ltc",
+		Logger:      tLogger,
+		ChainParams: &chaincfg.MainNetParams,
+		WalletInfo:  WalletInfo,
+		Segwit:      true,
+		DustRate:    10,
+	}, func(string, *WalletConfig, *chaincfg.Params, dex.Logger) BTCWallet { return &tBtcWallet{} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opened.spvNode.dustRate != 10 {
+		t.Fatalf("SPV wallet dust rate %d, expected 10", opened.spvNode.dustRate)
+	}
+
+	setBalance := func(v uint64) {
+		node.listUnspent = []*ListUnspentResult{{
+			TxID:          tTxID,
+			Address:       addr.String(),
+			Amount:        toBTC(v),
+			Confirmations: 1,
+			ScriptPubKey:  pkScript,
+			SafePtr:       boolPtr(true),
+			Spendable:     true,
+		}}
+	}
+	// The fee of the send with change, read off a well-funded one.
+	setBalance(1e8)
+	feeWithChange, _, err := wallet.EstimateSendTxFee(addr.String(), sendAmt, feeRate, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setBalance(sendAmt + feeWithChange + change)
+	for _, tt := range []struct {
+		dustRate   uint64
+		keepChange bool
+	}{
+		{dustRate: 1, keepChange: true},
+		{dustRate: 10, keepChange: false},
+	} {
+		spvw.dustRate = tt.dustRate
+		fee, _, err := wallet.EstimateSendTxFee(addr.String(), sendAmt, feeRate, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tt.keepChange && fee != feeWithChange {
+			t.Fatalf("dust rate %d: fee %d, expected %d with change", tt.dustRate, fee, feeWithChange)
+		}
+		// Change dropped: all of the leftover is fee.
+		if !tt.keepChange && fee < feeWithChange+change {
+			t.Fatalf("dust rate %d: fee %d, below the leftover %d", tt.dustRate, fee, feeWithChange+change)
+		}
+	}
 }
 
 func TestFindBond(t *testing.T) {

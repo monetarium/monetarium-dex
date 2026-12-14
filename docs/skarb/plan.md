@@ -19,7 +19,7 @@ into the repository it names.
 Versions read, each citation linking to the file at that commit:
 
 - DEX = this repository, `main` at `59769704`; `client/asset/mon/hostwallet.go`, which step 3
-  added, at `c5ba192e`
+  added, at `c5ba192e`; the estimate's dust check in `client/asset/btc/btc.go` at `02322fb6`
 - SKARB = `skarb-wallet` `97cac0ab` (main)
 - WAL = `monetarium-wallet` `2c5d237e` (main)
 
@@ -327,12 +327,13 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   is above zero and core's estimate for one send of all of it, with the fee taken from it
   (`EstimateSendTxFee`, DEX [`client/core/core.go:5559`][dex:client/core/core.go:5559]), returns
   anything other than its dust error
-  ([`client/asset/btc/spv_wrapper.go:744-745`][dex:client/asset/btc/spv_wrapper.go:744-745]). The
-  dust limit there follows the current fee rate, so the same balance can block at a low rate and at
-  a high one only add the dust line to the confirm. The refusal names each blocker and its way out:
-  an active match, wait for it to finish; bonds, turn renewal off, and the last one can refund once
-  its lock time passes on its chain, the date the refusal shows. On mainnet that is up to about 60
-  days after the bond was posted: a new bond locks for twice the server's bond expiry (30 days, DEX
+  ([`client/asset/btc/btc.go:5081-5082`][dex:client/asset/btc/btc.go:5081-5082]). That error comes
+  when what is left after the fee Withdraw charges is below the network's dust rule, and the fee
+  follows the current fee rate, so the same balance can block at a low rate and at a high one only
+  add the dust line to the confirm. The refusal names each blocker and its way out: an active match,
+  wait for it to finish; bonds, turn renewal off, and the last one can refund once its lock time
+  passes on its chain, the date the refusal shows. On mainnet that is up to about 60 days after the
+  bond was posted: a new bond locks for twice the server's bond expiry (30 days, DEX
   [`dex/asset.go:22`][dex:dex/asset.go:22]) plus buffers
   ([`client/core/bond.go:159-160`][dex:client/core/bond.go:159-160]). Core refunds it at its first
   check after that, while Skarb runs logged in and has reached the server since it started. If it
@@ -708,6 +709,7 @@ pass in each run.
 [skarb:libwallet/assets/wallet/wallet_shared.go:712]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/libwallet/assets/wallet/wallet_shared.go#L712
 [skarb:libwallet/assets/wallet/wallet_utils.go:227]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/libwallet/assets/wallet/wallet_utils.go#L227
 [dex:client/asset/btc/btc.go:139-140]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/asset/btc/btc.go#L139-L140
+[dex:client/asset/btc/btc.go:5081-5082]: https://github.com/monetarium/monetarium-dex/blob/02322fb6c5bce63f46d443cac8b5be77d579a330/client/asset/btc/btc.go#L5081-L5082
 [dex:client/asset/ltc/spv.go:61-70]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/asset/ltc/spv.go#L61-L70
 [wallet:wallet/wallet.go:2400]: https://github.com/monetarium/monetarium-wallet/blob/2c5d237e7403ff46684b07327a5d2d2f83afc878/wallet/wallet.go#L2400
 [dex:client/core/bond.go:159-160]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/core/bond.go#L159-L160
@@ -733,7 +735,6 @@ pass in each run.
 [dex:client/core/core.go:5559]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/core/core.go#L5559
 [dex:server/swap/swap.go:1128-1131]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/server/swap/swap.go#L1128-L1131
 [dex:client/core/bond.go:193-197]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/core/bond.go#L193-L197
-[dex:client/asset/btc/spv_wrapper.go:744-745]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/asset/btc/spv_wrapper.go#L744-L745
 [dex:client/core/bond.go:226-229]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/core/bond.go#L226-L229
 [dex:server/swap/swap.go:1156-1161]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/server/swap/swap.go#L1156-L1161
 [dex:server/swap/swap.go:1230-1236]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/server/swap/swap.go#L1230-L1236

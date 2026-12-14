@@ -424,6 +424,10 @@ type BTCCloneCFG struct {
 	// output value) that doesn't depend on the serialized size of the output.
 	// If ConstantDustLimit is zero, dexbtc.IsDust is used.
 	ConstantDustLimit uint64
+	// DustRate is the fee rate, in atoms/vB, at which dexbtc.IsDust matches
+	// the network's relay dust rule for outputs a send creates. Bitcoin
+	// Core's rule (3 sat/vB dust relay fee) is a rate of 1. Zero means 1.
+	DustRate uint64
 	// OmitRPCOptionsArg is for clones that don't take an options argument.
 	OmitRPCOptionsArg bool
 	// AssetID is the asset ID of the clone.
@@ -801,6 +805,7 @@ type baseWallet struct {
 	peersChange       func(uint32, error)
 	minNetworkVersion uint64
 	dustLimit         uint64
+	dustRate          uint64
 	initTxSize        uint64
 	initTxSizeBase    uint64
 	useLegacyBalance  bool
@@ -1337,6 +1342,7 @@ func newUnconnectedWallet(cfg *BTCCloneCFG, walletCfg *WalletConfig) (*baseWalle
 		peersChange:       cfg.WalletCFG.PeersChange,
 		minNetworkVersion: cfg.MinNetworkVersion,
 		dustLimit:         cfg.ConstantDustLimit,
+		dustRate:          max(cfg.DustRate, 1),
 		useLegacyBalance:  cfg.LegacyBalance,
 		balanceFunc:       cfg.BalanceFunc,
 		segwit:            cfg.Segwit,
@@ -1443,6 +1449,7 @@ func OpenSPVWallet(cfg *BTCCloneCFG, walletConstructor BTCWalletConstructor) (*E
 		log:         cfg.Logger.SubLogger("SPV"),
 		tipChan:     make(chan *BlockVector, 8),
 		decodeAddr:  btc.decodeAddr,
+		dustRate:    btc.dustRate,
 	}
 
 	spvw.BlockFiltersScanner = NewBlockFiltersScanner(spvw, spvw.log)
@@ -4594,13 +4601,11 @@ func (btc *baseWallet) send(address string, val uint64, feeRate uint64, subtract
 		}
 		toSend = val - fees
 	}
-	// A rate of 1 is Bitcoin Core's dust rule (3 sat/vB dust relay fee), not
-	// the send's fee rate, which would refuse outputs the network relays.
-	// Clones with a constant dust limit (DOGE) use that instead.
-	// shortcut: Litecoin's dust rule is 10x this, so an LTC output below it
-	// still passes; upgrade with a per-clone dust rate.
+	// The network's dust rule, not the send's fee rate, which would refuse
+	// outputs the network relays. Clones with a constant dust limit (DOGE)
+	// use that instead.
 	txOut := wire.NewTxOut(int64(toSend), pay2script)
-	if btc.IsDust(txOut, 1) {
+	if btc.IsDust(txOut, btc.dustRate) {
 		return nil, 0, 0, fmt.Errorf("output value %d is dust", toSend)
 	}
 	fundedTx.AddTxOut(txOut)
@@ -4875,8 +4880,10 @@ func (btc *baseWallet) signTxAndAddChange(baseTx *wire.MsgTx, addr btcutil.Addre
 		changeOutput.Value = 0
 	}
 	// If the change is not dust, recompute the signed txn size and iterate on
-	// the fees vs. change amount.
-	changeAdded := !btc.IsDust(changeOutput, feeRate)
+	// the fees vs. change amount. Below the network's dust rule the change
+	// would not relay, whatever the fee rate.
+	changeDustRate := max(feeRate, btc.dustRate)
+	changeAdded := !btc.IsDust(changeOutput, changeDustRate)
 	if changeAdded {
 		// Add the change output.
 		vSize0 := btc.calcTxSize(baseTx)
@@ -4917,7 +4924,7 @@ func (btc *baseWallet) signTxAndAddChange(baseTx *wire.MsgTx, addr btcutil.Addre
 			tried[fee] = true
 			fee = reqFee
 			changeOutput.Value = int64(remaining - fee)
-			if btc.IsDust(changeOutput, feeRate) {
+			if btc.IsDust(changeOutput, changeDustRate) {
 				// Another condition that should be impossible, but check anyway in case
 				// the maximum fee was underestimated causing the first check to be
 				// missed.
@@ -5020,6 +5027,12 @@ var dummyP2PKHScript = []byte{0x76, 0xa9, 0x14, 0xe4, 0x28, 0x61, 0xa,
 	0x58, 0x7a, 0xc9, 0xe7, 0x2c, 0x79, 0x7b, 0x88, 0xac,
 }
 
+// dummyP2WPKHScript is dummyP2PKHScript's pubkey hash as a 22-byte
+// pay-to-witness-pubkey-hash pkScript, for a segwit wallet's estimate, so it
+// prices and checks for dust the output a send to the wallet's own kind of
+// address makes.
+var dummyP2WPKHScript = append([]byte{0x00, 0x14}, dummyP2PKHScript[3:23]...)
+
 // EstimateSendTxFee returns a tx fee estimate for sending or withdrawing the
 // provided amount using the provided feeRate.
 func (btc *intermediaryWallet) EstimateSendTxFee(address string, sendAmount, feeRate uint64, subtract, _ bool) (fee uint64, isValidAddress bool, err error) {
@@ -5035,20 +5048,39 @@ func (btc *intermediaryWallet) EstimateSendTxFee(address string, sendAmount, fee
 		}
 		isValidAddress = true
 	} else {
-		// use a dummy 25-byte p2pkh script
 		pkScript = dummyP2PKHScript
+		if btc.segwit {
+			pkScript = dummyP2WPKHScript
+		}
 	}
 
 	wireOP := wire.NewTxOut(int64(sendAmount), pkScript)
-	if dexbtc.IsDust(wireOP, feeRate) {
+	if btc.IsDust(wireOP, btc.dustRate) {
 		return 0, false, errors.New("output value is dust")
 	}
 
 	tx := wire.NewMsgTx(btc.txVersion())
 	tx.AddTxOut(wireOP)
-	fee, err = btc.txFeeEstimator.EstimateSendTxFee(tx, btc.feeRateWithFallback(feeRate), subtract)
+	feeRate = btc.feeRateWithFallback(feeRate)
+	fee, err = btc.txFeeEstimator.EstimateSendTxFee(tx, feeRate, subtract)
 	if err != nil {
 		return 0, false, err
+	}
+	if subtract {
+		// Withdraw charges for a change output whether or not one comes out,
+		// so reserve its fee too. For a whole balance that is Withdraw's fee
+		// (an RPC wallet's node may size inputs a byte or two smaller);
+		// otherwise it is stricter by the change output's fee, plus any change
+		// the wallet would give up as fee. Nothing left is dust too: callers
+		// read this error as "too small to send".
+		changeSize := uint64(dexbtc.P2PKHOutputSize)
+		if btc.segwit {
+			changeSize = dexbtc.P2WPKHOutputSize
+		}
+		withdrawFee := fee + changeSize*feeRate
+		if withdrawFee >= sendAmount || btc.IsDust(wire.NewTxOut(int64(sendAmount-withdrawFee), pkScript), btc.dustRate) {
+			return 0, false, errors.New("output value is dust")
+		}
 	}
 	return fee, isValidAddress, nil
 }
