@@ -208,6 +208,9 @@ type spvWallet struct {
 	acctName    string
 	dir         string
 	decodeAddr  dexbtc.AddressDecoder
+	// dustRate is the clone's DustRate: change below it is dropped whatever
+	// the fee rate. Zero leaves the fee rate alone.
+	dustRate uint64
 
 	log dex.Logger
 
@@ -730,19 +733,13 @@ func (w *spvWallet) EstimateSendTxFee(tx *wire.MsgTx, feeRate uint64, subtract b
 	}
 
 	var finalFee uint64
-	if dexbtc.IsDustVal(dexbtc.P2WPKHOutputSize, changeValue, feeRate, true) {
+	// As signTxAndAddChange decides it.
+	if dexbtc.IsDustVal(dexbtc.P2WPKHOutputSize, changeValue, max(feeRate, w.dustRate), true) {
 		// remaining cannot cover a non-dust change and the fee for the change.
 		finalFee = estFee + remaining
 	} else {
 		// additional fee will be paid for non-dust change
 		finalFee = estFeeWithChange
-	}
-
-	if subtract {
-		sendAmount -= finalFee
-	}
-	if dexbtc.IsDustVal(minTxSize, sendAmount, feeRate, true) {
-		return 0, errors.New("output value is dust")
 	}
 
 	return finalFee, nil
