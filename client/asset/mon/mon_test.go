@@ -3588,7 +3588,8 @@ func Test_withdraw(t *testing.T) {
 
 // Test_withdrawFeeFloor checks that a withdraw whose fee leaves the sent
 // output zero or dust is refused with nothing broadcast. With change, the fee
-// is taken from vout 0 after a dust check on the change only.
+// is taken from vout 0 after a dust check on the change only; without it, the
+// first signing can settle the fee and the fee loop never checks vout 0.
 func Test_withdrawFeeFloor(t *testing.T) {
 	wallet, node, shutdown := tNewWallet()
 	defer shutdown()
@@ -3597,12 +3598,12 @@ func Test_withdrawFeeFloor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fund := func() {
+	fund := func(atoms uint64) {
 		node.unspent = []walletjson.ListUnspentResult{{
 			TxID:          tTxID,
 			Address:       tPKHAddr.String(),
 			Account:       tAcctName,
-			Amount:        toCoinStr(100),
+			Amount:        toCoinStr(float64(atoms) / 1e8),
 			Confirmations: 5,
 			ScriptPubKey:  hex.EncodeToString(tP2PKHScript),
 			Spendable:     true,
@@ -3612,7 +3613,7 @@ func Test_withdrawFeeFloor(t *testing.T) {
 
 	// The fee of a one-input withdraw with change, and the smallest output
 	// that is not dust at this rate (dexmon.IsDustVal).
-	fund()
+	fund(100e8)
 	const sendVal = 1e8
 	msgTx, sent, err := wallet.withdraw(addr, sendVal, optimalFeeRate)
 	if err != nil {
@@ -3638,7 +3639,7 @@ func Test_withdrawFeeFloor(t *testing.T) {
 		{name: "one above smallest output", val: fee + minOut + 1, expSent: minOut + 1},
 	}
 	for _, tt := range tests {
-		fund()
+		fund(100e8)
 		msgTx, sent, err := wallet.withdraw(addr, tt.val, optimalFeeRate)
 		if tt.expSent == 0 {
 			if err == nil {
@@ -3658,6 +3659,42 @@ func Test_withdrawFeeFloor(t *testing.T) {
 		if sent != tt.expSent {
 			t.Fatalf("%s: sent %d, expected %d", tt.name, sent, tt.expSent)
 		}
+	}
+
+	// No change: the fee of a one-output withdraw, then an input of exactly a
+	// dust amount plus that fee, so the first signing settles the fee.
+	fund(100e8)
+	msgTx, sent, err = wallet.withdraw(addr, 100e8, optimalFeeRate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgTx.TxOut) != 1 {
+		t.Fatalf("expected no change, got %d outputs", len(msgTx.TxOut))
+	}
+	fee1 := 100e8 - sent
+	fund(minOut - 1 + fee1)
+	msgTx, _, err = wallet.withdraw(addr, minOut-1, optimalFeeRate)
+	if err == nil {
+		t.Fatalf("no change, output one below dust: no error, sent %d", msgTx.TxOut[0].Value)
+	}
+	if !strings.Contains(err.Error(), "dust after fees") {
+		t.Fatalf("no change, output one below dust: error %q does not say %q", err, "dust after fees")
+	}
+	if node.sentRawTx != nil {
+		t.Fatal("no change, output one below dust: tx broadcast despite error")
+	}
+
+	// An excess that, with the fee, is too little for a change output above
+	// dust goes to vout 0 in the fee loop, lifting it above dust: refused if
+	// vout 0 is checked before the loop.
+	const excess = 1000
+	fund(minOut - 1 + fee1 + excess)
+	_, sent, err = wallet.withdraw(addr, minOut-1, optimalFeeRate)
+	if err != nil {
+		t.Fatalf("no change, excess to vout 0: unexpected error: %v", err)
+	}
+	if sent != minOut-1+excess {
+		t.Fatalf("no change, excess to vout 0: sent %d, expected %d", sent, minOut-1+excess)
 	}
 }
 
