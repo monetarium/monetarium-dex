@@ -3586,6 +3586,81 @@ func Test_withdraw(t *testing.T) {
 	}
 }
 
+// Test_withdrawFeeFloor checks that a withdraw whose fee leaves the sent
+// output zero or dust is refused with nothing broadcast. With change, the fee
+// is taken from vout 0 after a dust check on the change only.
+func Test_withdrawFeeFloor(t *testing.T) {
+	wallet, node, shutdown := tNewWallet()
+	defer shutdown()
+	node.changeAddr = tPKHAddr
+	addr, err := stdaddr.DecodeAddress(tPKHAddr.String(), tChainParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fund := func() {
+		node.unspent = []walletjson.ListUnspentResult{{
+			TxID:          tTxID,
+			Address:       tPKHAddr.String(),
+			Account:       tAcctName,
+			Amount:        toCoinStr(100),
+			Confirmations: 5,
+			ScriptPubKey:  hex.EncodeToString(tP2PKHScript),
+			Spendable:     true,
+		}}
+		node.sentRawTx = nil
+	}
+
+	// The fee of a one-input withdraw with change, and the smallest output
+	// that is not dust at this rate (dexmon.IsDustVal).
+	fund()
+	const sendVal = 1e8
+	msgTx, sent, err := wallet.withdraw(addr, sendVal, optimalFeeRate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgTx.TxOut) != 2 {
+		t.Fatalf("expected change, got %d outputs", len(msgTx.TxOut))
+	}
+	fee := sendVal - sent
+	minOut := 3 * (uint64(msgTx.TxOut[0].SerializeSize()) + 165) * optimalFeeRate
+
+	tests := []struct {
+		name    string
+		val     uint64
+		expSent uint64 // 0: refused
+		errHas  string
+	}{
+		// Refused before this check, by the fee loop's "change error".
+		{name: "fee above amount", val: fee - 1},
+		{name: "fee equals amount", val: fee, errHas: "dust after fees"},
+		{name: "output one below dust", val: fee + minOut - 1, errHas: "dust after fees"},
+		{name: "smallest output", val: fee + minOut, expSent: minOut},
+		{name: "one above smallest output", val: fee + minOut + 1, expSent: minOut + 1},
+	}
+	for _, tt := range tests {
+		fund()
+		msgTx, sent, err := wallet.withdraw(addr, tt.val, optimalFeeRate)
+		if tt.expSent == 0 {
+			if err == nil {
+				t.Fatalf("%s: no error, sent %d", tt.name, msgTx.TxOut[0].Value)
+			}
+			if !strings.Contains(err.Error(), tt.errHas) {
+				t.Fatalf("%s: error %q does not say %q", tt.name, err, tt.errHas)
+			}
+			if node.sentRawTx != nil {
+				t.Fatalf("%s: tx broadcast despite error", tt.name)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tt.name, err)
+		}
+		if sent != tt.expSent {
+			t.Fatalf("%s: sent %d, expected %d", tt.name, sent, tt.expSent)
+		}
+	}
+}
+
 func Test_sendToAddress(t *testing.T) {
 	wallet, node, shutdown := tNewWallet()
 	defer shutdown()
