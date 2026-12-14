@@ -6195,7 +6195,7 @@ func TestChangeDustRate(t *testing.T) {
 		node.listUnspent = []*ListUnspentResult{{
 			TxID:          txHash.String(),
 			Address:       addr.String(),
-			Amount:        toBTC(uint64(amt + extra)),
+			Amount:        toBTC(amt + extra),
 			Confirmations: 1,
 			ScriptPubKey:  pkScript,
 			SafePtr:       boolPtr(true),
