@@ -117,8 +117,8 @@ func (c *Core) watchBonds(ctx context.Context) {
 // max pending duration.
 //
 // tldr:
-//  - when creating a bond, set lockTime = now + minBondLifetime, where
-//    minBondLifetime = 2*(BondExpiry+pendingBuffer)+spendableDelay
+//  - when creating a bond, set lockTime = now + MinBondLifetime, where
+//    MinBondLifetime = 2*(BondExpiry+pendingBuffer)+spendableDelay
 //  - create a replacement bond at lockTime-BondExpiry-pendingBuffer
 
 // pendingBuffer gives the duration in seconds prior to reaching bond expiry
@@ -153,10 +153,11 @@ func spendableDelay(net dex.Network) int64 {
 	return 3 * pendingBuffer(net)
 }
 
-// minBondLifetime gives the minimum bond lifetime (a duration from now until
+// MinBondLifetime gives the minimum bond lifetime (a duration from now until
 // lockTime) that a new bond should use to prevent a tier drop. bondExpiry is in
-// seconds.
-func minBondLifetime(net dex.Network, bondExpiry int64) time.Duration {
+// seconds. A bond posted while others are live may take one of their lock times
+// instead (see calculateMergingLockTime).
+func MinBondLifetime(net dex.Network, bondExpiry int64) time.Duration {
 	lifeTimeSec := 2*(pendingBuffer(net)+bondExpiry) + spendableDelay(net) // 2*(p+E)+m
 	return time.Second * time.Duration(lifeTimeSec)
 }
@@ -416,7 +417,9 @@ func (c *Core) bondStateOfDEX(dc *dexConnection, bondCfg *dexBondCfg) *dexAcctBo
 	state.WeakStrength = sumBondStrengths(weakBonds, bondCfg.bondAssets)
 	state.LiveStrength = sumBondStrengths(dc.acct.bonds, bondCfg.bondAssets) // for max bonded check
 	state.PendingBonds = dc.pendingBonds()
-	// Extract the expired bonds.
+	// Extract the live and the expired bonds.
+	state.LiveBonds = make([]*db.Bond, len(dc.acct.bonds))
+	copy(state.LiveBonds, dc.acct.bonds)
 	state.ExpiredBonds = make([]*db.Bond, len(dc.acct.expiredBonds))
 	copy(state.ExpiredBonds, dc.acct.expiredBonds)
 	// Retry postbond for pending bonds that may have failed during
@@ -1552,7 +1555,7 @@ func (c *Core) PostBond(form *PostBondForm) (*PostBondResult, error) {
 // ~75%.
 func (c *Core) calculateMergingLockTime(dc *dexConnection) (time.Time, error) {
 	bondExpiry := int64(dc.config().BondExpiry)
-	lockDur := minBondLifetime(c.net, bondExpiry)
+	lockDur := MinBondLifetime(c.net, bondExpiry)
 	lockTime := time.Now().Add(lockDur).Truncate(time.Second)
 	expireTime := lockTime.Add(time.Second * time.Duration(-bondExpiry)) // when the server would expire the bond
 	if time.Until(expireTime) < time.Minute {

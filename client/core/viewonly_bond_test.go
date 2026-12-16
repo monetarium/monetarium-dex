@@ -3,6 +3,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"decred.org/dcrdex/client/asset"
 	"decred.org/dcrdex/client/db"
 	"decred.org/dcrdex/dex/msgjson"
+	"decred.org/dcrdex/server/account"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 )
 
@@ -189,4 +191,61 @@ func TestExchangeInfoViewOnly(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestLiveBonds checks that a posted bond is listed as pending until it is
+// confirmed, then as live with its amount and lock time, then as expired, and
+// that the list is a copy.
+func TestLiveBonds(t *testing.T) {
+	rig := newTestRig()
+	defer rig.shutdown()
+	rig.core.Login(tPW)
+	acct := rig.dc.acct
+	acct.isAuthed = true
+	wallet, tWallet := newTWallet(tUTXOAssetA.ID)
+	tWallet.bal = &asset.Balance{Available: 4e9}
+	tWallet.setConfs(tWallet.bondTxCoinID, 0, nil)
+	rig.core.wallets[tUTXOAssetA.ID] = wallet
+	rig.queuePrevalidateBond()
+	if _, err := rig.core.PostBond(&PostBondForm{
+		Addr:    tDexHost,
+		AppPass: tPW,
+		Asset:   &dcrBondAsset.ID,
+		Bond:    dcrBondAsset.Amt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// check returns the live bonds of the exchange a consumer reads.
+	check := func(stage string, pending, live, expired int) []*db.Bond {
+		t.Helper()
+		auth := rig.core.exchangeInfo(rig.dc).Auth
+		if len(auth.PendingBonds) != pending || len(auth.LiveBonds) != live || len(auth.ExpiredBonds) != expired {
+			t.Fatalf("%s: %d pending, %d live, %d expired bonds; want %d, %d, %d", stage,
+				len(auth.PendingBonds), len(auth.LiveBonds), len(auth.ExpiredBonds), pending, live, expired)
+		}
+		return auth.LiveBonds
+	}
+	check("posted", 1, 0, 0)
+
+	if err := rig.core.bondConfirmed(rig.dc, dcrBondAsset.ID, tWallet.bondTxCoinID, &msgjson.PostBondResult{
+		Reputation: &account.Reputation{BondedTier: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	live := check("confirmed", 0, 1, 0)
+	minLockTime := uint64(time.Now().Add(MinBondLifetime(rig.core.net, int64(rig.dc.cfg.BondExpiry)) - time.Minute).Unix())
+	if live[0] == nil {
+		t.Fatal("nil live bond")
+	}
+	if b := live[0]; !bytes.Equal(b.CoinID, tWallet.bondTxCoinID) || b.Amount != dcrBondAsset.Amt || b.LockTime < minLockTime {
+		t.Fatalf("live bond %x of %d locked until %d, want %x of %d, locked until at least %d",
+			b.CoinID, b.Amount, b.LockTime, tWallet.bondTxCoinID, dcrBondAsset.Amt, minLockTime)
+	}
+	live[0] = nil
+	if acct.bonds[0] == nil {
+		t.Fatal("LiveBonds shares the account's slice")
+	}
+
+	acct.bonds[0].LockTime = uint64(time.Now().Unix()) + rig.dc.cfg.BondExpiry - 1
+	check("expired", 0, 0, 1)
 }
