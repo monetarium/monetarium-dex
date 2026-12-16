@@ -1506,6 +1506,7 @@ func (btc *baseWallet) setNode(node Wallet) {
 			return btc.stringAddr(addr, btc.chainParams)
 		},
 	)
+	btc.cm.keepsAll = true
 }
 
 func (btc *intermediaryWallet) prepareRedemptionFinder() {
@@ -2285,6 +2286,9 @@ func (btc *baseWallet) estimateSwap(lots, lotSize, feeSuggestion, maxFeeRate uin
 		avail += utxo.Amount
 	}
 	reserves := btc.bondReserves.Load()
+	if reserves > avail { // avail-reserves below would wrap
+		return nil, false, 0, asset.ErrInsufficientBalance
+	}
 
 	// If there is a fee bump, the networkFeeRate can be higher than the
 	// MaxFeeRate
@@ -3306,6 +3310,10 @@ func (btc *baseWallet) signedAccelerationTx(previousTxs []*GetTransactionResult,
 		}
 		minConfs := uint32(1)
 		additionalInputs, _, _, _, _, _, err = btc.cm.Fund(btc.bondReserves.Load(), minConfs, false, enough)
+		if errors.Is(err, asset.ErrInsufficientBalance) {
+			// A stuck swap's funds are at risk now, the next bond's are not.
+			additionalInputs, _, _, _, _, _, err = btc.cm.Fund(0, minConfs, false, enough)
+		}
 		if err != nil {
 			return makeError(fmt.Errorf("failed to fund acceleration tx: %w", err))
 		}

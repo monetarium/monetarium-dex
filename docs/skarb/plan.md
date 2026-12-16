@@ -342,13 +342,14 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   ([`client/core/account.go:69-78`][dex:client/core/account.go:69-78]); core then refunds its bonds
   after their lock times without the server
   ([`client/core/bond.go:724-743`][dex:client/core/bond.go:724-743]). A BTC or LTC balance: send it
-  out. From turn-on until discovery returns (step 7), deleting, resetting and switching are also
-  refused with "Wait for turning trading on to finish." (the reset button is not shown then; the
-  refusal covers any other path to a reset, the reset the turn-on refusal offers included, checked
-  before that reset's login: the wait line shows in place of the reset offer, with no passphrase
-  asked and no `Login` called until discovery returns): until then core has not found the server's
-  bonds, and until the syncs of the BTC and LTC wallets it created finish it does not have their
-  balances. Known limit: a BTC or LTC sync that never finishes keeps deleting, resetting and
+  out, with renewal turned off first if core's balance for that coin reports a bond reserve
+  (`BondReserves`). From turn-on until discovery returns (step 7), deleting, resetting and switching
+  are also refused with "Wait for turning trading on to finish." (the reset button is not shown
+  then; the refusal covers any other path to a reset, the reset the turn-on refusal offers included,
+  checked before that reset's login: the wait line shows in place of the reset offer, with no
+  passphrase asked and no `Login` called until discovery returns): until then core has not found the
+  server's bonds, and until the syncs of the BTC and LTC wallets it created finish it does not have
+  their balances. Known limit: a BTC or LTC sync that never finishes keeps deleting, resetting and
   switching refused. Otherwise deleting, resetting and switching go ahead on a confirm that says
   "This deletes this computer's trading data: order history and the BTC and LTC wallets' history.";
   for each coin with a remainder too small to send, the confirm also has a line saying only the old
