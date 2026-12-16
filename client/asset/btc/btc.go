@@ -4574,16 +4574,36 @@ func (btc *baseWallet) send(address string, val uint64, feeRate uint64, subtract
 		return nil, 0, 0, fmt.Errorf("PayToAddrScript error: %w", err)
 	}
 
-	baseSize := dexbtc.MinimumTxOverhead
+	changeSize := dexbtc.P2PKHOutputSize
 	if btc.segwit {
-		baseSize += dexbtc.P2WPKHOutputSize * 2
-	} else {
-		baseSize += dexbtc.P2PKHOutputSize * 2
+		changeSize = dexbtc.P2WPKHOutputSize
 	}
+	baseSize := dexbtc.MinimumTxOverhead + 2*changeSize
 
-	enough := SendEnough(val, feeRate, subtract, uint64(baseSize), btc.segwit, true)
+	sendEnough := SendEnough(val, feeRate, subtract, uint64(baseSize), btc.segwit, true)
+	// Change that signTxAndAddChange drops does not count toward the reserves.
+	enough := func(inputCount, inputsSize, sum uint64) (bool, uint64) {
+		ok, change := sendEnough(inputCount, inputsSize, sum)
+		if change < btc.dustLimit || dexbtc.IsDustVal(uint64(changeSize), change, max(feeRate, btc.dustRate), btc.segwit) {
+			change = 0
+		}
+		return ok, change
+	}
 	minConfs := uint32(0)
-	coins, _, _, _, inputsSize, _, err := btc.cm.Fund(btc.bondReserves.Load(), minConfs, false, enough)
+	reserves := btc.bondReserves.Load()
+	coins, _, _, _, inputsSize, _, err := btc.cm.Fund(reserves, minConfs, false, enough)
+	if errors.Is(err, asset.ErrInsufficientBalance) {
+		// The inputs picked may leave an excess too small for change, which
+		// would go to the fee and leave the wallet short of its bond reserves,
+		// though a send with change would not. Pick again, requiring change.
+		withChange := func(inputCount, inputsSize, sum uint64) (bool, uint64) {
+			ok, change := enough(inputCount, inputsSize, sum)
+			return ok && change > 0, change
+		}
+		if c, _, _, _, size, _, changeErr := btc.cm.Fund(reserves, minConfs, false, withChange); changeErr == nil {
+			coins, inputsSize, err = c, size, nil
+		}
+	}
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("error funding transaction: %w", err)
 	}
@@ -4627,9 +4647,10 @@ func (btc *baseWallet) send(address string, val uint64, feeRate uint64, subtract
 		totalOut += uint64(txOut.Value)
 	}
 
+	// The tx is out: an error here would hide it, and the user could pay twice.
 	selfSend, err := btc.OwnsDepositAddress(address)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("error checking address ownership: %w", err)
+		btc.log.Errorf("error checking if address %q is owned: %v", address, err)
 	}
 	txType := asset.Send
 	if selfSend {

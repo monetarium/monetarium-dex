@@ -165,6 +165,7 @@ type testData struct {
 	txFee             uint64
 	ownedAddresses    map[string]bool
 	ownsAddress       bool
+	ownsAddressErr    error
 	locked            bool
 }
 
@@ -475,6 +476,9 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 		err := json.Unmarshal(params[0], &addr)
 		if err != nil {
 			panic(err)
+		}
+		if c.ownsAddressErr != nil {
+			return nil, c.ownsAddressErr
 		}
 		owns := c.ownedAddresses != nil && c.ownedAddresses[addr]
 		if !owns {
@@ -3933,6 +3937,70 @@ func testSender(t *testing.T, senderType tSenderType, segwit bool, walletType st
 
 		if test.expectChange > 0 && tx.TxOut[1].Value != int64(test.expectChange) {
 			t.Fatalf("expected change value to be %d, got %d", test.expectChange, tx.TxOut[1].Value)
+		}
+	}
+}
+
+// TestSendOwnershipError checks that a send or withdraw whose address ownership
+// check fails after the broadcast still returns the sent coin, not an error a
+// user would answer with a second payment, and records the tx as a plain send.
+func TestSendOwnershipError(t *testing.T) {
+	runRubric(t, testSendOwnershipError)
+}
+
+func testSendOwnershipError(t *testing.T, segwit bool, walletType string) {
+	wallet, node, shutdown := tNewWallet(segwit, walletType)
+	defer shutdown()
+	db := NewBadgerTxDB(t.TempDir(), tLogger)
+	ctx, cancel := context.WithCancel(tCtx)
+	wg, err := db.Connect(ctx)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer wg.Wait()
+	defer cancel()
+	wallet.txHistoryDB.Store(db)
+
+	node.signFunc = func(tx *wire.MsgTx) {
+		signFunc(tx, 0, wallet.segwit)
+	}
+	addr := btcAddr(segwit)
+	pkScript, _ := txscript.PayToAddrScript(addr)
+	node.changeAddr = btcAddr(segwit).String()
+	node.listUnspent = []*ListUnspentResult{{
+		TxID:          tTxID,
+		Address:       addr.String(),
+		Amount:        1,
+		Confirmations: 1,
+		ScriptPubKey:  pkScript,
+		SafePtr:       boolPtr(true),
+		Spendable:     true,
+	}}
+	node.ownsAddressErr = tErr
+
+	const val, feeRate = 1e7, 10
+	for name, send := range map[string]func(string, uint64, uint64) (asset.Coin, error){
+		"send": wallet.Send, "withdraw": wallet.Withdraw,
+	} {
+		node.sentRawTx = nil
+		coin, err := send(addr.String(), val, feeRate)
+		if node.sentRawTx == nil {
+			t.Fatalf("%s: nothing broadcast, error: %v", name, err)
+		}
+		if err != nil {
+			t.Fatalf("%s: tx broadcast, but error: %v", name, err)
+		}
+		txHash := node.sentRawTx.TxHash()
+		if !bytes.Equal(coin.ID(), ToCoinID(&txHash, 0)) || coin.Value() != uint64(node.sentRawTx.TxOut[0].Value) {
+			t.Fatalf("%s: coin %s of %d, sent %s:0 of %d", name, coin, coin.Value(), txHash, node.sentRawTx.TxOut[0].Value)
+		}
+		tx, err := db.GetTx(txHash.String())
+		if err != nil || tx == nil {
+			t.Fatalf("%s: tx not in history: %v", name, err)
+		}
+		if tx.Type != asset.Send || tx.Amount != coin.Value() || tx.Recipient == nil || *tx.Recipient != addr.String() {
+			t.Fatalf("%s: history has type %d, amount %d, recipient %v", name, tx.Type, tx.Amount, tx.Recipient)
 		}
 	}
 }

@@ -117,8 +117,8 @@ func (c *Core) watchBonds(ctx context.Context) {
 // max pending duration.
 //
 // tldr:
-//  - when creating a bond, set lockTime = now + minBondLifetime, where
-//    minBondLifetime = 2*(BondExpiry+pendingBuffer)+spendableDelay
+//  - when creating a bond, set lockTime = now + MinBondLifetime, where
+//    MinBondLifetime = 2*(BondExpiry+pendingBuffer)+spendableDelay
 //  - create a replacement bond at lockTime-BondExpiry-pendingBuffer
 
 // pendingBuffer gives the duration in seconds prior to reaching bond expiry
@@ -153,10 +153,11 @@ func spendableDelay(net dex.Network) int64 {
 	return 3 * pendingBuffer(net)
 }
 
-// minBondLifetime gives the minimum bond lifetime (a duration from now until
+// MinBondLifetime gives the minimum bond lifetime (a duration from now until
 // lockTime) that a new bond should use to prevent a tier drop. bondExpiry is in
-// seconds.
-func minBondLifetime(net dex.Network, bondExpiry int64) time.Duration {
+// seconds. A bond posted while others are live may take one of their lock times
+// instead (see calculateMergingLockTime).
+func MinBondLifetime(net dex.Network, bondExpiry int64) time.Duration {
 	lifeTimeSec := 2*(pendingBuffer(net)+bondExpiry) + spendableDelay(net) // 2*(p+E)+m
 	return time.Second * time.Duration(lifeTimeSec)
 }
@@ -416,7 +417,9 @@ func (c *Core) bondStateOfDEX(dc *dexConnection, bondCfg *dexBondCfg) *dexAcctBo
 	state.WeakStrength = sumBondStrengths(weakBonds, bondCfg.bondAssets)
 	state.LiveStrength = sumBondStrengths(dc.acct.bonds, bondCfg.bondAssets) // for max bonded check
 	state.PendingBonds = dc.pendingBonds()
-	// Extract the expired bonds.
+	// Extract the live and the expired bonds.
+	state.LiveBonds = make([]*db.Bond, len(dc.acct.bonds))
+	copy(state.LiveBonds, dc.acct.bonds)
 	state.ExpiredBonds = make([]*db.Bond, len(dc.acct.expiredBonds))
 	copy(state.ExpiredBonds, dc.acct.expiredBonds)
 	// Retry postbond for pending bonds that may have failed during
@@ -690,7 +693,7 @@ func (c *Core) postRequiredBonds(
 		return
 	}
 
-	_, err = c.makeAndPostBond(dc, true, wallet, amt, c.feeSuggestionAny(wallet.AssetID), lockTime, bondAsset)
+	_, err = c.makeAndPostBond(dc, true, wallet, amt, c.feeSuggestionAny(wallet.AssetID), lockTime, bondAsset, 0, 0)
 	if err != nil {
 		c.log.Errorf("Unable to post bond: %v", err)
 		return
@@ -1139,7 +1142,10 @@ func (c *Core) UpdateBondOptions(form *BondOptionsForm) error {
 	if err != nil {
 		return err
 	}
-	// TODO: exclude unregistered and/or watch-only
+	// Rotation would post a first bond for a view-only connection's target tier.
+	if dc.acct.isViewOnly() {
+		return fmt.Errorf("%s is view-only: post a bond first", dc.acct.host)
+	}
 	dbAcct, err := c.db.Account(form.Host)
 	if err != nil {
 		return err
@@ -1515,6 +1521,10 @@ func (c *Core) PostBond(form *PostBondForm) (*PostBondResult, error) {
 		return nil, newError(bondAmtErr, "specified bond amount is not a multiple of the DEX-provided amount. %d %% %d = %d",
 			form.Bond, bondAsset.Amt, rem)
 	}
+
+	// Tier maintenance for a new account, which makeAndPostBond sets on the
+	// account once the bond is stored.
+	var targetTier, maxBondedAmt uint64
 	if acctExists { // if account exists, advise using UpdateBondOptions
 		autoBondAsset, targetTier, maxBondedAmt := dc.bondOpts()
 		c.log.Warnf("Manually posting bond for existing account "+
@@ -1522,23 +1532,15 @@ func (c *Core) PostBond(form *PostBondForm) (*PostBondResult, error) {
 			"Consider using UpdateBondOptions instead.",
 			targetTier, autoBondAsset, wallet.amtString(maxBondedAmt))
 	} else if maintain { // new account (or registering a view-only acct) with tier maintenance enabled
-		// Fully pre-reserve funding with the wallet before making and
-		// transactions. bondConfirmed will call authDEX, which will recognize
-		// that it is the first authorization of the account with the DEX via
-		// the totalReserves and isAuthed fields of dexAccount.
-		maxBondedAmt := maxBondedMult * form.Bond // default
+		targetTier = form.Bond / bondAsset.Amt
+		maxBondedAmt = maxBondedMult * form.Bond // default
 		if form.MaxBondedAmt != nil {
 			maxBondedAmt = *form.MaxBondedAmt
 		}
-		dc.acct.authMtx.Lock()
-		dc.acct.bondAsset = bondAssetID
-		dc.acct.targetTier = form.Bond / bondAsset.Amt
-		dc.acct.maxBondedAmt = maxBondedAmt
-		dc.acct.authMtx.Unlock()
 	}
 
 	// Make a bond transaction for the account ID generated from our public key.
-	bondCoin, err := c.makeAndPostBond(dc, acctExists, wallet, form.Bond, feeRate, lockTime, bondAsset)
+	bondCoin, err := c.makeAndPostBond(dc, acctExists, wallet, form.Bond, feeRate, lockTime, bondAsset, targetTier, maxBondedAmt)
 	if err != nil {
 		return nil, err
 	}
@@ -1556,7 +1558,7 @@ func (c *Core) PostBond(form *PostBondForm) (*PostBondResult, error) {
 // ~75%.
 func (c *Core) calculateMergingLockTime(dc *dexConnection) (time.Time, error) {
 	bondExpiry := int64(dc.config().BondExpiry)
-	lockDur := minBondLifetime(c.net, bondExpiry)
+	lockDur := MinBondLifetime(c.net, bondExpiry)
 	lockTime := time.Now().Add(lockDur).Truncate(time.Second)
 	expireTime := lockTime.Add(time.Second * time.Duration(-bondExpiry)) // when the server would expire the bond
 	if time.Until(expireTime) < time.Minute {
@@ -1587,8 +1589,13 @@ func (c *Core) calculateMergingLockTime(dc *dexConnection) (time.Time, error) {
 	return lockTime, nil
 }
 
+// makeAndPostBond makes, stores and broadcasts a bond. For a new account,
+// acctExists false, a targetTier above zero turns on tier maintenance in the
+// wallet's asset, up to maxBondedAmt. These go on the account only together with
+// the pending bond: rotateBonds already sees a pre-existing view-only
+// connection, and would post a bond of its own for the target tier.
 func (c *Core) makeAndPostBond(dc *dexConnection, acctExists bool, wallet *xcWallet, amt, feeRate uint64,
-	lockTime time.Time, bondAsset *msgjson.BondAsset) ([]byte, error) {
+	lockTime time.Time, bondAsset *msgjson.BondAsset, targetTier, maxBondedAmt uint64) ([]byte, error) {
 
 	bondKey, keyIndex, err := c.nextBondKey(bondAsset.ID)
 	if err != nil {
@@ -1643,7 +1650,6 @@ func (c *Core) makeAndPostBond(dc *dexConnection, acctExists bool, wallet *xcWal
 				bondCoinStr, unbip(bond.AssetID), dc.acct.host, err)
 		}
 	} else {
-		bondAsset, targetTier, maxBondedAmt := dc.bondOpts()
 		ai := &db.AccountInfo{
 			Host:         dc.acct.host,
 			Cert:         dc.acct.cert,
@@ -1652,7 +1658,7 @@ func (c *Core) makeAndPostBond(dc *dexConnection, acctExists bool, wallet *xcWal
 			Bonds:        []*db.Bond{dbBond},
 			TargetTier:   targetTier,
 			MaxBondedAmt: maxBondedAmt,
-			BondAsset:    bondAsset,
+			BondAsset:    wallet.AssetID,
 		}
 		err = c.dbCreateOrUpdateAccount(dc, ai)
 		if err != nil {
@@ -1665,6 +1671,9 @@ func (c *Core) makeAndPostBond(dc *dexConnection, acctExists bool, wallet *xcWal
 
 	dc.acct.authMtx.Lock()
 	dc.acct.pendingBonds = append(dc.acct.pendingBonds, dbBond)
+	if !acctExists {
+		dc.acct.bondAsset, dc.acct.targetTier, dc.acct.maxBondedAmt = wallet.AssetID, targetTier, maxBondedAmt
+	}
 	dc.acct.authMtx.Unlock()
 
 	if !acctExists { // *after* setting pendingBonds for rotateBonds accounting if targetTier>0
