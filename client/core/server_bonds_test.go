@@ -3,6 +3,7 @@
 package core
 
 import (
+	"errors"
 	"math"
 	"testing"
 	"time"
@@ -129,4 +130,101 @@ func TestBondLimitAtServerAmount(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestNoReputation checks that a message with no reputation, or a null entry,
+// neither panics nor leaves the account locked, which would stop every refund.
+func TestNoReputation(t *testing.T) {
+	for name, handle := range map[string]func(*testRig) error{
+		"tier change": func(rig *testRig) error {
+			note := &msgjson.TierChangedNotification{Tier: 1}
+			sign(tDexPriv, note)
+			msg, _ := msgjson.NewNotification(msgjson.TierChangeRoute, note)
+			handleTierChangeMsg(rig.core, rig.dc, msg)
+			return nil
+		},
+		"bond confirmed": func(rig *testRig) error {
+			// The new bond counts, or rotation would post another in its place.
+			rig.dc.acct.rep.BondedTier = 2
+			rig.dc.acct.pendingBonds = []*db.Bond{{AssetID: dcrBondAsset.ID, CoinID: []byte{1}, Strength: 1}}
+			return rig.core.bondConfirmed(rig.dc, dcrBondAsset.ID, []byte{1}, new(msgjson.PostBondResult))
+		},
+		"login": func(rig *testRig) error {
+			return refusedLogin(rig, new(msgjson.ConnectResult))
+		},
+		"login, null bond": func(rig *testRig) error {
+			rep := rig.dc.acct.rep
+			return refusedLogin(rig, &msgjson.ConnectResult{Reputation: &rep, ActiveBonds: []*msgjson.Bond{nil}})
+		},
+		"login, null match": func(rig *testRig) error {
+			rep := rig.dc.acct.rep
+			return refusedLogin(rig, &msgjson.ConnectResult{Reputation: &rep, ActiveMatches: []*msgjson.Match{nil}})
+		},
+		"login, null order status": func(rig *testRig) error {
+			rep := rig.dc.acct.rep
+			return refusedLogin(rig, &msgjson.ConnectResult{Reputation: &rep, ActiveOrderStatuses: []*msgjson.OrderStatus{nil}})
+		},
+		"order status": func(rig *testRig) error {
+			queueNullEntry(rig, msgjson.OrderStatusRoute)
+			rig.dc.syncOrderStatuses(nil)
+			return nil
+		},
+		"match status": func(rig *testRig) error {
+			queueNullEntry(rig, msgjson.MatchStatusRoute)
+			rig.core.resolveMatchConflicts(rig.dc, nil)
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig := newTestRig()
+			defer rig.shutdown()
+			rig.core.Login(tPW)
+			acct := rig.dc.acct
+			acct.isAuthed, acct.rep.BondedTier = true, 3
+			func() {
+				defer func() {
+					if v := recover(); v != nil {
+						t.Errorf("panic: %v", v)
+					}
+				}()
+				if err := handle(rig); err != nil {
+					t.Error(err)
+				}
+			}()
+			if !acct.authMtx.TryLock() {
+				t.Fatal("the account is still locked")
+			}
+			defer acct.authMtx.Unlock()
+			if acct.rep.BondedTier != 3 {
+				t.Fatalf("bonded tier %d, want the known 3", acct.rep.BondedTier)
+			}
+		})
+	}
+}
+
+// queueNullEntry answers the route's next request with a list of one null.
+func queueNullEntry(rig *testRig, route string) {
+	rig.ws.queueResponse(route, func(msg *msgjson.Message, f msgFunc) error {
+		resp, _ := msgjson.NewResponse(msg.ID, []any{nil}, nil)
+		f(resp)
+		return nil
+	})
+}
+
+// refusedLogin answers a login with the result and returns an error if core
+// takes it.
+func refusedLogin(rig *testRig, result *msgjson.ConnectResult) error {
+	rig.ws.queueResponse(msgjson.ConnectRoute, func(msg *msgjson.Message, f msgFunc) error {
+		connect := new(msgjson.Connect)
+		msg.Unmarshal(connect)
+		sign(tDexPriv, connect)
+		result.Sig = connect.Sig
+		resp, _ := msgjson.NewResponse(msg.ID, result, nil)
+		f(resp)
+		return nil
+	})
+	if err := rig.core.authDEX(rig.dc); err == nil {
+		return errors.New("the login was accepted")
+	}
+	return nil
 }

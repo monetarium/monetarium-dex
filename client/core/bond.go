@@ -1749,6 +1749,9 @@ func (c *Core) bondConfirmed(dc *dexConnection, assetID uint32, coinID []byte, p
 			dc.acct.bonds = append(dc.acct.bonds, bond)
 			bond.Confirmed = true // not necessary, just for consistency with slice membership
 			foundPending = true
+			// If no reputation replaces this below, rotation would otherwise post
+			// another bond for the missing tier.
+			dc.acct.rep.BondedTier += int64(bond.Strength)
 			break
 		}
 	}
@@ -1761,7 +1764,7 @@ func (c *Core) bondConfirmed(dc *dexConnection, assetID uint32, coinID []byte, p
 		}
 	}
 
-	dc.acct.rep = *pbr.Reputation
+	dc.updateReputation(pbr.Reputation)
 	effectiveTier := dc.acct.rep.EffectiveTier()
 	bondedTier := dc.acct.rep.BondedTier
 	targetTier := dc.acct.targetTier
