@@ -666,14 +666,17 @@ func (c *Core) postRequiredBonds(
 	}
 
 	// For the max bonded limit, we'll normalize all bonds to the
-	// currently selected bond asset.
-	toPost := state.mustPost
-	amt := bondAsset.Amt * uint64(state.mustPost)
-	currentlyBondedAmt := uint64(state.PendingStrength+state.LiveStrength+expiredStrength) * bondAsset.Amt
-	for state.MaxBondedAmt > 0 && amt+currentlyBondedAmt > state.MaxBondedAmt && toPost > 0 {
-		toPost-- // dumber, but reads easier
-		amt = bondAsset.Amt * uint64(toPost)
+	// currently selected bond asset. The server sets bondAsset.Amt, so count at
+	// least what is really bonded, and multiply only what is within the limit.
+	bonded, _ := dc.bondTotal(wallet.AssetID)
+	currentlyBondedAmt := max(bonded, uint64(state.PendingStrength+state.LiveStrength+expiredStrength)*bondAsset.Amt)
+	limit := state.MaxBondedAmt
+	if limit == 0 { // none set
+		limit = math.MaxInt64
 	}
+	left := limit - min(currentlyBondedAmt, limit)
+	toPost := int64(min(uint64(state.mustPost), left/bondAsset.Amt))
+	amt := bondAsset.Amt * uint64(toPost)
 	if toPost == 0 {
 		c.log.Warnf("Unable to post new bond with equivalent of %s currently bonded (limit of %s)",
 			wallet.amtString(currentlyBondedAmt), wallet.amtString(state.MaxBondedAmt))
@@ -1255,13 +1258,23 @@ func (c *Core) UpdateBondOptions(form *BondOptionsForm) error {
 		tierForDefaultMaxBonded = targetTier0
 	}
 
-	maxBonded := maxBondedMult * bondAssetAmt * (tierForDefaultMaxBonded + uint64(penaltyComps)) // the min if none specified
+	// The server sets bondAssetAmt. A product that overflows could be 0, no limit.
+	limitTiers := tierForDefaultMaxBonded + uint64(penaltyComps) // 0 for a target tier that wraps
+	if targetTier > 0 && (limitTiers == 0 || bondAssetAmt > math.MaxInt64/maxBondedMult/limitTiers) {
+		return fmt.Errorf("bond amount %d of %v is too large", bondAssetAmt, dbAcct.Host)
+	}
+	maxBonded := maxBondedMult * bondAssetAmt * limitTiers // the min if none specified
 	if form.MaxBondedAmt != nil {
 		requested := *form.MaxBondedAmt
 		if requested < maxBonded {
 			return fmt.Errorf("requested bond maximum of %d is lower than minimum of %d", requested, maxBonded)
 		}
 		maxBonded = requested
+	} else if targetTier > 0 && !assetChanged {
+		// Leave room to renew bonds made when the server's amount was higher, but
+		// no more than the limit so far: the server also reports the bonds.
+		bonded, _ := dc.bondTotalInternal(bondAssetID)
+		maxBonded = max(maxBonded, min(bonded+bondAssetAmt*(targetTier+uint64(penaltyComps)), maxBondedAmt0))
 	}
 
 	wallet, bonder, err := c.bondWallet(bondAssetID)
