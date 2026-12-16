@@ -858,6 +858,15 @@ func (dc *dexConnection) refreshServerConfig() (*msgjson.ConfigResult, error) {
 		dc.ticker.Reset(tickInterval)
 	}
 
+	// A bond's key is derived from the ID here, and the key of its refund from
+	// the wallet's asset ID, so a bond posted on a wrong ID is not refunded.
+	for symb, bondAsset := range cfg.BondAssets {
+		if id, ok := dex.BipSymbolID(symb); !ok || bondAsset == nil || bondAsset.ID != id {
+			dc.log.Errorf("Ignoring bond asset %q from %s: not a known asset under its own ID", symb, dc.acct.host)
+			delete(cfg.BondAssets, symb)
+		}
+	}
+
 	// Update the dex connection with the new config details, including
 	// StartEpoch and FinalEpoch, and rebuild the market data maps.
 	dc.cfgMtx.Lock()
