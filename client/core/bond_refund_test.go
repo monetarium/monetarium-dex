@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"decred.org/dcrdex/client/db"
+	"decred.org/dcrdex/dex"
 	"decred.org/dcrdex/dex/msgjson"
 )
 
@@ -97,5 +98,76 @@ func TestBondAssetMismatch(t *testing.T) {
 				t.Fatalf("bond assets for rotation %v, want DCR only", assets)
 			}
 		})
+	}
+}
+
+// TestRenewalOffNoWallet checks that renewal is turned off, in the DB too, when
+// the bond asset's wallet cannot be used, and that nothing else is.
+func TestRenewalOffNoWallet(t *testing.T) {
+	const otherAsset = 0 // BTC
+	for name, breakWallet := range map[string]func(*Core, *xcWallet, *TXCWallet){
+		"no wallet":    func(c *Core, _ *xcWallet, _ *TXCWallet) { delete(c.wallets, dcrBondAsset.ID) },
+		"disconnected": func(_ *Core, w *xcWallet, _ *TXCWallet) { w.hookedUp = false },
+		"locked":       func(_ *Core, w *xcWallet, tw *TXCWallet) { tw.locked, tw.unlockErr, w.encPass = true, tErr, []byte{1} },
+		"no balance":   func(_ *Core, _ *xcWallet, tw *TXCWallet) { tw.balErr = tErr },
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig := newTestRig()
+			defer rig.shutdown()
+			rig.dc.cfg.BondAssets[dex.BipIDSymbol(otherAsset)] = &msgjson.BondAsset{ID: otherAsset, Amt: 1, Confs: 1}
+			acct := rig.dc.acct
+			maxBonded := 9 * dcrBondAsset.Amt
+			for _, tt := range []struct {
+				name      string
+				tier      uint64
+				assetID   uint32
+				turnedOff bool
+			}{
+				{"off", 0, dcrBondAsset.ID, true},
+				{"lower", 1, dcrBondAsset.ID, false},
+				{"off in another coin", 0, otherAsset, false},
+			} {
+				acct.isAuthed, acct.bondAsset, acct.targetTier, acct.maxBondedAmt = true, dcrBondAsset.ID, 2, maxBonded
+				rig.db.acct = &db.AccountInfo{Host: acct.host, BondAsset: dcrBondAsset.ID, TargetTier: 2, MaxBondedAmt: maxBonded}
+				rig.db.verifyUpdateAccountInfo = false
+				for _, assetID := range []uint32{dcrBondAsset.ID, otherAsset} {
+					w, tw := newTWallet(assetID)
+					rig.core.wallets[assetID] = w
+					if assetID == tt.assetID {
+						breakWallet(rig.core, w, tw)
+						if assetID == otherAsset && name == "no wallet" {
+							delete(rig.core.wallets, assetID)
+						}
+					}
+				}
+				err := rig.core.UpdateBondOptions(&BondOptionsForm{Host: acct.host, TargetTier: &tt.tier, BondAssetID: &tt.assetID})
+				wantTier, wantMax := uint64(2), maxBonded
+				if tt.turnedOff {
+					wantTier, wantMax = 0, 0
+				}
+				if (err == nil) != tt.turnedOff || acct.targetTier != wantTier || acct.maxBondedAmt != wantMax || acct.bondAsset != dcrBondAsset.ID {
+					t.Fatalf("%s: error %v, target tier %d, max bonded %d in asset %d; want %d and %d in DCR", tt.name, err,
+						acct.targetTier, acct.maxBondedAmt, acct.bondAsset, wantTier, wantMax)
+				}
+				if saved := rig.db.verifyUpdateAccountInfo; saved != tt.turnedOff || saved && (rig.db.acct.TargetTier != 0 || rig.db.acct.MaxBondedAmt != 0) {
+					t.Fatalf("%s: saved %v, target tier %d, max bonded %d", tt.name, saved, rig.db.acct.TargetTier, rig.db.acct.MaxBondedAmt)
+				}
+			}
+		})
+	}
+}
+
+// TestRenewalOffNotSaved checks that bond options that could not be saved are
+// not left set in memory.
+func TestRenewalOffNotSaved(t *testing.T) {
+	rig := newTestRig()
+	defer rig.shutdown()
+	acct := rig.dc.acct
+	acct.isAuthed, acct.bondAsset, acct.targetTier = true, dcrBondAsset.ID, 2
+	rig.core.wallets[dcrBondAsset.ID], _ = newTWallet(dcrBondAsset.ID)
+	rig.db.updateAccountInfoErr = tErr
+	var off uint64
+	if err := rig.core.UpdateBondOptions(&BondOptionsForm{Host: acct.host, TargetTier: &off}); err == nil || acct.targetTier != 2 {
+		t.Fatalf("error %v, target tier %d; want an error and 2", err, acct.targetTier)
 	}
 }

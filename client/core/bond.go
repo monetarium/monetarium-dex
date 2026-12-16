@@ -1135,6 +1135,23 @@ func (c *Core) nextBondKey(assetID uint32) (*secp256k1.PrivateKey, uint32, error
 	return priv, nextBondKeyIndex, nil
 }
 
+// bondWallet returns the connected and unlocked wallet that makes the asset's
+// bonds.
+func (c *Core) bondWallet(assetID uint32) (*xcWallet, asset.Bonder, error) {
+	wallet, found := c.wallet(assetID)
+	if !found || !wallet.connected() {
+		return nil, nil, fmt.Errorf("bond asset wallet %v does not exist or is not connected", unbip(assetID))
+	}
+	bonder, ok := wallet.Wallet.(asset.Bonder)
+	if !ok {
+		return nil, nil, fmt.Errorf("wallet %v is not an asset.Bonder", unbip(assetID))
+	}
+	if _, err := wallet.refreshUnlock(); err != nil {
+		return nil, nil, fmt.Errorf("bond asset wallet %v is locked", unbip(assetID))
+	}
+	return wallet, bonder, nil
+}
+
 // UpdateBondOptions sets the bond rotation options for a DEX host, including
 // the target trading tier, the preferred asset to use for bonds, and the
 // maximum amount allowable to be locked in bonds.
@@ -1157,7 +1174,7 @@ func (c *Core) UpdateBondOptions(form *BondOptionsForm) error {
 
 	// For certain changes, update one or more wallet balances when done.
 	var tierChanged, assetChanged bool
-	var wallet *xcWallet    // new wallet
+	var wallet *xcWallet    // new wallet, nil if not usable
 	var bondAssetID0 uint32 // old wallet's asset ID
 	var targetTier0, maxBondedAmt0 uint64
 	var penaltyComps0 uint16
@@ -1193,9 +1210,7 @@ func (c *Core) UpdateBondOptions(form *BondOptionsForm) error {
 			dc.acct.bondAsset = bondAssetID0
 			dc.acct.maxBondedAmt = maxBondedAmt0
 			dc.acct.penaltyComps = penaltyComps0
-			if dc.acct.targetTier > 0 || assetChanged {
-				dc.acct.targetTier = targetTier0
-			} // else the user was trying to clear target tier and the wallet was gone too
+			dc.acct.targetTier = targetTier0
 		}
 	}()
 
@@ -1249,27 +1264,24 @@ func (c *Core) UpdateBondOptions(form *BondOptionsForm) error {
 		maxBonded = requested
 	}
 
-	var found bool
-	wallet, found = c.wallet(bondAssetID)
-	if !found || !wallet.connected() {
-		return fmt.Errorf("bond asset wallet %v does not exist or is not connected", unbip(bondAssetID))
-	}
-	bonder, ok := wallet.Wallet.(asset.Bonder)
-	if !ok {
-		return fmt.Errorf("wallet %v is not an asset.Bonder", unbip(bondAssetID))
-	}
-
-	_, err = wallet.refreshUnlock()
+	wallet, bonder, err := c.bondWallet(bondAssetID)
 	if err != nil {
-		return fmt.Errorf("bond asset wallet %v is locked", unbip(bondAssetID))
+		if targetTier > 0 || assetChanged {
+			return err
+		}
+		// Without renewal only the wallet's reserves are left to change, and
+		// rotateBonds does that.
+		c.log.Warnf("Bond options for %v set without the wallet: %v", dbAcct.Host, err)
 	}
 
-	if assetChanged || tierChanged {
+	if bonder != nil && (assetChanged || tierChanged) {
+		var avail uint64
 		bal, err := wallet.Balance()
-		if err != nil {
+		if err == nil {
+			avail = bal.Available + bal.BondReserves
+		} else if targetTier > 0 || assetChanged { // else nothing is checked against it
 			return fmt.Errorf("failed to get balance for %s wallet: %w", unbip(bondAssetID), err)
 		}
-		avail := bal.Available + bal.BondReserves
 
 		// We need to recalculate bond reserves, including all other exchanges.
 		// We're under the dc.acct.authMtx lock, so we'll add our contribution
