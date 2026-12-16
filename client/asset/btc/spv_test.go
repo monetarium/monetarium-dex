@@ -201,6 +201,9 @@ func (c *tBtcWallet) SendOutputs(outputs []*wire.TxOut, keyScope *waddrmgr.KeySc
 }
 
 func (c *tBtcWallet) HaveAddress(a btcutil.Address) (bool, error) {
+	if c.ownsAddressErr != nil {
+		return false, c.ownsAddressErr
+	}
 	if c.ownedAddresses != nil && c.ownedAddresses[a.String()] {
 		return true, nil
 	}
