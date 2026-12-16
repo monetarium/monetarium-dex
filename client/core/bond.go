@@ -1142,7 +1142,10 @@ func (c *Core) UpdateBondOptions(form *BondOptionsForm) error {
 	if err != nil {
 		return err
 	}
-	// TODO: exclude unregistered and/or watch-only
+	// Rotation would post a first bond for a view-only connection's target tier.
+	if dc.acct.isViewOnly() {
+		return fmt.Errorf("%s is view-only: post a bond first", dc.acct.host)
+	}
 	dbAcct, err := c.db.Account(form.Host)
 	if err != nil {
 		return err

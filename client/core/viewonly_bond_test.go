@@ -176,6 +176,28 @@ func TestViewOnlyFirstBond(t *testing.T) {
 	}
 }
 
+// TestViewOnlyBondOptions checks that a view-only connection takes no bond
+// options: a target tier on it would have bond rotation post a first bond, also
+// when discovery authorized the account but could not save it.
+func TestViewOnlyBondOptions(t *testing.T) {
+	rig := newTestRig()
+	defer rig.shutdown()
+	acct := rig.dc.acct
+	acct.viewOnly, acct.isAuthed = true, true
+	wallet, tWallet := newTWallet(tUTXOAssetA.ID)
+	tWallet.bal = &asset.Balance{Available: 4e9}
+	rig.core.wallets[tUTXOAssetA.ID] = wallet
+	tier := uint64(1)
+	form := &BondOptionsForm{Host: tDexHost, TargetTier: &tier, BondAssetID: &dcrBondAsset.ID}
+	if err := rig.core.UpdateBondOptions(form); err == nil || acct.targetTier != 0 {
+		t.Fatalf("view-only: error %v, target tier %d", err, acct.targetTier)
+	}
+	acct.viewOnly = false
+	if err := rig.core.UpdateBondOptions(form); err != nil || acct.targetTier != 1 {
+		t.Fatalf("account: error %v, target tier %d", err, acct.targetTier)
+	}
+}
+
 // TestExchangeInfoViewOnly checks that a view-only connection reads as one
 // with and without the server's config.
 func TestExchangeInfoViewOnly(t *testing.T) {
