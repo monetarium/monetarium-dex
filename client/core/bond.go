@@ -714,7 +714,7 @@ func (c *Core) rotateBonds(ctx context.Context) {
 
 	for _, dc := range c.dexConnections() {
 		initialized, unlocked := dc.acct.status()
-		if !initialized {
+		if !initialized && !dc.hasUnspentBond() {
 			continue // view-only or temporary connection
 		}
 		// Account unlocked is generally implied by bondKeysReady, but we will
@@ -722,10 +722,7 @@ func (c *Core) rotateBonds(ctx context.Context) {
 		// locked. However, we must refund bonds regardless.
 
 		bondCfg := c.dexBondConfig(dc, now)
-		if len(bondCfg.bondAssets) == 0 && !dc.acct.isDisabled() {
-			if !dc.IsDown() && dc.config() != nil {
-				dc.log.Meter("no-bond-assets", time.Minute*10).Warnf("Zero bond assets reported for apparently connected DCRDEX server")
-			}
+		if !bondCfg.haveConnected && !dc.acct.isDisabled() {
 			continue
 		}
 		acctBondState := c.bondStateOfDEX(dc, bondCfg)
@@ -739,8 +736,15 @@ func (c *Core) rotateBonds(ctx context.Context) {
 			c.updateAssetBalance(assetID)
 		}
 
-		if dc.acct.isDisabled() {
-			continue // For disabled account, we should only bother about unspent bonds that might have been refunded by refundExpiredBonds above.
+		if dc.acct.isDisabled() || dc.acct.isViewOnly() {
+			continue // For disabled account, or a view-only one with bonds of a suspended account, we should only bother about unspent bonds that might have been refunded by refundExpiredBonds above.
+		}
+
+		if len(bondCfg.bondAssets) == 0 {
+			if !dc.IsDown() {
+				dc.log.Meter("no-bond-assets", time.Minute*10).Warnf("Zero bond assets reported for apparently connected DCRDEX server")
+			}
+			continue
 		}
 
 		c.repostPendingBonds(dc, bondCfg, acctBondState, unlocked)
