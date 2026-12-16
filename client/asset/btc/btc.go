@@ -4627,9 +4627,10 @@ func (btc *baseWallet) send(address string, val uint64, feeRate uint64, subtract
 		totalOut += uint64(txOut.Value)
 	}
 
+	// The tx is out: an error here would hide it, and the user could pay twice.
 	selfSend, err := btc.OwnsDepositAddress(address)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("error checking address ownership: %w", err)
+		btc.log.Errorf("error checking if address %q is owned: %v", address, err)
 	}
 	txType := asset.Send
 	if selfSend {
