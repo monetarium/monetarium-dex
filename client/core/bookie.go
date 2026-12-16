@@ -132,8 +132,8 @@ func newBookie(dc *dexConnection, base, quote uint32, binSizes []string, logger 
 	candleCaches := make(map[string]*candleCache, len(binSizes))
 	for _, durStr := range binSizes {
 		dur, err := time.ParseDuration(durStr)
-		if err != nil {
-			logger.Errorf("failed to ParseDuration(%q)", durStr)
+		if err != nil || dur < time.Millisecond { // the cache divides by the milliseconds
+			logger.Errorf("invalid candle duration %q", durStr)
 			continue
 		}
 		candleCaches[durStr] = &candleCache{
@@ -851,37 +851,29 @@ func (dc *dexConnection) refreshServerConfig() (*msgjson.ConfigResult, error) {
 		return nil, err
 	}
 
+	// Check everything before any of it is used: nothing recovers from a panic
+	// here or in a reader of the config.
 	bTimeout := time.Millisecond * time.Duration(cfg.BroadcastTimeout)
 	tickInterval := bTimeout / tickCheckDivisions
-	dc.log.Debugf("Server %v broadcast timeout %v. Tick interval %v", dc.acct.host, bTimeout, tickInterval)
-	if dc.ticker.Dur() != tickInterval {
-		dc.ticker.Reset(tickInterval)
+	if cfg.BroadcastTimeout < 1000 || cfg.BroadcastTimeout > 24*60*60*1000 { // trades are checked 8 times in it
+		return nil, fmt.Errorf("invalid broadcast timeout of %d ms", cfg.BroadcastTimeout)
 	}
-
-	// A bond's key is derived from the ID here, and the key of its refund from
-	// the wallet's asset ID, so a bond posted on a wrong ID is not refunded.
-	for symb, bondAsset := range cfg.BondAssets {
-		if id, ok := dex.BipSymbolID(symb); !ok || bondAsset == nil || bondAsset.ID != id {
-			dc.log.Errorf("Ignoring bond asset %q from %s: not a known asset under its own ID", symb, dc.acct.host)
-			delete(cfg.BondAssets, symb)
-		}
+	if cfg.BondExpiry > uint64(lockTimeLimit/time.Second) { // no bond would ever count as expired
+		return nil, fmt.Errorf("invalid bond expiry of %d s", cfg.BondExpiry)
 	}
-
-	// Update the dex connection with the new config details, including
-	// StartEpoch and FinalEpoch, and rebuild the market data maps.
-	dc.cfgMtx.Lock()
-	defer dc.cfgMtx.Unlock()
-	dc.cfg = cfg
-
 	assets, epochs, err := generateDEXMaps(dc.acct.host, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("inconsistent 'config' response: %w", err)
 	}
 
-	// Update dc.{epoch,assets}
-	dc.assetsMtx.Lock()
-	dc.assets = assets
-	dc.assetsMtx.Unlock()
+	// A bond's key is derived from the ID here, and the key of its refund from
+	// the wallet's asset ID, so a bond posted on a wrong ID is not refunded.
+	for symb, bondAsset := range cfg.BondAssets {
+		if id, ok := dex.BipSymbolID(symb); !ok || bondAsset == nil || bondAsset.ID != id || bondAsset.Amt == 0 {
+			dc.log.Errorf("Ignoring bond asset %q from %s: not a known asset under its own ID with an amount", symb, dc.acct.host)
+			delete(cfg.BondAssets, symb)
+		}
+	}
 
 	// If we're fetching config and the server sends the pubkey in config, set
 	// the dexPubKey now. We also know that we're fetching the config for the
@@ -894,6 +886,22 @@ func (dc *dexConnection) refreshServerConfig() (*msgjson.ConfigResult, error) {
 			return nil, fmt.Errorf("error decoding secp256k1 PublicKey from bytes: %w", err)
 		}
 	}
+
+	dc.log.Debugf("Server %v broadcast timeout %v. Tick interval %v", dc.acct.host, bTimeout, tickInterval)
+	if dc.ticker.Dur() != tickInterval {
+		dc.ticker.Reset(tickInterval)
+	}
+
+	// Update the dex connection with the new config details, including
+	// StartEpoch and FinalEpoch, and rebuild the market data maps.
+	dc.cfgMtx.Lock()
+	defer dc.cfgMtx.Unlock()
+	dc.cfg = cfg
+
+	// Update dc.{epoch,assets}
+	dc.assetsMtx.Lock()
+	dc.assets = assets
+	dc.assetsMtx.Unlock()
 
 	dc.epochMtx.Lock()
 	dc.epoch = epochs
@@ -918,6 +926,9 @@ func (dc *dexConnection) subPriceFeed() {
 	}
 
 	// We expect there to be a map in handlePriceUpdateNote.
+	if spots == nil {
+		spots = make(map[string]*msgjson.Spot)
+	}
 	spotsCopy := make(map[string]*msgjson.Spot, len(spots))
 	for mkt, spot := range spots {
 		spotsCopy[mkt] = spot
@@ -940,9 +951,11 @@ func handlePriceUpdateNote(c *Core, dc *dexConnection, msg *msgjson.Message) err
 	if err != nil {
 		return nil // it's just an asset we don't support, don't insert, but don't spam
 	}
-	dc.spotsMtx.Lock()
-	dc.spots[mktName] = spot
-	dc.spotsMtx.Unlock()
+	func() {
+		dc.spotsMtx.Lock()
+		defer dc.spotsMtx.Unlock()
+		dc.spots[mktName] = spot
+	}()
 
 	dc.notify(newSpotPriceNote(dc.acct.host, map[string]*msgjson.Spot{mktName: spot}))
 	return nil

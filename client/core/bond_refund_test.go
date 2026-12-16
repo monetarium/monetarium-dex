@@ -81,6 +81,7 @@ func TestBondAssetMismatch(t *testing.T) {
 		{"another asset's ID", "btc", &msgjson.BondAsset{ID: 2, Amt: 1, Confs: 1}},
 		{"unknown symbol", "notacoin", &msgjson.BondAsset{ID: 0, Amt: 1, Confs: 1}},
 		{"null", "btc", nil},
+		{"no amount", "btc", &msgjson.BondAsset{ID: 0, Confs: 1}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			rig := newTestRig()

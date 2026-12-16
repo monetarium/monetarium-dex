@@ -8032,10 +8032,17 @@ func (c *Core) reReserveFunding(w *xcWallet) {
 func generateDEXMaps(host string, cfg *msgjson.ConfigResult) (map[uint32]*dex.Asset, map[string]uint64, error) {
 	assets := make(map[uint32]*dex.Asset, len(cfg.Assets))
 	for _, asset := range cfg.Assets {
+		if asset == nil {
+			return nil, nil, fmt.Errorf("%s reported a null asset", host)
+		}
 		assets[asset.ID] = convertAssetInfo(asset)
 	}
 	// Validate the markets so we don't have to check every time later.
 	for _, mkt := range cfg.Markets {
+		// TradingLimits divides by the parcel's quantity, which can also wrap to 0.
+		if mkt == nil || mkt.EpochLen == 0 || mkt.LotSize*uint64(mkt.ParcelSize) == 0 {
+			return nil, nil, fmt.Errorf("%s reported a market with no lot size, epoch length or parcel size: %+v", host, mkt)
+		}
 		_, ok := assets[mkt.Base]
 		if !ok {
 			return nil, nil, fmt.Errorf("%s reported a market with base "+
