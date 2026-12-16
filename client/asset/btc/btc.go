@@ -5301,7 +5301,7 @@ func (btc *baseWallet) makeBondRefundTxV0(txid *chainhash.Hash, vout uint32, amt
 	pk := priv.PubKey().SerializeCompressed()
 	pkh := btcutil.Hash160(pk)
 	if !bytes.Equal(pkh, pkhPush) {
-		return nil, fmt.Errorf("incorrect private key to spend the bond output")
+		return nil, asset.ErrIncorrectBondKey
 	}
 
 	msgTx := wire.NewMsgTx(btc.txVersion())
