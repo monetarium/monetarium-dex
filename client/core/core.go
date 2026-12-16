@@ -481,6 +481,7 @@ func (c *Core) exchangeInfo(dc *dexConnection) *Exchange {
 			Host:             dc.acct.host,
 			AcctID:           acctID,
 			ConnectionStatus: dc.status(),
+			ViewOnly:         dc.acct.isViewOnly(),
 			Disabled:         dc.acct.isDisabled(),
 			Markets:          make(map[string]*Market),
 			Assets:           make(map[uint32]*dex.Asset),

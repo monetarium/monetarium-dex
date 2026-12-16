@@ -173,3 +173,20 @@ func TestViewOnlyFirstBond(t *testing.T) {
 		})
 	}
 }
+
+// TestExchangeInfoViewOnly checks that a view-only connection reads as one
+// with and without the server's config.
+func TestExchangeInfoViewOnly(t *testing.T) {
+	rig := newTestRig()
+	defer rig.shutdown()
+	cfg := rig.dc.cfg
+	for _, viewOnly := range []bool{true, false} {
+		rig.dc.acct.viewOnly = viewOnly
+		for name, c := range map[string]*msgjson.ConfigResult{"config": cfg, "no config": nil} {
+			rig.dc.cfg = c
+			if got := rig.core.exchangeInfo(rig.dc).ViewOnly; got != viewOnly {
+				t.Errorf("%s: ViewOnly %v, want %v", name, got, viewOnly)
+			}
+		}
+	}
+}
