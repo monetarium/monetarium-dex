@@ -39,11 +39,12 @@ func (c *Core) stopDEXConnection(dc *dexConnection) {
 
 // disconnectDEX disconnects a dex and removes it from the connection map.
 func (c *Core) disconnectDEX(dc *dexConnection) {
-	// Disconnect and delete connection from map.
-	c.stopDEXConnection(dc)
+	// Delete the connection from the map first: one still being made in the
+	// background is stopped once it is up and no longer in the map.
 	c.connMtx.Lock()
 	delete(c.conns, dc.acct.host)
 	c.connMtx.Unlock()
+	c.stopDEXConnection(dc)
 }
 
 // ToggleAccountStatus is used to disable or enable an account by given host and
@@ -330,6 +331,7 @@ func (c *Core) UpdateCert(host string, cert []byte) error {
 	}
 
 	acct.Cert = cert
+	oldDC := dc
 	dc, err = c.connectDEX(acct)
 	if err != nil {
 		return fmt.Errorf("failed to connect using new cert (will attempt to restore old connection): %v", err)
@@ -341,6 +343,9 @@ func (c *Core) UpdateCert(host string, cert []byte) error {
 	}
 
 	c.addDexConnection(dc)
+	if found {
+		oldDC.connMaster.Disconnect() // again, in case it was still being made above
+	}
 
 	return nil
 }
