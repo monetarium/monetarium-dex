@@ -1201,7 +1201,9 @@ func (c *Core) UpdateBondOptions(form *BondOptionsForm) error {
 		}
 	}()
 
-	if !dc.acct.isAuthed {
+	// Core renews bonds with a server that refuses the login too, so renewal can
+	// always be turned off.
+	if !dc.acct.isAuthed && (form.TargetTier == nil || *form.TargetTier > 0) {
 		return errors.New("login or register first")
 	}
 

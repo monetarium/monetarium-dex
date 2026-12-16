@@ -228,3 +228,25 @@ func refusedLogin(rig *testRig, result *msgjson.ConnectResult) error {
 	}
 	return nil
 }
+
+// TestRenewalOffNotAuthed checks that renewal can be turned off, but not set or
+// its other options changed alone, with a server that has not accepted the login.
+func TestRenewalOffNotAuthed(t *testing.T) {
+	rig := newTestRig()
+	defer rig.shutdown()
+	rig.core.wallets[dcrBondAsset.ID], _ = newTWallet(dcrBondAsset.ID)
+	acct := rig.dc.acct
+	acct.isAuthed, acct.bondAsset, acct.targetTier = false, dcrBondAsset.ID, 2
+	rig.db.acct.TargetTier = 2
+	rig.db.verifyUpdateAccountInfo = false
+	var off, on, comps = uint64(0), uint64(1), uint16(1)
+	for name, form := range map[string]*BondOptionsForm{"tier 1": {TargetTier: &on}, "no tier": {PenaltyComps: &comps}} {
+		form.Host = acct.host
+		if err := rig.core.UpdateBondOptions(form); err == nil || acct.targetTier != 2 || acct.penaltyComps != 0 {
+			t.Fatalf("%s: error %v, target tier %d, penalty comps %d; want an error, 2 and 0", name, err, acct.targetTier, acct.penaltyComps)
+		}
+	}
+	if err := rig.core.UpdateBondOptions(&BondOptionsForm{Host: acct.host, TargetTier: &off}); err != nil || acct.targetTier != 0 || rig.db.acct.TargetTier != 0 || !rig.db.verifyUpdateAccountInfo {
+		t.Fatalf("off: error %v, target tier %d, saved %t; want 0 and saved", err, acct.targetTier, rig.db.verifyUpdateAccountInfo)
+	}
+}
