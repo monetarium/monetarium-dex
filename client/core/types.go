@@ -691,6 +691,8 @@ type ExchangeAuth struct {
 	PenaltyComps uint16 `json:"penaltyComps"`
 	// PendingBonds are currently pending bonds and their confirmation count.
 	PendingBonds []*PendingBondState `json:"pendingBonds"`
+	// LiveBonds are confirmed bonds that have not expired, weak ones included.
+	LiveBonds []*db.Bond `json:"liveBonds"`
 	// ExpiredBonds are bonds that have expired but have not yet reached their
 	// lock time for refunding.
 	ExpiredBonds []*db.Bond `json:"expiredBonds"`
