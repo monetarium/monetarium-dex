@@ -690,7 +690,7 @@ func (c *Core) postRequiredBonds(
 		return
 	}
 
-	_, err = c.makeAndPostBond(dc, true, wallet, amt, c.feeSuggestionAny(wallet.AssetID), lockTime, bondAsset)
+	_, err = c.makeAndPostBond(dc, true, wallet, amt, c.feeSuggestionAny(wallet.AssetID), lockTime, bondAsset, 0, 0)
 	if err != nil {
 		c.log.Errorf("Unable to post bond: %v", err)
 		return
@@ -1515,6 +1515,10 @@ func (c *Core) PostBond(form *PostBondForm) (*PostBondResult, error) {
 		return nil, newError(bondAmtErr, "specified bond amount is not a multiple of the DEX-provided amount. %d %% %d = %d",
 			form.Bond, bondAsset.Amt, rem)
 	}
+
+	// Tier maintenance for a new account, which makeAndPostBond sets on the
+	// account once the bond is stored.
+	var targetTier, maxBondedAmt uint64
 	if acctExists { // if account exists, advise using UpdateBondOptions
 		autoBondAsset, targetTier, maxBondedAmt := dc.bondOpts()
 		c.log.Warnf("Manually posting bond for existing account "+
@@ -1522,23 +1526,15 @@ func (c *Core) PostBond(form *PostBondForm) (*PostBondResult, error) {
 			"Consider using UpdateBondOptions instead.",
 			targetTier, autoBondAsset, wallet.amtString(maxBondedAmt))
 	} else if maintain { // new account (or registering a view-only acct) with tier maintenance enabled
-		// Fully pre-reserve funding with the wallet before making and
-		// transactions. bondConfirmed will call authDEX, which will recognize
-		// that it is the first authorization of the account with the DEX via
-		// the totalReserves and isAuthed fields of dexAccount.
-		maxBondedAmt := maxBondedMult * form.Bond // default
+		targetTier = form.Bond / bondAsset.Amt
+		maxBondedAmt = maxBondedMult * form.Bond // default
 		if form.MaxBondedAmt != nil {
 			maxBondedAmt = *form.MaxBondedAmt
 		}
-		dc.acct.authMtx.Lock()
-		dc.acct.bondAsset = bondAssetID
-		dc.acct.targetTier = form.Bond / bondAsset.Amt
-		dc.acct.maxBondedAmt = maxBondedAmt
-		dc.acct.authMtx.Unlock()
 	}
 
 	// Make a bond transaction for the account ID generated from our public key.
-	bondCoin, err := c.makeAndPostBond(dc, acctExists, wallet, form.Bond, feeRate, lockTime, bondAsset)
+	bondCoin, err := c.makeAndPostBond(dc, acctExists, wallet, form.Bond, feeRate, lockTime, bondAsset, targetTier, maxBondedAmt)
 	if err != nil {
 		return nil, err
 	}
@@ -1587,8 +1583,13 @@ func (c *Core) calculateMergingLockTime(dc *dexConnection) (time.Time, error) {
 	return lockTime, nil
 }
 
+// makeAndPostBond makes, stores and broadcasts a bond. For a new account,
+// acctExists false, a targetTier above zero turns on tier maintenance in the
+// wallet's asset, up to maxBondedAmt. These go on the account only together with
+// the pending bond: rotateBonds already sees a pre-existing view-only
+// connection, and would post a bond of its own for the target tier.
 func (c *Core) makeAndPostBond(dc *dexConnection, acctExists bool, wallet *xcWallet, amt, feeRate uint64,
-	lockTime time.Time, bondAsset *msgjson.BondAsset) ([]byte, error) {
+	lockTime time.Time, bondAsset *msgjson.BondAsset, targetTier, maxBondedAmt uint64) ([]byte, error) {
 
 	bondKey, keyIndex, err := c.nextBondKey(bondAsset.ID)
 	if err != nil {
@@ -1643,7 +1644,6 @@ func (c *Core) makeAndPostBond(dc *dexConnection, acctExists bool, wallet *xcWal
 				bondCoinStr, unbip(bond.AssetID), dc.acct.host, err)
 		}
 	} else {
-		bondAsset, targetTier, maxBondedAmt := dc.bondOpts()
 		ai := &db.AccountInfo{
 			Host:         dc.acct.host,
 			Cert:         dc.acct.cert,
@@ -1652,7 +1652,7 @@ func (c *Core) makeAndPostBond(dc *dexConnection, acctExists bool, wallet *xcWal
 			Bonds:        []*db.Bond{dbBond},
 			TargetTier:   targetTier,
 			MaxBondedAmt: maxBondedAmt,
-			BondAsset:    bondAsset,
+			BondAsset:    wallet.AssetID,
 		}
 		err = c.dbCreateOrUpdateAccount(dc, ai)
 		if err != nil {
@@ -1665,6 +1665,9 @@ func (c *Core) makeAndPostBond(dc *dexConnection, acctExists bool, wallet *xcWal
 
 	dc.acct.authMtx.Lock()
 	dc.acct.pendingBonds = append(dc.acct.pendingBonds, dbBond)
+	if !acctExists {
+		dc.acct.bondAsset, dc.acct.targetTier, dc.acct.maxBondedAmt = wallet.AssetID, targetTier, maxBondedAmt
+	}
 	dc.acct.authMtx.Unlock()
 
 	if !acctExists { // *after* setting pendingBonds for rotateBonds accounting if targetTier>0
