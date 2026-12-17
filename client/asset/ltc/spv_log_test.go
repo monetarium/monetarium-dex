@@ -23,7 +23,9 @@ import (
 // closes the neutrino header files.
 func TestNeutrinoLogClosed(t *testing.T) {
 	net := &ltcchaincfg.RegressionNetParams
-	log := dex.StdOutLogger("T", dex.LevelInfo)
+	// Debug, as TestStopDuringRescan needs: the first wallet to open the log
+	// sets its level for the whole process.
+	log := dex.StdOutLogger("T", dex.LevelDebug)
 	// Default scrypt takes seconds per wallet, minutes under -race.
 	fastKey := func(pass *[]byte, _ *waddrmgr.ScryptOptions) (*snacl.SecretKey, error) {
 		o := waddrmgr.FastScryptOptions
@@ -92,7 +94,7 @@ func TestNeutrinoLogClosed(t *testing.T) {
 		// Stop closes the header files too: a second close finds each
 		// closed, and a late read gets an error.
 		cl := w.(*ltcSPVWallet).cl
-		for _, store := range []any{cl.BlockHeaders, cl.RegFilterHeaders} {
+		for _, store := range []any{w.(*ltcSPVWallet).headers.BlockHeaderStore, cl.RegFilterHeaders} {
 			if err := btc.CloseHeaderFiles(store); !errors.Is(err, os.ErrClosed) {
 				t.Fatalf("start %d: %T open after stop: %v", i+1, store, err)
 			}

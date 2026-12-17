@@ -89,7 +89,7 @@ func TestNeutrinoLogClosed(t *testing.T) {
 		// Stop closes the header files too: a second close finds each
 		// closed, and a late read gets an error.
 		cl := w.(*btcSPVWallet).cl
-		for _, store := range []any{cl.BlockHeaders, cl.RegFilterHeaders} {
+		for _, store := range []any{w.(*btcSPVWallet).headers.BlockHeaderStore, cl.RegFilterHeaders} {
 			if err := CloseHeaderFiles(store); !errors.Is(err, os.ErrClosed) {
 				t.Fatalf("start %d: %T open after stop: %v", i+1, store, err)
 			}
