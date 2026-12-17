@@ -604,6 +604,11 @@ type Bonder interface {
 //  8. Create and start the book router, and create the order router.
 //  9. Create and start the comms server.
 func NewDEX(ctx context.Context, cfg *DexConf) (*DEX, error) {
+	// Clients get it in whole milliseconds and refuse a config outside these.
+	if ms := cfg.BroadcastTimeout.Milliseconds(); ms < dex.MinBroadcastTimeoutMS || ms > dex.MaxBroadcastTimeoutMS {
+		return nil, fmt.Errorf("broadcast timeout %v is outside the %v to %v clients accept", cfg.BroadcastTimeout,
+			dex.MinBroadcastTimeoutMS*time.Millisecond, dex.MaxBroadcastTimeoutMS*time.Millisecond)
+	}
 	var subsystems []subsystem
 	startSubSys := func(name string, rc any) (err error) {
 		subsys := subsystem{name: name}

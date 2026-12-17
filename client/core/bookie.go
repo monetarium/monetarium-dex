@@ -855,10 +855,10 @@ func (dc *dexConnection) refreshServerConfig() (*msgjson.ConfigResult, error) {
 	// here or in a reader of the config.
 	bTimeout := time.Millisecond * time.Duration(cfg.BroadcastTimeout)
 	tickInterval := bTimeout / tickCheckDivisions
-	if cfg.BroadcastTimeout < 1000 || cfg.BroadcastTimeout > 24*60*60*1000 { // trades are checked 8 times in it
+	if cfg.BroadcastTimeout < dex.MinBroadcastTimeoutMS || cfg.BroadcastTimeout > dex.MaxBroadcastTimeoutMS {
 		return nil, fmt.Errorf("invalid broadcast timeout of %d ms", cfg.BroadcastTimeout)
 	}
-	if cfg.BondExpiry > uint64(lockTimeLimit/time.Second) { // no bond would ever count as expired
+	if cfg.BondExpiry > uint64(dex.MaxBondExpiry) { // no bond would ever count as expired
 		return nil, fmt.Errorf("invalid bond expiry of %d s", cfg.BondExpiry)
 	}
 	assets, epochs, err := generateDEXMaps(dc.acct.host, cfg)

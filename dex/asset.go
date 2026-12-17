@@ -26,6 +26,12 @@ const (
 	BondExpiryMainnet       = 30 * secondsPerDay     // 30 days
 	BondExpiryTestnet       = 180 * secondsPerMinute // 3 hours
 	BondExpirySimnet        = 4 * secondsPerMinute   // 4 minutes
+
+	// A client refuses a server config outside these limits, so a server
+	// keeps to them too.
+	MinBroadcastTimeoutMS = 1000                // trades are checked 8 times in it
+	MaxBroadcastTimeoutMS = 24 * 60 * 60 * 1000 // 24 hours
+	MaxBondExpiry         = 120 * secondsPerDay // the limit on a bond's lock time
 )
 
 var (
