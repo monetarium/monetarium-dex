@@ -207,9 +207,14 @@ Moved here from the PoC file; the number is kept.
   locked until the server returns. Also accepted: a bond broadcast but not yet stored by the server
   is lost on a restore from the seed. Also accepted: discovery after a restore waits for the BTC and
   LTC syncs, so a stalled sync can hold it until the server no longer reports a bond, which is then
-  lost (plan.md step 7). Also accepted: after a seed restore into a fresh profile, core does not
-  refund the bond of an account the server has suspended, since discovery skips that account's key
-  and its bonds with it.
+  lost (plan.md step 7). Also accepted: discovery after a seed restore skips the key of an account
+  the server has suspended. With no record of the server in core's DB yet, core drops that account's
+  bonds and does not refund them. Skarb stores a view-only record before discovery, and with it core
+  refunds such a bond after its lock time, once core has restarted. Until that bond expires on the
+  server (its lock time minus the server's bond expiry), core offers it to the server at login and
+  reconnect, which the server refuses, and counts it as a tier of the account in use: with
+  `penaltyComps` 0 that account's renewal comes late if its own bond is the older one, and with
+  `penaltyComps` 1 core can post one bond it does not need (`TestSkippedBondRestore`).
 - **Exposed by:**
   - a fixed test vector: a given trading-wallet seed gives a given DEX app seed in every
     version;
