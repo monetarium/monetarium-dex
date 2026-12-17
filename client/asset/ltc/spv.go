@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -119,26 +120,41 @@ func (h *stoppableHeaders) FetchHeaderByHeight(height uint32) (*ltcwire.BlockHea
 // comment there says what it is for.
 type stoppableClient struct {
 	*chain.NeutrinoClient
-	headers *stoppableHeaders
-	mtx     sync.Mutex
+	headers   *stoppableHeaders
+	mtx       sync.Mutex
+	early     []ltcutil.Address // requested since the last rescan
+	rescanned bool              // a rescan has started
 }
 
-// Rescan is the client's Rescan, one at a time with NotifyReceived.
+// Rescan is the client's Rescan, also for the addresses requested since the last
+// one, one at a time with NotifyReceived.
 func (c *stoppableClient) Rescan(start *ltcchainhash.Hash, addrs []ltcutil.Address, ops map[ltcwire.OutPoint]ltcutil.Address) error {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
-	return c.NeutrinoClient.Rescan(start, addrs, ops)
+	if err := c.NeutrinoClient.Rescan(start, slices.Concat(addrs, c.early), ops); err != nil {
+		return err
+	}
+	c.early, c.rescanned = nil, true
+	return nil
 }
 
-// NotifyReceived is the client's NotifyReceived, and does nothing once stopped.
+// NotifyReceived keeps the addresses for the next rescan. If one has started, it
+// is also the client's NotifyReceived. Once stopped it does nothing.
 func (c *stoppableClient) NotifyReceived(addrs []ltcutil.Address) error {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 	if c.headers.stopped.Load() {
 		return nil
 	}
+	c.early = append(c.early, addrs...)
+	if !c.rescanned {
+		return nil
+	}
 	return c.NeutrinoClient.NotifyReceived(addrs)
 }
+
+// NotifyBlocks does nothing. The comment on btc's says why.
+func (c *stoppableClient) NotifyBlocks() error { return nil }
 
 // openSPVWallet creates a ltcSPVWallet, but does not Start.
 func openSPVWallet(dir string, cfg *btc.WalletConfig, btcParams *chaincfg.Params, log dex.Logger) btc.BTCWallet {

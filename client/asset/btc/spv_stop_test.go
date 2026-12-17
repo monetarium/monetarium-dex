@@ -92,12 +92,11 @@ func TestStopDuringRescan(t *testing.T) {
 			}
 		}
 	}
-	// The wallet's sync starts two rescans at the tip, one after the other.
+	// The wallet's sync ends with a rescan at the tip.
 	const atTip = "Rescan became current at"
-	waitLogged(atTip, 2)
-	// On a first sync, the rescan that the first address request starts walks
-	// from block 0. The wallet's own rescan then waits for it to end, and a
-	// further address request waits for that one.
+	waitLogged(atTip, 1)
+	// A walk from block 0. Another rescan of the wallet's then waits for it to
+	// end, and an address request waits for that one.
 	if err := w.chainClient.Rescan(net.GenesisHash, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +144,21 @@ func TestStopDuringRescan(t *testing.T) {
 // for the chain service to count as current with no peers, and returns the tip.
 func writeChain(t *testing.T, dir string, net *chaincfg.Params, n int) *waddrmgr.BlockStamp {
 	t.Helper()
+	stamp := time.Unix(time.Now().Add(-3*time.Hour).Unix(), 0)
+	tip := *net.GenesisHash
+	hdrs := make([]*wire.BlockHeader, n)
+	for i := range hdrs {
+		hdrs[i] = &wire.BlockHeader{Version: 1, PrevBlock: tip, Timestamp: stamp, Bits: net.PowLimitBits}
+		tip = hdrs[i].BlockHash()
+	}
+	writeHeaders(t, dir, net, hdrs)
+	return &waddrmgr.BlockStamp{Height: int32(n), Hash: tip, Timestamp: stamp}
+}
+
+// writeHeaders adds the headers after the genesis block to the wallet's
+// neutrino stores.
+func writeHeaders(t *testing.T, dir string, net *chaincfg.Params, blockHdrs []*wire.BlockHeader) {
+	t.Helper()
 	db, err := walletdb.Open("bdb", filepath.Join(dir, neutrinoDBName), true, dbTimeout)
 	if err != nil {
 		t.Fatal(err)
@@ -159,15 +173,11 @@ func writeChain(t *testing.T, dir string, net *chaincfg.Params, n int) *waddrmgr
 		t.Fatal(err)
 	}
 	defer CloseHeaderFiles(headers, filterHeaders)
-	stamp := time.Unix(time.Now().Add(-3*time.Hour).Unix(), 0)
-	tip := *net.GenesisHash
-	hdrs := make([]headerfs.BlockHeader, n)
-	filterHdrs := make([]headerfs.FilterHeader, n)
-	for i := range hdrs {
-		h := &wire.BlockHeader{Version: 1, PrevBlock: tip, Timestamp: stamp, Bits: net.PowLimitBits}
-		tip = h.BlockHash()
+	hdrs := make([]headerfs.BlockHeader, len(blockHdrs))
+	filterHdrs := make([]headerfs.FilterHeader, len(blockHdrs))
+	for i, h := range blockHdrs {
 		hdrs[i] = headerfs.BlockHeader{BlockHeader: h, Height: uint32(i + 1)}
-		filterHdrs[i] = headerfs.FilterHeader{HeaderHash: tip, Height: uint32(i + 1)}
+		filterHdrs[i] = headerfs.FilterHeader{HeaderHash: h.BlockHash(), Height: uint32(i + 1)}
 	}
 	if err := headers.WriteHeaders(hdrs...); err != nil {
 		t.Fatal(err)
@@ -175,5 +185,4 @@ func writeChain(t *testing.T, dir string, net *chaincfg.Params, n int) *waddrmgr
 	if err := filterHeaders.WriteHeaders(filterHdrs...); err != nil {
 		t.Fatal(err)
 	}
-	return &waddrmgr.BlockStamp{Height: int32(n), Hash: tip, Timestamp: stamp}
 }
