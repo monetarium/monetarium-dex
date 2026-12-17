@@ -76,16 +76,17 @@ session) and Bond (step 2). Before that, and with trading off, the group is abse
   ([`ui/page/wallet/wallet_settings_page.go:581`][skarb:ui/page/wallet/wallet_settings_page.go:581]).
   Each shows plan.md step 5's refusal as one list, a line per blocker with its way out and the
   screen that holds it: an active match, wait for it to finish (Orders); a bond, turn renewal off
-  and its refund date and, when Skarb has not reached the server since it started, disable the
-  account (Bond); a BTC or LTC balance, send it out (that coin's page). From turn-on until its
-  progress is done, removing, resetting and switching are refused with "Wait for turning trading on
-  to finish." (plan.md step 5). Without a blocker, each asks to confirm with "This deletes this
-  computer's trading data: order history and the BTC and LTC wallets' history.", then goes ahead;
-  for each coin with a remainder too small to send, the confirm also has "[amount] [coin] remains
-  and is too small to send. Only the trading wallet's seed, in Skarb, recovers it." A confirmed
-  reset turns trading off: the Trading group and the badge go. A switch checks the new wallet's
-  turn-on refusals (no stored mnemonic, watch-only) first, then the blockers, then asks to confirm;
-  only then does it reset and open the new wallet's turn-on dialog.
+  and its refund date and, when core has had no server config since Skarb started, disable the
+  account (Bond); a BTC or LTC balance, turn renewal off first if that coin's balance shows a bond
+  reserve (Bond), then send it out (that coin's page). From turn-on until its progress is done,
+  removing, resetting and switching are refused with "Wait for turning trading on to finish."
+  (plan.md step 5). Without a blocker, each asks to confirm with "This deletes this computer's
+  trading data: order history and the BTC and LTC wallets' history.", then goes ahead; for each coin
+  with a remainder too small to send, the confirm also has "[amount] [coin] remains and is too small
+  to send. Only the trading wallet's seed, in Skarb, recovers it." A confirmed reset turns trading
+  off: the Trading group and the badge go. A switch checks the new wallet's turn-on refusals (no
+  stored mnemonic, watch-only) first, then the blockers, then asks to confirm; only then does it
+  reset and open the new wallet's turn-on dialog.
 
 **Tests:**
 
@@ -135,7 +136,7 @@ the badge; a switch then shows the new wallet's turn-on dialog.
 - **Renewal.** plan.md step 5's control: on is target tier 1, set with the bond coin (after a
   restore that left renewal off, the found bond's, plan.md step 7); off is 0. Its text for off: no
   new bond is posted, and posted bonds refund after their lock times while Skarb runs logged in and
-  has reached the server since it started.
+  core has the server's config.
 - **Disable and enable account.** "Disable VARDEX account", plan.md step 5's second way out, sits
   here and asks for the startup passphrase (`ToggleAccountStatus`,
   [`client/core/account.go:51`][dex:client/core/account.go:51]). Once disabled, "Enable VARDEX
@@ -521,7 +522,7 @@ shows.
 | Step 5 | A ticket purchase from the trading account is refused | Manual purchase dialog ([`ui/page/staking/manual_purchase_modal.go:69`][skarb:ui/page/staking/manual_purchase_modal.go:69]); the ticket buyer's account choice ([`ui/page/staking/stake_modal.go:197`][skarb:ui/page/staking/stake_modal.go:197]) |
 | Step 5 | Delete, reset and switch: the refusal with each blocker's way out; the wait line during turn-on (delete, reset and switch); the trading-data line and the dust line | Remove wallet dialog; the Trading section's reset and switch (step 1) |
 | Step 5 | Bond renewal off and what follows | Bond (step 2) |
-| Step 5 | Disable the account, when Skarb has not reached the server | Bond (step 2), named by the refusal |
+| Step 5 | Disable the account, when core has had no server config since Skarb started | Bond (step 2), named by the refusal |
 | Step 6 | Quit with an active match: which swap, until when | plan.md step 6's own warning window, with the redeem deadline step 7 shows; while the user's swap or redeem is due, also that quitting can fail the match and draw a strike |
 | Step 6 | Sync off with an active match | The wallet's sync toggle ([`ui/page/root/home_page.go:255`][skarb:ui/page/root/home_page.go:255]), same warning |
 | Step 6 | Network switch with an active match: the line that the current network's swaps do not progress while Skarb is on the new one | App settings' network switch ([`ui/page/settings/app_settings_page.go:893`][skarb:ui/page/settings/app_settings_page.go:893]), same warning |

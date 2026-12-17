@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -481,6 +482,7 @@ func (c *Core) exchangeInfo(dc *dexConnection) *Exchange {
 			Host:             dc.acct.host,
 			AcctID:           acctID,
 			ConnectionStatus: dc.status(),
+			ViewOnly:         dc.acct.isViewOnly(),
 			Disabled:         dc.acct.isDisabled(),
 			Markets:          make(map[string]*Market),
 			Assets:           make(map[uint32]*dex.Asset),
@@ -1068,6 +1070,9 @@ func (dc *dexConnection) syncOrderStatuses(orders []*trackedTrade) (reconciledOr
 	var orderStatusResults []*msgjson.OrderStatus
 	err := sendRequest(dc.WsConn, msgjson.OrderStatusRoute, orderStatusRequests,
 		&orderStatusResults, DefaultResponseTimeout)
+	if err == nil && slices.Contains(orderStatusResults, nil) {
+		err = errors.New("null order status")
+	}
 	if err != nil {
 		dc.log.Errorf("Error retrieving order statuses from DEX %s: %v", dc.acct.host, err)
 		return
@@ -6668,6 +6673,10 @@ func bondKey(assetID uint32, coinID []byte) string {
 func (dc *dexConnection) updateReputation(
 	newReputation *account.Reputation,
 ) {
+	if newReputation == nil { // a panic here would leave authMtx locked
+		dc.log.Errorf("Server sent no reputation. Keeping the last one.")
+		return
+	}
 	dc.acct.rep = *newReputation
 }
 
@@ -6718,7 +6727,7 @@ func (c *Core) findBond(dc *dexConnection, bond *msgjson.Bond) (strength, bondAs
 	// us when the expiry is, so can subtract from that. Add a day out of
 	// caution.
 	bondExpiry := int64(dc.config().BondExpiry)
-	activeBondTimeframe := minBondLifetime(c.net, bondExpiry) - time.Second*time.Duration(bondExpiry) + time.Second*(60*60*24) // seconds * minutes * hours
+	activeBondTimeframe := MinBondLifetime(c.net, bondExpiry) - time.Second*time.Duration(bondExpiry) + time.Second*(60*60*24) // seconds * minutes * hours
 
 	bondDetails, err := wallet.FindBond(c.ctx, bond.CoinID, time.Unix(int64(bond.Expiry), 0).Add(-activeBondTimeframe))
 	if err != nil {
@@ -6870,6 +6879,11 @@ func (c *Core) authDEX(dc *dexConnection) error {
 	err = dc.acct.checkSig(sigMsg, result.Sig)
 	if err != nil {
 		return newError(signatureErr, "DEX signature validation error: %w", err)
+	}
+
+	if result.Reputation == nil || slices.Contains(result.ActiveBonds, nil) ||
+		slices.Contains(result.ActiveMatches, nil) || slices.Contains(result.ActiveOrderStatuses, nil) {
+		return errors.New("malformed 'connect' response: no reputation, or a null bond, match or order status")
 	}
 
 	// Check active and pending bonds, comparing against result.ActiveBonds. For
@@ -7217,8 +7231,17 @@ func (c *Core) initialize() error {
 
 	// Start connecting to DEX servers.
 	var liveConns uint32
+	var waited int
 	var wg sync.WaitGroup
 	for _, acct := range accts {
+		// A view-only record has nothing to authenticate or load into a wallet,
+		// unless it holds bonds, so a server that does not answer need not hold
+		// up the start.
+		if acct.ViewOnly() && len(acct.Bonds) == 0 {
+			c.connectInBackground(acct)
+			continue
+		}
+		waited++
 		wg.Add(1)
 		go func(acct *db.AccountInfo) {
 			defer wg.Done()
@@ -7242,7 +7265,7 @@ func (c *Core) initialize() error {
 	// loadWallet requires dexConnections loaded to set proper locked balances
 	// (contracts and bonds), so we don't wait after the dbWallets loop.
 	wg.Wait()
-	c.log.Infof("Connected to %d of %d DEX servers", liveConns, len(accts))
+	c.log.Infof("Connected to %d of %d DEX servers", liveConns, waited)
 
 	for _, dbWallet := range dbWallets {
 		if asset.Asset(dbWallet.AssetID) == nil && asset.TokenInfo(dbWallet.AssetID) == nil {
@@ -7279,15 +7302,66 @@ func (c *Core) initialize() error {
 // the connect retry / keepalive loop is active. The intial connection attempt
 // or keepalive loop will not run if acct is disabled.
 func (c *Core) connectAccount(acct *db.AccountInfo) (dc *dexConnection, connected bool) {
+	dc = c.newAccountConnection(acct)
+	if dc == nil {
+		return
+	}
+
+	err := c.startDexConnection(acct, dc)
+	if err != nil {
+		c.log.Errorf("Trouble establishing connection to %s (will retry). Error: %v", dc.acct.host, err)
+	}
+
+	// Connected or not, the dexConnection goes in the conns map now.
+	c.addDexConnection(dc)
+	return dc, err == nil
+}
+
+// connectInBackground is connectAccount without the wait for the server. The
+// dexConnection is in the conns map on return, with no server config until the
+// server answers, which a ServerConfigUpdateNote reports.
+func (c *Core) connectInBackground(acct *db.AccountInfo) {
+	dc := c.newAccountConnection(acct)
+	if dc == nil {
+		return
+	}
+	c.addDexConnection(dc)
+
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		err := c.startDexConnection(acct, dc)
+
+		// If the account was disabled or the connection replaced before it was
+		// up, the Disconnect then did nothing.
+		c.connMtx.RLock()
+		replaced := c.conns[dc.acct.host] != dc
+		c.connMtx.RUnlock()
+		if replaced || dc.acct.isDisabled() {
+			dc.connMaster.Disconnect()
+			return
+		}
+
+		if err != nil {
+			c.log.Errorf("Trouble establishing connection to %s (will retry). Error: %v", dc.acct.host, err)
+			return
+		}
+		c.notify(newServerConfigUpdateNote(dc.acct.host))
+	}()
+}
+
+// newAccountConnection prepares a connection to the DEX for the given account.
+// It returns nil, with the reason logged, if the account is not to be loaded.
+func (c *Core) newAccountConnection(acct *db.AccountInfo) *dexConnection {
 	host, err := addrHost(acct.Host)
 	if err != nil {
 		c.log.Errorf("skipping loading of %s due to address parse error: %v", host, err)
-		return
+		return nil
 	}
 
 	if c.cfg.TheOneHost != "" && c.cfg.TheOneHost != host {
 		c.log.Infof("Running with --onehost = %q.", c.cfg.TheOneHost)
-		return
+		return nil
 	}
 
 	var connectFlag connectDEXFlag
@@ -7295,20 +7369,12 @@ func (c *Core) connectAccount(acct *db.AccountInfo) (dc *dexConnection, connecte
 		connectFlag |= connectDEXFlagViewOnly
 	}
 
-	dc, err = c.newDEXConnection(acct, connectFlag)
+	dc, err := c.newDEXConnection(acct, connectFlag)
 	if err != nil {
 		c.log.Errorf("Unable to prepare DEX %s: %v", host, err)
-		return
+		return nil
 	}
-
-	err = c.startDexConnection(acct, dc)
-	if err != nil {
-		c.log.Errorf("Trouble establishing connection to %s (will retry). Error: %v", host, err)
-	}
-
-	// Connected or not, the dexConnection goes in the conns map now.
-	c.addDexConnection(dc)
-	return dc, err == nil
+	return dc
 }
 
 func (c *Core) dbOrders(host string) ([]*db.MetaOrder, error) {
@@ -8032,10 +8098,17 @@ func (c *Core) reReserveFunding(w *xcWallet) {
 func generateDEXMaps(host string, cfg *msgjson.ConfigResult) (map[uint32]*dex.Asset, map[string]uint64, error) {
 	assets := make(map[uint32]*dex.Asset, len(cfg.Assets))
 	for _, asset := range cfg.Assets {
+		if asset == nil {
+			return nil, nil, fmt.Errorf("%s reported a null asset", host)
+		}
 		assets[asset.ID] = convertAssetInfo(asset)
 	}
 	// Validate the markets so we don't have to check every time later.
 	for _, mkt := range cfg.Markets {
+		// TradingLimits divides by the parcel's quantity, which can also wrap to 0.
+		if mkt == nil || mkt.EpochLen == 0 || mkt.LotSize*uint64(mkt.ParcelSize) == 0 {
+			return nil, nil, fmt.Errorf("%s reported a market with no lot size, epoch length or parcel size: %+v", host, mkt)
+		}
 		_, ok := assets[mkt.Base]
 		if !ok {
 			return nil, nil, fmt.Errorf("%s reported a market with base "+

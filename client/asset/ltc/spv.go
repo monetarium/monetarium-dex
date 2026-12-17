@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"decred.org/dcrdex/client/asset"
@@ -30,6 +31,7 @@ import (
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/dcrlabs/ltcwallet/chain"
 	neutrino "github.com/dcrlabs/ltcwallet/spv"
+	ltcheaderfs "github.com/dcrlabs/ltcwallet/spv/headerfs"
 	ltcwaddrmgr "github.com/dcrlabs/ltcwallet/waddrmgr"
 	"github.com/dcrlabs/ltcwallet/wallet"
 	"github.com/dcrlabs/ltcwallet/wallet/txauthor"
@@ -84,8 +86,9 @@ type ltcSPVWallet struct {
 
 	// This section is populated in Start.
 	*wallet.Wallet
-	chainClient *chain.NeutrinoClient
+	chainClient *stoppableClient
 	cl          *neutrino.ChainService
+	headers     *stoppableHeaders // cl.BlockHeaders
 	loader      *wallet.Loader
 	neutrinoDB  walletdb.DB
 
@@ -93,6 +96,49 @@ type ltcSPVWallet struct {
 }
 
 var _ btc.BTCWallet = (*ltcSPVWallet)(nil)
+
+// errStopping is what a stopped stoppableHeaders gives for a header by height.
+var errStopping = errors.New("wallet is stopping")
+
+// stoppableHeaders is the LTC version of btc's type of the same name; the
+// comment there says what it is for.
+type stoppableHeaders struct {
+	ltcheaderfs.BlockHeaderStore
+	stopped atomic.Bool
+}
+
+// FetchHeaderByHeight gives the store's header, or errStopping once stopped.
+func (h *stoppableHeaders) FetchHeaderByHeight(height uint32) (*ltcwire.BlockHeader, error) {
+	if h.stopped.Load() {
+		return nil, errStopping
+	}
+	return h.BlockHeaderStore.FetchHeaderByHeight(height)
+}
+
+// stoppableClient is the LTC version of btc's type of the same name; the
+// comment there says what it is for.
+type stoppableClient struct {
+	*chain.NeutrinoClient
+	headers *stoppableHeaders
+	mtx     sync.Mutex
+}
+
+// Rescan is the client's Rescan, one at a time with NotifyReceived.
+func (c *stoppableClient) Rescan(start *ltcchainhash.Hash, addrs []ltcutil.Address, ops map[ltcwire.OutPoint]ltcutil.Address) error {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	return c.NeutrinoClient.Rescan(start, addrs, ops)
+}
+
+// NotifyReceived is the client's NotifyReceived, and does nothing once stopped.
+func (c *stoppableClient) NotifyReceived(addrs []ltcutil.Address) error {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	if c.headers.stopped.Load() {
+		return nil
+	}
+	return c.NeutrinoClient.NotifyReceived(addrs)
+}
 
 // openSPVWallet creates a ltcSPVWallet, but does not Start.
 func openSPVWallet(dir string, cfg *btc.WalletConfig, btcParams *chaincfg.Params, log dex.Logger) btc.BTCWallet {
@@ -229,9 +275,11 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 	if err != nil {
 		return nil, fmt.Errorf("couldn't create Neutrino ChainService: %v", err)
 	}
+	w.headers = &stoppableHeaders{BlockHeaderStore: w.cl.BlockHeaders}
+	w.cl.BlockHeaders = w.headers
 	errCloser.Add(w.stopChainService)
 
-	w.chainClient = chain.NewNeutrinoClient(w.chainParams, w.cl)
+	w.chainClient = &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(w.chainParams, w.cl), headers: w.headers}
 
 	var defaultPeers []string
 	switch w.chainParams.Net {
@@ -248,6 +296,9 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 	}
 
 	w.log.Info("Synchronizing wallet with network...")
+	// SynchronizeRPC does this for a bare NeutrinoClient only; without it a
+	// rescan matches filters from its start block, not from the birthday.
+	w.chainClient.SetStartTime(w.Manager.Birthday())
 	w.SynchronizeRPC(w.chainClient)
 
 	errCloser.Success()
@@ -571,6 +622,7 @@ func (w *ltcSPVWallet) HaveAddress(a btcutil.Address) (bool, error) {
 
 func (w *ltcSPVWallet) Stop() {
 	w.log.Info("Unloading wallet")
+	w.headers.stopped.Store(true) // or UnloadWallet waits for a running rescan
 	if err := w.loader.UnloadWallet(); err != nil {
 		w.log.Errorf("UnloadWallet error: %v", err)
 	}
@@ -635,6 +687,7 @@ func (w *ltcSPVWallet) RescanAsync() error {
 	}
 
 	w.log.Info("Synchronizing wallet with network...")
+	w.chainClient.SetStartTime(w.Manager.Birthday())
 	w.Wallet.SynchronizeRPC(w.chainClient)
 	return nil
 }
@@ -1138,5 +1191,5 @@ func (f *fileLoggerPlus) Critical(v ...any) {
 // stopChainService stops the neutrino chain service and closes its header
 // files, which its Stop leaves open.
 func (w *ltcSPVWallet) stopChainService() error {
-	return errors.Join(w.cl.Stop(), btc.CloseHeaderFiles(w.cl.BlockHeaders, w.cl.RegFilterHeaders))
+	return errors.Join(w.cl.Stop(), btc.CloseHeaderFiles(w.headers.BlockHeaderStore, w.cl.RegFilterHeaders))
 }

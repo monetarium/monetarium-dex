@@ -24,6 +24,7 @@ import (
 	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightninglabs/neutrino"
+	"github.com/lightninglabs/neutrino/headerfs"
 )
 
 const (
@@ -39,8 +40,9 @@ type btcSPVWallet struct {
 
 	// Below fields are populated in Start.
 	loader      *wallet.Loader
-	chainClient *chain.NeutrinoClient
+	chainClient *stoppableClient
 	cl          *neutrino.ChainService
+	headers     *stoppableHeaders // cl.BlockHeaders
 	neutrinoDB  walletdb.DB
 
 	// rescanStarting is set while reloading the wallet and dropping
@@ -51,6 +53,60 @@ type btcSPVWallet struct {
 }
 
 var _ BTCWallet = (*btcSPVWallet)(nil)
+
+// errStopping is what a stopped stoppableHeaders gives for a header by height.
+var errStopping = errors.New("wallet is stopping")
+
+// stoppableHeaders lets Stop end a running rescan. Until it reaches the tip,
+// neutrino's rescan loop reads no quit signal, and btcwallet's shutdown waits
+// for it: minutes on a first sync, hours when an address was added during one.
+// The loop reads each block's header by height, so an error there ends it with
+// no block skipped. Not the tip: a new peer's handshake reads that, and a
+// filter or block fetch, which the stop still waits for, may need a new peer.
+// The chain service itself is stopped only after the wallet: a broadcast it
+// cuts short would make the wallet delete the transaction. The block manager
+// holds the wrapped store, so it does not see the stop.
+type stoppableHeaders struct {
+	headerfs.BlockHeaderStore
+	stopped atomic.Bool
+}
+
+// FetchHeaderByHeight gives the store's header, or errStopping once stopped.
+func (h *stoppableHeaders) FetchHeaderByHeight(height uint32) (*wire.BlockHeader, error) {
+	if h.stopped.Load() {
+		return nil, errStopping
+	}
+	return h.BlockHeaderStore.FetchHeaderByHeight(height)
+}
+
+// stoppableClient keeps address requests and publishes that wait for a rescan
+// safe from the stop. A NeutrinoClient whose Rescan fails, or is told to quit
+// at the tip, is left with no rescan, and its next NotifyReceived panics. Here
+// that call waits for Rescan on this mutex and then checks the stop, which is
+// set before either can happen in Stop. It gives no error: the address is in
+// the wallet, which watches it from the next start.
+type stoppableClient struct {
+	*chain.NeutrinoClient
+	headers *stoppableHeaders
+	mtx     sync.Mutex
+}
+
+// Rescan is the client's Rescan, one at a time with NotifyReceived.
+func (c *stoppableClient) Rescan(start *chainhash.Hash, addrs []btcutil.Address, ops map[wire.OutPoint]btcutil.Address) error {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	return c.NeutrinoClient.Rescan(start, addrs, ops)
+}
+
+// NotifyReceived is the client's NotifyReceived, and does nothing once stopped.
+func (c *stoppableClient) NotifyReceived(addrs []btcutil.Address) error {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	if c.headers.stopped.Load() {
+		return nil
+	}
+	return c.NeutrinoClient.NotifyReceived(addrs)
+}
 
 // createSPVWallet creates a new SPV wallet.
 func createSPVWallet(privPass []byte, seed []byte, bday time.Time, walletDir string, log dex.Logger, extIdx, intIdx uint32, net *chaincfg.Params) error {
@@ -186,6 +242,8 @@ func (w *btcSPVWallet) Start() (SPVService, error) {
 	if err != nil {
 		return nil, fmt.Errorf("couldn't create Neutrino ChainService: %w", err)
 	}
+	w.headers = &stoppableHeaders{BlockHeaderStore: w.cl.BlockHeaders}
+	w.cl.BlockHeaders = w.headers
 	errCloser.Add(w.stopChainService)
 
 	var defaultPeers []string
@@ -198,7 +256,7 @@ func (w *btcSPVWallet) Start() (SPVService, error) {
 	peerManager := NewSPVPeerManager(&btcChainService{w.cl}, defaultPeers, w.dir, w.log, w.chainParams.DefaultPort)
 	w.peerManager = peerManager
 
-	w.chainClient = chain.NewNeutrinoClient(w.chainParams, w.cl)
+	w.chainClient = &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(w.chainParams, w.cl), headers: w.headers}
 	w.Wallet = btcw
 
 	if err = w.chainClient.Start(); err != nil { // lazily starts connmgr
@@ -206,6 +264,9 @@ func (w *btcSPVWallet) Start() (SPVService, error) {
 	}
 
 	w.log.Info("Synchronizing wallet with network...")
+	// SynchronizeRPC does this for a bare NeutrinoClient only; without it a
+	// rescan matches filters from its start block, not from the birthday.
+	w.chainClient.SetStartTime(w.Manager.Birthday())
 	btcw.SynchronizeRPC(w.chainClient)
 
 	errCloser.Success()
@@ -218,6 +279,7 @@ func (w *btcSPVWallet) Start() (SPVService, error) {
 // Stop stops the wallet and database threads.
 func (w *btcSPVWallet) Stop() {
 	w.log.Info("Unloading wallet")
+	w.headers.stopped.Store(true) // or UnloadWallet waits for a running rescan
 	if err := w.loader.UnloadWallet(); err != nil {
 		w.log.Errorf("UnloadWallet error: %v", err)
 	}
@@ -274,6 +336,7 @@ func (w *btcSPVWallet) RescanAsync() error {
 	}
 
 	w.log.Info("Synchronizing wallet with network...")
+	w.chainClient.SetStartTime(w.Manager.Birthday())
 	w.Wallet.SynchronizeRPC(w.chainClient)
 	return nil
 }
@@ -490,5 +553,5 @@ func logNeutrino(walletDir string) error {
 // stopChainService stops the neutrino chain service and closes its header
 // files, which its Stop leaves open.
 func (w *btcSPVWallet) stopChainService() error {
-	return errors.Join(w.cl.Stop(), CloseHeaderFiles(w.cl.BlockHeaders, w.cl.RegFilterHeaders))
+	return errors.Join(w.cl.Stop(), CloseHeaderFiles(w.headers.BlockHeaderStore, w.cl.RegFilterHeaders))
 }

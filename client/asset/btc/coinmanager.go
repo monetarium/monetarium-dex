@@ -55,6 +55,11 @@ type CoinManager struct {
 	stringAddr  func(btcutil.Address) (string, error)
 
 	lockedOutputs map[OutPoint]*UTxO
+
+	// keepsAll is whether the UTXOs here are the wallet's whole balance. If so,
+	// nothing is funded from a balance below the amount to keep. ZEC keeps part
+	// of its bond reserves in its shielded balance.
+	keepsAll bool
 }
 
 func NewCoinManager(
@@ -105,6 +110,10 @@ func (c *CoinManager) fundWithUTXOs(
 	lockUnspents bool,
 	enough EnoughFunc,
 ) (coins asset.Coins, fundingCoins map[OutPoint]*UTxO, spents []*Output, redeemScripts []dex.Bytes, size, sum uint64, err error) {
+
+	if keep > avail && c.keepsAll { // as in the dcr driver
+		return nil, nil, nil, nil, 0, 0, asset.ErrInsufficientBalance
+	}
 
 	if keep > 0 {
 		kept := leastOverFund(reserveEnough(keep), utxos)
@@ -213,6 +222,9 @@ func (c *CoinManager) FundMultiBestEffort(keep, maxLock uint64, values []*asset.
 	utxos, _, avail, err := c.SpendableUTXOs(0)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("error getting spendable utxos: %w", err)
+	}
+	if keep > avail && c.keepsAll { // avail-keep below would wrap
+		return nil, nil, nil, nil, asset.ErrInsufficientBalance
 	}
 
 	fundAllOrders := func() [][]*CompositeUTXO {
@@ -343,7 +355,7 @@ func (c *CoinManager) spendableUTXOs(confs uint32) ([]*CompositeUTXO, map[OutPoi
 		return nil, nil, 0, err
 	}
 
-	utxos, utxoMap, sum, err := ConvertUnspent(confs, unspents, c.chainParams)
+	utxos, utxoMap, _, err := ConvertUnspent(confs, unspents, c.chainParams)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -370,7 +382,7 @@ func (c *CoinManager) spendableUTXOs(confs uint32) ([]*CompositeUTXO, map[OutPoi
 		}
 	}
 	utxos = utxos[:i]
-	return utxos, utxoMap, sum, nil
+	return utxos, utxoMap, SumUTXOs(utxos), nil
 }
 
 // ReturnCoins makes the locked utxos available for use again.
