@@ -4636,11 +4636,23 @@ func (btc *baseWallet) send(address string, val uint64, feeRate uint64, subtract
 	}
 
 	msgTx, err := btc.sendWithReturn(fundedTx, changeAddr, totalIn, toSend, feeRate)
-	if err != nil {
+	if msgTx == nil {
 		return nil, 0, 0, err
 	}
 
 	txHash := btc.hashTx(msgTx)
+	if err != nil {
+		// The broadcast can return an error for a tx that is out, e.g. when the
+		// reply is lost, or stored to be rebroadcast. The wallet then has the tx,
+		// and the error would hide it.
+		if _, txErr := btc.node.GetWalletTransaction(txHash); txErr != nil {
+			if !errors.Is(txErr, asset.CoinNotFoundError) {
+				btc.log.Errorf("error checking if the wallet has %s after a broadcast error: %v", txHash, txErr)
+			}
+			return nil, 0, 0, err
+		}
+		btc.log.Errorf("error broadcasting %s, which the wallet has as sent: %v", txHash, err)
+	}
 
 	var totalOut uint64
 	for _, txOut := range msgTx.TxOut {
@@ -5321,7 +5333,7 @@ func (btc *baseWallet) makeBondRefundTxV0(txid *chainhash.Hash, vout uint32, amt
 	pk := priv.PubKey().SerializeCompressed()
 	pkh := btcutil.Hash160(pk)
 	if !bytes.Equal(pkh, pkhPush) {
-		return nil, fmt.Errorf("incorrect private key to spend the bond output")
+		return nil, asset.ErrIncorrectBondKey
 	}
 
 	msgTx := wire.NewMsgTx(btc.txVersion())

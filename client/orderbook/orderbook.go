@@ -5,6 +5,7 @@ package orderbook
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -278,6 +279,9 @@ func (ob *OrderBook) Reset(snapshot *msgjson.OrderBook) error {
 		ob.buys.reset()
 		ob.sells.reset()
 		for _, o := range snapshot.Orders {
+			if o == nil {
+				return errors.New("null order in the order book snapshot")
+			}
 			if len(o.OrderID) != order.OrderIDSize {
 				return fmt.Errorf("expected order id length of %d, got %d", order.OrderIDSize, len(o.OrderID))
 			}

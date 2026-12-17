@@ -34,6 +34,7 @@ import (
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/decred/dcrd/dcrjson/v4" // for dcrjson.RPCError returns from rpcclient
 )
 
 var (
@@ -3941,6 +3942,99 @@ func testSender(t *testing.T, senderType tSenderType, segwit bool, walletType st
 	}
 }
 
+// TestSendBroadcastError checks a send or withdraw whose broadcast returns an
+// error: the coin is returned if the wallet has the tx, which then went out or
+// is to be rebroadcast, and the error if it does not or cannot tell.
+func TestSendBroadcastError(t *testing.T) {
+	runRubric(t, testSendBroadcastError)
+}
+
+func testSendBroadcastError(t *testing.T, segwit bool, walletType string) {
+	wallet, node, shutdown := tNewWallet(segwit, walletType)
+	defer shutdown()
+	db := NewBadgerTxDB(t.TempDir(), tLogger)
+	ctx, cancel := context.WithCancel(tCtx)
+	wg, err := db.Connect(ctx)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	defer wg.Wait()
+	defer cancel()
+	wallet.txHistoryDB.Store(db)
+	addr := btcAddr(segwit)
+	pkScript, _ := txscript.PayToAddrScript(addr)
+	node.changeAddr = btcAddr(segwit).String()
+	node.listUnspent = []*ListUnspentResult{{
+		TxID:          tTxID,
+		Address:       addr.String(),
+		Amount:        1,
+		Confirmations: 1,
+		ScriptPubKey:  pkScript,
+		SafePtr:       boolPtr(true),
+		Spendable:     true,
+	}}
+	node.sendErr = errors.New("reply lost")
+
+	var notFound error // the SPV wallet's store has its own
+	if walletType == walletTypeRPC {
+		notFound = dcrjson.NewRPCError(dcrjson.RPCErrorCode(btcjson.ErrRPCNoTxInfo), "Invalid or non-wallet transaction id")
+	}
+
+	const val, feeRate = 1e7, 10
+	for _, tt := range []struct {
+		name      string
+		known     bool
+		lookupErr error
+	}{
+		{"known tx", true, nil},
+		{"unknown tx", false, notFound},
+		{"failed lookup", true, tErr},
+	} {
+		node.signFunc = func(tx *wire.MsgTx) {
+			signFunc(tx, 0, wallet.segwit)
+			node.getTransactionMap = make(map[string]*GetTransactionResult)
+			if tt.known { // under its own ID only
+				txB, _ := serializeMsgTx(tx)
+				node.getTransactionMap[tx.TxHash().String()] = &GetTransactionResult{Bytes: txB}
+			}
+		}
+		node.getTransactionErr = tt.lookupErr
+		for name, send := range map[string]func(string, uint64, uint64) (asset.Coin, error){
+			"send": wallet.Send, "withdraw": wallet.Withdraw,
+		} {
+			node.sentRawTx = nil
+			coin, err := send(addr.String(), val, feeRate)
+			if node.sentRawTx == nil {
+				t.Fatalf("%s, %s: nothing broadcast, error: %v", tt.name, name, err)
+			}
+			if tt.known && tt.lookupErr == nil {
+				if err != nil {
+					t.Fatalf("%s, %s: the wallet has the tx, but error: %v", tt.name, name, err)
+				}
+				txHash, sent := node.sentRawTx.TxHash(), uint64(node.sentRawTx.TxOut[0].Value)
+				if !bytes.Equal(coin.ID(), ToCoinID(&txHash, 0)) || coin.Value() != sent {
+					t.Fatalf("%s, %s: coin %s of %d, want output 0 of %s, of %d", tt.name, name, coin, coin.Value(), txHash, sent)
+				}
+				in, out := uint64(1e8), uint64(0)
+				for _, txOut := range node.sentRawTx.TxOut {
+					out += uint64(txOut.Value)
+				}
+				if tx, err := db.GetTx(txHash.String()); err != nil || tx == nil || tx.Amount != sent || tx.Fees != in-out {
+					t.Fatalf("%s, %s: history has %+v, error %v; want amount %d and fees %d", tt.name, name, tx, err, sent, in-out)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "reply lost") {
+				t.Fatalf("%s, %s: error %v, want the broadcast's", tt.name, name, err)
+			}
+		}
+	}
+
+	node.sentRawTx, node.signTxErr = nil, tErr
+	if _, err := wallet.Send(addr.String(), val, feeRate); err == nil || node.sentRawTx != nil {
+		t.Fatalf("not signed: sent %v, error %v", node.sentRawTx != nil, err)
+	}
+}
+
 // TestSendOwnershipError checks that a send or withdraw whose address ownership
 // check fails after the broadcast still returns the sent coin, not an error a
 // user would answer with a second payment, and records the tx as a plain send.
@@ -6874,5 +6968,22 @@ func TestFeeRateCache(t *testing.T) {
 	}
 	if n != 4 {
 		t.Fatal("counter not incremented for recovered rate")
+	}
+}
+
+// TestRefundBondWrongKey checks that a refund with a key that is not the bond's
+// returns the error on which core broadcasts the backup refund tx.
+func TestRefundBondWrongKey(t *testing.T) {
+	wallet, node, shutdown := tNewWallet(true, walletTypeRPC)
+	defer shutdown()
+	bondKey, _ := btcec.NewPrivateKey()
+	wrongKey, _ := btcec.NewPrivateKey()
+	script, err := dexbtc.MakeBondScript(0, uint32(time.Now().Add(-time.Hour).Unix()), btcutil.Hash160(bondKey.PubKey().SerializeCompressed()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = wallet.RefundBond(tCtx, 0, ToCoinID(&chainhash.Hash{1}, 0), script, 1e8, wrongKey)
+	if !errors.Is(err, asset.ErrIncorrectBondKey) || node.sentRawTx != nil {
+		t.Fatalf("sent %v, error %v; want %v", node.sentRawTx != nil, err, asset.ErrIncorrectBondKey)
 	}
 }

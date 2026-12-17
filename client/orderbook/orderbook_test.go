@@ -1247,3 +1247,12 @@ func TestValidateMatchProof(t *testing.T) {
 		t.Fatalf("[ValidateMatchProof (invalid csum)]: unexpected error: %v", err)
 	}
 }
+
+// TestOrderBookNullOrder checks that a snapshot with a null order is refused
+// with an error.
+func TestOrderBookNullOrder(t *testing.T) {
+	ob := NewOrderBook(tLogger)
+	if err := ob.Reset(makeOrderBookMsg(1, "ob", []*msgjson.BookOrderNote{nil})); err == nil {
+		t.Fatal("no error")
+	}
+}
