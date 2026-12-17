@@ -20,7 +20,8 @@ Versions read, each citation linking to the file at that commit:
 
 - DEX = this repository, `main` at `59769704`; `client/asset/mon/hostwallet.go`, which step 3
   added, at `c5ba192e`; the estimate's dust check in `client/asset/btc/btc.go` at `02322fb6`
-- SKARB = `skarb-wallet` `97cac0ab` (main)
+- SKARB = `skarb-wallet` `97cac0ab` (main); the passphrase change's rollback in
+  `libwallet/assets/wallet/wallet_shared.go` at `58a7a95c`
 - WAL = `monetarium-wallet` `2c5d237e` (main)
 
 Skarb today has no DEX code: the DCRDEX integration it inherited from Cryptopower was removed,
@@ -274,13 +275,13 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   and with the account locked `OpenWallet` decrypts and caches the new one
   ([`:126-137`][dex:client/core/wallet.go:126-137]). Without the `OpenWallet` call, a match in
   flight fails its next swap once Skarb locks the account. If `OpenWallet` fails, Skarb keeps the
-  change and logs the error. If the passphrase change, the trading account's passphrase or
-  `SetWalletPassword` fails, Skarb restores the wallet as it was before the change: its spending
-  passphrase, the trading account's passphrase, its stored mnemonic encrypted under the old one, and
-  its passphrase type, from copies of both passphrases kept for the purpose. Its own rollback on a
-  database error restores nothing: it reuses passphrase bytes the first change has already zeroed
-  (SKARB
-  [`libwallet/assets/wallet/wallet_shared.go:712`][skarb:libwallet/assets/wallet/wallet_shared.go:712]).
+  change and logs the error. If the trading account's passphrase or `SetWalletPassword` fails, Skarb
+  restores the wallet as it was before the change: its spending passphrase, the trading account's
+  passphrase, its stored mnemonic encrypted under the old one, and its passphrase type, from copies
+  of both passphrases kept for the purpose. If the passphrase change itself hits a database error,
+  it restores the wallet's passphrase, mnemonic and type on its own, or, if that fails, the wallet
+  stays on the new passphrase and keeps the matching mnemonic and type in memory, unsaved (SKARB
+  [`libwallet/assets/wallet/wallet_shared.go:756-776`][skarb:libwallet/assets/wallet/wallet_shared.go:756-776]).
 - **A send's coins.** From the build inside Skarb's `Broadcast` of a send from the trading
   account until it is published or fails, Skarb locks its inputs, so a DEX funding call in
   between cannot select them. At that build Skarb also checks the coins the user picked, and
@@ -607,9 +608,14 @@ fix. A unit test, `TestDiscoverySkippedKeyBond`, in core's mock rig, checks that
 an account key index that discovery then skips (a suspended account's) is not kept when core's DB
 has no record of the server: on the harnesses an account is suspended only once its penalties reach
 its bonded tier. Discovery leaves the restored account's target tier at 0, so Skarb then sets the
-target tier to what a first turn-on sets (`UpdateBondOptions`, DEX
-[`client/core/bond.go:1137`][dex:client/core/bond.go:1137]): renewal is on unless the user turns it
-off.
+target tier to what a first bond sets, in the found bond's coin (`UpdateBondOptions`, DEX
+[`client/core/bond.go:1137`][dex:client/core/bond.go:1137]), in at most one attempt. Core refuses a
+raised tier the coin's wallet has no funds for ([`:1308-1310`][dex:client/core/bond.go:1308-1310]).
+So with a VAR bond it succeeds only if the trading account, empty when the turn-on creates it as a
+new account, has been funded by then, and with a BTC or LTC bond only if that wallet has found its
+coins by then. Unless it succeeds, renewal stays off (a failure is logged): the bond is kept and
+refunds after its lock time, and the user turns renewal on in that coin once its wallet holds the
+funds.
 
 **Tests:**
 
@@ -708,7 +714,7 @@ pass in each run.
 [dex:client/core/trade.go:1626-1650]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/core/trade.go#L1626-L1650
 [dex:server/swap/swap.go:1223-1237]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/server/swap/swap.go#L1223-L1237
 [dex:server/swap/swap.go:1046-1049]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/server/swap/swap.go#L1046-L1049
-[skarb:libwallet/assets/wallet/wallet_shared.go:712]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/libwallet/assets/wallet/wallet_shared.go#L712
+[skarb:libwallet/assets/wallet/wallet_shared.go:756-776]: https://github.com/monetarium/skarb-wallet/blob/58a7a95ce6eeafb1c70e8da030dc5839d19c7fd7/libwallet/assets/wallet/wallet_shared.go#L756-L776
 [skarb:libwallet/assets/wallet/wallet_utils.go:227]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/libwallet/assets/wallet/wallet_utils.go#L227
 [dex:client/asset/btc/btc.go:139-140]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/asset/btc/btc.go#L139-L140
 [dex:client/asset/btc/btc.go:5081-5082]: https://github.com/monetarium/monetarium-dex/blob/02322fb6c5bce63f46d443cac8b5be77d579a330/client/asset/btc/btc.go#L5081-L5082
@@ -716,6 +722,7 @@ pass in each run.
 [wallet:wallet/wallet.go:2400]: https://github.com/monetarium/monetarium-wallet/blob/2c5d237e7403ff46684b07327a5d2d2f83afc878/wallet/wallet.go#L2400
 [dex:client/core/bond.go:159-160]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/core/bond.go#L159-L160
 [dex:client/core/bond.go:1137]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/core/bond.go#L1137
+[dex:client/core/bond.go:1308-1310]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/core/bond.go#L1308-L1310
 [dex:dex/asset.go:22]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/dex/asset.go#L22
 [dex:client/core/account.go:69-78]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/core/account.go#L69-L78
 [dex:client/core/bond.go:724-743]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/core/bond.go#L724-L743

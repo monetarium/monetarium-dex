@@ -37,8 +37,9 @@ Skarb's sidebar has Overview, then the wallet list; a selected wallet expands in
 [`ui/page/wallet/single_wallet_main_page.go:85-108`][skarb:ui/page/wallet/single_wallet_main_page.go:85-108]).
 Once trading is on and its turn-on progress is done (step 1), the sidebar gets a "Trading" group
 between Overview and the wallet list: Markets (the market stats, the order book and the order form,
-steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin the server lists) and Bond (step
-2). Before that, and with trading off, the group is absent.
+steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin core holds a wallet of; both,
+each with a line saying why in place of its content, when trading is on but core does not run this
+session) and Bond (step 2). Before that, and with trading off, the group is absent.
 
 ## Step 1. Turning trading on, the Trading group and the badge
 
@@ -59,10 +60,11 @@ steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin the server l
   of the coins the server lists are created and synced and discovery has returned (plan.md step 7),
   the wallet's Trading section shows the stage in place of "Reset trading data": logging in to
   VARDEX, the sync progress of each of those BTC and LTC wallets, then "Restoring VARDEX account"
-  (plan.md step 7's account discovery: the VARDEX account, not a wallet's Account). The Trading
-  group appears once it is done. Trading counts as on once core's VAR wallet exists, not at
-  `InitializeClient`, and a turn-on cut short after that resumes at the next start from the stage
-  reached; one cut short before it resumes at the next turn-on (plan.md step 5).
+  (plan.md step 7's account discovery: the VARDEX account, not a wallet's Account; the waits on the
+  syncs and on discovery, and their stages, come with that step). The Trading group appears once it
+  is done. Trading counts as on once core's VAR wallet exists, not at `InitializeClient`, and a
+  turn-on cut short after that resumes at the next start from the stage reached; one cut short
+  before it resumes at the next turn-on (plan.md step 5).
 - **Badge.** A "Trading" badge next to the trading wallet's name in its sidebar entry (the caption
   row, SKARB [`ui/page/root/home_page.go:659`][skarb:ui/page/root/home_page.go:659]) and next to the
   wallet selector in the top bar
@@ -95,15 +97,15 @@ steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin the server l
   that estimate returns its dust error, it also has the dust line, naming that remainder in BTC.
   Before discovery has returned, removing, resetting and switching are refused with the wait line.
 - **`TestTurnOnStage`.** With core's VAR wallet not yet created, trading is off; with it created,
-  then the listed coins' wallets created, those wallets synced, and discovery returned, the next
-  start resumes at the listed coins' wallet creation, sync, discovery, and the Trading group
-  respectively.
+  then the listed coins' wallets created and, with plan.md step 7 in, those wallets synced, and
+  discovery returned, the next start resumes at the listed coins' wallet creation, sync, discovery,
+  and the Trading group respectively.
 - `TestTradingStringsLocalized`.
 
 **Check**, by hand on the harnesses: turning trading on with a fresh wallet shows the progress
-stages, then the Trading group; the badge is on that wallet only. Quitting during the BTC sync and
-starting again resumes at the sync. A reset removes the Trading group and the badge; a switch then
-shows the new wallet's turn-on dialog.
+stages, then the Trading group; the badge is on that wallet only. With plan.md step 7 in, quitting
+during the BTC sync and starting again resumes at the sync. A reset removes the Trading group and
+the badge; a switch then shows the new wallet's turn-on dialog.
 
 ## Step 2. Bond
 
@@ -131,9 +133,10 @@ shows the new wallet's turn-on dialog.
   posted bonds stay until they refund.
 - **Status.** Bonded and effective tier; each live bond with its coin, amount, the server's expiry
   and its refund date (its lock time); each expired bond waiting for its refund, with that date.
-- **Renewal.** plan.md step 5's control: on is target tier 1, off is 0. Its text for off: no new
-  bond is posted, and posted bonds refund after their lock times while Skarb runs logged in and core
-  has the server's config.
+- **Renewal.** plan.md step 5's control: on is target tier 1, set with the bond coin (after a
+  restore that left renewal off, the found bond's, plan.md step 7); off is 0. Its text for off: no
+  new bond is posted, and posted bonds refund after their lock times while Skarb runs logged in and
+  core has the server's config.
 - **Disable and enable account.** "Disable VARDEX account", plan.md step 5's second way out, sits
   here and asks for the startup passphrase (`ToggleAccountStatus`,
   [`client/core/account.go:51`][dex:client/core/account.go:51]). Once disabled, "Enable VARDEX
@@ -513,7 +516,7 @@ shows.
 | Step 5 | One install at a time, a lost DEX database, after a restore, a bond not yet stored by the server or one with less than ~30 days left until its refund date when trading is turned on, keep the computer on, the first BTC and LTC sync | Turn-on dialog, before the confirm |
 | Step 5 | The login stage; a failed login or wallet unlock, with its error, a retry and continuing without trading; the line that swaps and bond refunds wait until trading starts | Start screen, in place of the wallet pages ([`ui/page/start_page.go:254-259`][skarb:ui/page/start_page.go:254-259]) |
 | Step 5 | Removing the startup passphrase is refused while core is initialized | App settings' startup passphrase switch |
-| Step 5 | A spending passphrase change asks for the startup passphrase; on failure the wallet is as before | The wallet's change spending passphrase dialog ([`ui/page/wallet/wallet_settings_page.go:440`][skarb:ui/page/wallet/wallet_settings_page.go:440]) |
+| Step 5 | A spending passphrase change asks for the startup passphrase | The wallet's change spending passphrase dialog ([`ui/page/wallet/wallet_settings_page.go:440`][skarb:ui/page/wallet/wallet_settings_page.go:440]) |
 | Step 5 | A send refused because an order locked a picked coin | Send confirm dialog ([`ui/page/send/send_confirm_modal.go:100`][skarb:ui/page/send/send_confirm_modal.go:100]) |
 | Step 5 | A send from the trading account whose amount and fee together exceed core's available VAR is refused, naming the available amount; with renewal on, VAR the configured bond asset and no bond reserve reported yet, any send from it is refused, naming that; while core has no server config, any VAR send from it is refused, naming the cause | Send confirm dialog |
 | Step 5 | A ticket purchase from the trading account is refused | Manual purchase dialog ([`ui/page/staking/manual_purchase_modal.go:69`][skarb:ui/page/staking/manual_purchase_modal.go:69]); the ticket buyer's account choice ([`ui/page/staking/stake_modal.go:197`][skarb:ui/page/staking/stake_modal.go:197]) |
