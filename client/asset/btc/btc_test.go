@@ -5362,6 +5362,7 @@ func testAccelerateOrder(t *testing.T, segwit bool, walletType string) {
 		requiredForRemainingSwaps uint64
 		expectChangeLocked        bool
 		txTimeWithinLimit         bool
+		bondReserves              uint64
 
 		// needed to test AccelerateOrder and AccelerationEstimate
 		expectAccelerateOrderErr      bool
@@ -5471,6 +5472,60 @@ func testAccelerateOrder(t *testing.T, segwit bool, walletType string) {
 			newFeeRate:   newFeeRate,
 			numUtxosUsed: 1,
 			expectChange: true,
+			utxos: []utxo{{
+				confs:  1,
+				amount: 2e6,
+			}},
+		},
+		{
+			name:         "spends from the bond reserves",
+			changeAmount: int64(expectedFees - 1),
+			fees:         []float64{0.00002, 0.000005, 0.00001, 0.00001},
+			confs:        []uint64{0, 0, 0, 0},
+			newFeeRate:   newFeeRate,
+			numUtxosUsed: 1,
+			expectChange: true,
+			bondReserves: 2e6,
+			utxos: []utxo{{
+				confs:  1,
+				amount: 2e6,
+			}},
+		},
+		{
+			name:                      "keeps the bond reserves",
+			changeAmount:              int64(expectedFees - 1),
+			fees:                      fees,
+			confs:                     []uint64{0, 0, 0, 0},
+			newFeeRate:                newFeeRate,
+			numUtxosUsed:              2, // and not the one that covers it alone
+			expectChange:              true,
+			expectChangeLocked:        true,
+			requiredForRemainingSwaps: 2e6,
+			bondReserves:              3e6,
+			utxos: []utxo{
+				{
+					confs:  1,
+					amount: 3e6,
+				},
+				{
+					confs:  1,
+					amount: 1.5e6,
+				},
+				{
+					confs:  1,
+					amount: 1e6,
+				},
+			},
+		},
+		{
+			name:         "balance below the bond reserves",
+			changeAmount: int64(expectedFees - 1),
+			fees:         []float64{0.00002, 0.000005, 0.00001, 0.00001},
+			confs:        []uint64{0, 0, 0, 0},
+			newFeeRate:   newFeeRate,
+			numUtxosUsed: 1,
+			expectChange: true,
+			bondReserves: 2e6 + 1,
 			utxos: []utxo{{
 				confs:  1,
 				amount: 2e6,
@@ -5597,6 +5652,7 @@ func testAccelerateOrder(t *testing.T, segwit bool, walletType string) {
 		}
 
 		loadTxsIntoNode(txs, test.fees, test.confs, node, test.txTimeWithinLimit, t)
+		wallet.bondReserves.Store(test.bondReserves)
 
 		testAccelerateOrder := func() {
 			change, txID, err := wallet.AccelerateOrder(swapCoins, accelerations, changeCoin, test.requiredForRemainingSwaps, test.newFeeRate)

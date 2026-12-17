@@ -75,15 +75,16 @@ steps 4-6), Orders (step 7), BTC, LTC (step 3, a page for each coin the server l
   Each shows plan.md step 5's refusal as one list, a line per blocker with its way out and the
   screen that holds it: an active match, wait for it to finish (Orders); a bond, turn renewal off
   and its refund date and, when core has had no server config since Skarb started, disable the
-  account (Bond); a BTC or LTC balance, send it out (that coin's page). From turn-on until its
-  progress is done, removing, resetting and switching are refused with "Wait for turning trading on
-  to finish." (plan.md step 5). Without a blocker, each asks to confirm with "This deletes this
-  computer's trading data: order history and the BTC and LTC wallets' history.", then goes ahead;
-  for each coin with a remainder too small to send, the confirm also has "[amount] [coin] remains
-  and is too small to send. Only the trading wallet's seed, in Skarb, recovers it." A confirmed
-  reset turns trading off: the Trading group and the badge go. A switch checks the new wallet's
-  turn-on refusals (no stored mnemonic, watch-only) first, then the blockers, then asks to confirm;
-  only then does it reset and open the new wallet's turn-on dialog.
+  account (Bond); a BTC or LTC balance, turn renewal off first if that coin's balance shows a bond
+  reserve (Bond), then send it out (that coin's page). From turn-on until its progress is done,
+  removing, resetting and switching are refused with "Wait for turning trading on to finish."
+  (plan.md step 5). Without a blocker, each asks to confirm with "This deletes this computer's
+  trading data: order history and the BTC and LTC wallets' history.", then goes ahead; for each coin
+  with a remainder too small to send, the confirm also has "[amount] [coin] remains and is too small
+  to send. Only the trading wallet's seed, in Skarb, recovers it." A confirmed reset turns trading
+  off: the Trading group and the badge go. A switch checks the new wallet's turn-on refusals (no
+  stored mnemonic, watch-only) first, then the blockers, then asks to confirm; only then does it
+  reset and open the new wallet's turn-on dialog.
 
 **Tests:**
 
