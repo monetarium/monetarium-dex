@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1069,6 +1070,9 @@ func (dc *dexConnection) syncOrderStatuses(orders []*trackedTrade) (reconciledOr
 	var orderStatusResults []*msgjson.OrderStatus
 	err := sendRequest(dc.WsConn, msgjson.OrderStatusRoute, orderStatusRequests,
 		&orderStatusResults, DefaultResponseTimeout)
+	if err == nil && slices.Contains(orderStatusResults, nil) {
+		err = errors.New("null order status")
+	}
 	if err != nil {
 		dc.log.Errorf("Error retrieving order statuses from DEX %s: %v", dc.acct.host, err)
 		return
@@ -6669,6 +6673,10 @@ func bondKey(assetID uint32, coinID []byte) string {
 func (dc *dexConnection) updateReputation(
 	newReputation *account.Reputation,
 ) {
+	if newReputation == nil { // a panic here would leave authMtx locked
+		dc.log.Errorf("Server sent no reputation. Keeping the last one.")
+		return
+	}
 	dc.acct.rep = *newReputation
 }
 
@@ -6871,6 +6879,11 @@ func (c *Core) authDEX(dc *dexConnection) error {
 	err = dc.acct.checkSig(sigMsg, result.Sig)
 	if err != nil {
 		return newError(signatureErr, "DEX signature validation error: %w", err)
+	}
+
+	if result.Reputation == nil || slices.Contains(result.ActiveBonds, nil) ||
+		slices.Contains(result.ActiveMatches, nil) || slices.Contains(result.ActiveOrderStatuses, nil) {
+		return errors.New("malformed 'connect' response: no reputation, or a null bond, match or order status")
 	}
 
 	// Check active and pending bonds, comparing against result.ActiveBonds. For
