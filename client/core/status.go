@@ -4,7 +4,9 @@
 package core
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"decred.org/dcrdex/client/asset"
@@ -39,6 +41,9 @@ func (c *Core) resolveMatchConflicts(dc *dexConnection, statusConflicts map[orde
 
 	var msgStatuses []*msgjson.MatchStatusResult
 	err := sendRequest(dc.WsConn, msgjson.MatchStatusRoute, statusRequests, &msgStatuses, DefaultResponseTimeout)
+	if err == nil && slices.Contains(msgStatuses, nil) {
+		err = errors.New("null match status")
+	}
 	if err != nil {
 		c.log.Errorf("match_status request error for %s requesting %d match statuses: %v",
 			dc.acct.host, len(statusRequests), err)
