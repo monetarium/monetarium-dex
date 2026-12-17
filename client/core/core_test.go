@@ -10699,7 +10699,7 @@ func TestRotateBonds(t *testing.T) {
 
 	now := uint64(time.Now().Unix())
 	bondExpiry := rig.dc.config().BondExpiry
-	// bondDuration := minBondLifetime(rig.core.net, bondExpiry)
+	// bondDuration := MinBondLifetime(rig.core.net, bondExpiry)
 	locktimeThresh := now + bondExpiry
 	pBuffer := uint64(pendingBuffer(rig.core.net))
 	mergeableLocktimeThresh := locktimeThresh + bondExpiry/4 + pBuffer

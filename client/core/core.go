@@ -482,6 +482,7 @@ func (c *Core) exchangeInfo(dc *dexConnection) *Exchange {
 			Host:             dc.acct.host,
 			AcctID:           acctID,
 			ConnectionStatus: dc.status(),
+			ViewOnly:         dc.acct.isViewOnly(),
 			Disabled:         dc.acct.isDisabled(),
 			Markets:          make(map[string]*Market),
 			Assets:           make(map[uint32]*dex.Asset),
@@ -6726,7 +6727,7 @@ func (c *Core) findBond(dc *dexConnection, bond *msgjson.Bond) (strength, bondAs
 	// us when the expiry is, so can subtract from that. Add a day out of
 	// caution.
 	bondExpiry := int64(dc.config().BondExpiry)
-	activeBondTimeframe := minBondLifetime(c.net, bondExpiry) - time.Second*time.Duration(bondExpiry) + time.Second*(60*60*24) // seconds * minutes * hours
+	activeBondTimeframe := MinBondLifetime(c.net, bondExpiry) - time.Second*time.Duration(bondExpiry) + time.Second*(60*60*24) // seconds * minutes * hours
 
 	bondDetails, err := wallet.FindBond(c.ctx, bond.CoinID, time.Unix(int64(bond.Expiry), 0).Add(-activeBondTimeframe))
 	if err != nil {
@@ -7230,8 +7231,17 @@ func (c *Core) initialize() error {
 
 	// Start connecting to DEX servers.
 	var liveConns uint32
+	var waited int
 	var wg sync.WaitGroup
 	for _, acct := range accts {
+		// A view-only record has nothing to authenticate or load into a wallet,
+		// unless it holds bonds, so a server that does not answer need not hold
+		// up the start.
+		if acct.ViewOnly() && len(acct.Bonds) == 0 {
+			c.connectInBackground(acct)
+			continue
+		}
+		waited++
 		wg.Add(1)
 		go func(acct *db.AccountInfo) {
 			defer wg.Done()
@@ -7255,7 +7265,7 @@ func (c *Core) initialize() error {
 	// loadWallet requires dexConnections loaded to set proper locked balances
 	// (contracts and bonds), so we don't wait after the dbWallets loop.
 	wg.Wait()
-	c.log.Infof("Connected to %d of %d DEX servers", liveConns, len(accts))
+	c.log.Infof("Connected to %d of %d DEX servers", liveConns, waited)
 
 	for _, dbWallet := range dbWallets {
 		if asset.Asset(dbWallet.AssetID) == nil && asset.TokenInfo(dbWallet.AssetID) == nil {
@@ -7292,15 +7302,66 @@ func (c *Core) initialize() error {
 // the connect retry / keepalive loop is active. The intial connection attempt
 // or keepalive loop will not run if acct is disabled.
 func (c *Core) connectAccount(acct *db.AccountInfo) (dc *dexConnection, connected bool) {
+	dc = c.newAccountConnection(acct)
+	if dc == nil {
+		return
+	}
+
+	err := c.startDexConnection(acct, dc)
+	if err != nil {
+		c.log.Errorf("Trouble establishing connection to %s (will retry). Error: %v", dc.acct.host, err)
+	}
+
+	// Connected or not, the dexConnection goes in the conns map now.
+	c.addDexConnection(dc)
+	return dc, err == nil
+}
+
+// connectInBackground is connectAccount without the wait for the server. The
+// dexConnection is in the conns map on return, with no server config until the
+// server answers, which a ServerConfigUpdateNote reports.
+func (c *Core) connectInBackground(acct *db.AccountInfo) {
+	dc := c.newAccountConnection(acct)
+	if dc == nil {
+		return
+	}
+	c.addDexConnection(dc)
+
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		err := c.startDexConnection(acct, dc)
+
+		// If the account was disabled or the connection replaced before it was
+		// up, the Disconnect then did nothing.
+		c.connMtx.RLock()
+		replaced := c.conns[dc.acct.host] != dc
+		c.connMtx.RUnlock()
+		if replaced || dc.acct.isDisabled() {
+			dc.connMaster.Disconnect()
+			return
+		}
+
+		if err != nil {
+			c.log.Errorf("Trouble establishing connection to %s (will retry). Error: %v", dc.acct.host, err)
+			return
+		}
+		c.notify(newServerConfigUpdateNote(dc.acct.host))
+	}()
+}
+
+// newAccountConnection prepares a connection to the DEX for the given account.
+// It returns nil, with the reason logged, if the account is not to be loaded.
+func (c *Core) newAccountConnection(acct *db.AccountInfo) *dexConnection {
 	host, err := addrHost(acct.Host)
 	if err != nil {
 		c.log.Errorf("skipping loading of %s due to address parse error: %v", host, err)
-		return
+		return nil
 	}
 
 	if c.cfg.TheOneHost != "" && c.cfg.TheOneHost != host {
 		c.log.Infof("Running with --onehost = %q.", c.cfg.TheOneHost)
-		return
+		return nil
 	}
 
 	var connectFlag connectDEXFlag
@@ -7308,20 +7369,12 @@ func (c *Core) connectAccount(acct *db.AccountInfo) (dc *dexConnection, connecte
 		connectFlag |= connectDEXFlagViewOnly
 	}
 
-	dc, err = c.newDEXConnection(acct, connectFlag)
+	dc, err := c.newDEXConnection(acct, connectFlag)
 	if err != nil {
 		c.log.Errorf("Unable to prepare DEX %s: %v", host, err)
-		return
+		return nil
 	}
-
-	err = c.startDexConnection(acct, dc)
-	if err != nil {
-		c.log.Errorf("Trouble establishing connection to %s (will retry). Error: %v", host, err)
-	}
-
-	// Connected or not, the dexConnection goes in the conns map now.
-	c.addDexConnection(dc)
-	return dc, err == nil
+	return dc
 }
 
 func (c *Core) dbOrders(host string) ([]*db.MetaOrder, error) {
