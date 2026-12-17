@@ -6970,3 +6970,20 @@ func TestFeeRateCache(t *testing.T) {
 		t.Fatal("counter not incremented for recovered rate")
 	}
 }
+
+// TestRefundBondWrongKey checks that a refund with a key that is not the bond's
+// returns the error on which core broadcasts the backup refund tx.
+func TestRefundBondWrongKey(t *testing.T) {
+	wallet, node, shutdown := tNewWallet(true, walletTypeRPC)
+	defer shutdown()
+	bondKey, _ := btcec.NewPrivateKey()
+	wrongKey, _ := btcec.NewPrivateKey()
+	script, err := dexbtc.MakeBondScript(0, uint32(time.Now().Add(-time.Hour).Unix()), btcutil.Hash160(bondKey.PubKey().SerializeCompressed()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = wallet.RefundBond(tCtx, 0, ToCoinID(&chainhash.Hash{1}, 0), script, 1e8, wrongKey)
+	if !errors.Is(err, asset.ErrIncorrectBondKey) || node.sentRawTx != nil {
+		t.Fatalf("sent %v, error %v; want %v", node.sentRawTx != nil, err, asset.ErrIncorrectBondKey)
+	}
+}

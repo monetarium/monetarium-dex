@@ -296,14 +296,14 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   config ([`client/core/bond.go:193-197`][dex:client/core/bond.go:193-197]), and on its next bond
   pass (every 20 s), so with renewal on and VAR the account's configured bond asset
   (`Exchange.Auth.BondAssetID`), until core's VAR balance reports a bond reserve (`BondReserves`), a
-  send from the trading account is refused, naming that. While core has no server config (the server
-  out of reach since Skarb started), `Exchange.Auth` is empty
-  ([`client/core/core.go:479-489`][dex:client/core/core.go:479-489]), so Skarb cannot tell whether a
-  reserve is needed: a VAR send from the trading account is then refused whatever renewal is, naming
-  the cause, until core reaches the server or the VARDEX account is disabled. Core's reserve pass
-  also stops, where it means to skip, at the first wallet that can bond but is no bond asset
-  ([`:226-229`][dex:client/core/bond.go:226-229]), so VAR's reserve can go unset; the first fix here
-  makes it skip that wallet.
+  send from the trading account is refused, naming that. While core has no server config (since
+  Skarb started the server has been out of reach, or core refused its config), `Exchange.Auth` is
+  empty ([`client/core/core.go:479-489`][dex:client/core/core.go:479-489]), so Skarb cannot tell
+  whether a reserve is needed: a VAR send from the trading account is then refused whatever renewal
+  is, naming the cause, until core has the server's config or the VARDEX account is disabled. Core's
+  reserve pass also stops, where it means to skip, at the first wallet that can bond but is no bond
+  asset ([`:226-229`][dex:client/core/bond.go:226-229]), so VAR's reserve can go unset; the first
+  fix here makes it skip that wallet.
 - **No fiat rate sources.** Core turns on every rate source not stored as off and fetches from them
   at start (DEX [`client/core/core.go:1732-1748`][dex:client/core/core.go:1732-1748]), so the first
   turn-on would query them before Skarb could turn them off. The second fix here adds a core
@@ -336,9 +336,9 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   bond was posted: a new bond locks for twice the server's bond expiry (30 days, DEX
   [`dex/asset.go:22`][dex:dex/asset.go:22]) plus buffers
   ([`client/core/bond.go:159-160`][dex:client/core/bond.go:159-160]). Core refunds it at its first
-  check after that, while Skarb runs logged in and has reached the server since it started. If it
-  has not, the refusal names a second way out: disable the account, which core allows with unspent
-  bonds when no order is active
+  check after that, while Skarb runs logged in and core has the server's config. If core has had
+  none since Skarb started, the refusal names a second way out: disable the account, which core
+  allows with unspent bonds when no order is active
   ([`client/core/account.go:69-78`][dex:client/core/account.go:69-78]); core then refunds its bonds
   after their lock times without the server
   ([`client/core/bond.go:724-743`][dex:client/core/bond.go:724-743]). A BTC or LTC balance: send it
