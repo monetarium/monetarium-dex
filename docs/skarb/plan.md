@@ -604,11 +604,12 @@ LTC and `dcrdex` harnesses: a second core, restored from the first one's seed in
 `DiscoverAccount` once, and core's DB then holds the server's bond under the restored account, with
 the key index the first core posted it under, with no reconnect. It fails on the code before the
 fix. A unit test, `TestDiscoverySkippedKeyBond`, in core's mock rig, checks that a bond found under
-an account key index that discovery then skips (a suspended account's) is not kept: on the harnesses
-an account is suspended only once its penalties reach its bonded tier. Discovery leaves the restored
-account's target tier at 0, so Skarb then sets the target tier to what a first turn-on sets
-(`UpdateBondOptions`, DEX [`client/core/bond.go:1137`][dex:client/core/bond.go:1137]): renewal is on
-unless the user turns it off.
+an account key index that discovery then skips (a suspended account's) is not kept when core's DB
+has no record of the server: on the harnesses an account is suspended only once its penalties reach
+its bonded tier. Discovery leaves the restored account's target tier at 0, so Skarb then sets the
+target tier to what a first turn-on sets (`UpdateBondOptions`, DEX
+[`client/core/bond.go:1137`][dex:client/core/bond.go:1137]): renewal is on unless the user turns it
+off.
 
 **Tests:**
 
