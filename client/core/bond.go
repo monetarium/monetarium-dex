@@ -22,7 +22,7 @@ import (
 
 const (
 	// lockTimeLimit is an upper limit on the allowable bond lockTime.
-	lockTimeLimit = 120 * 24 * time.Hour
+	lockTimeLimit = time.Duration(dex.MaxBondExpiry) * time.Second
 
 	defaultBondAsset = 42 // DCR
 

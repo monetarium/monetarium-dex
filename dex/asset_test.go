@@ -72,3 +72,13 @@ func Test_IntDivUp(t *testing.T) {
 		}
 	}
 }
+
+// TestBondExpiryLimit checks that no network's bond expiry is one clients
+// refuse. It is a constant: no server setting changes it.
+func TestBondExpiryLimit(t *testing.T) {
+	for _, net := range []Network{Mainnet, Testnet, Regtest, Simnet} {
+		if e := BondExpiry(net); e > MaxBondExpiry {
+			t.Errorf("%s: bond expiry %d s, want at most %d", net, e, MaxBondExpiry)
+		}
+	}
+}
