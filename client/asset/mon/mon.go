@@ -5421,21 +5421,18 @@ func (dcr *ExchangeWallet) EstimateSendTxFee(address string, sendAmount, feeRate
 		return 0, false, err
 	}
 
+	// Pick the coins withdraw and sendToAddress pick, keeping the bond
+	// reserves, without locking them.
 	minTxSize := uint32(tx.SerializeSize())
+	baseSize := uint32(dexmon.MsgTxOverhead + dexmon.P2PKHOutputSize*2)
 	reportChange := dcr.wallet.Accounts().UnmixedAccount == ""
-	enough := sendEnough(sendAmount, feeRate, subtract, minTxSize, reportChange)
-	sum, extra, inputsSize, _, _, _, err := tryFund(utxos, enough)
+	enough := sendEnough(sendAmount, feeRate, subtract, baseSize, reportChange)
+	_, _, _, sum, inputsSize, err := dcr.fundInternalWithUTXOs(utxos, dcr.bondReserves.Load(), enough, false)
 	if err != nil {
 		return 0, false, err
 	}
 
-	reserves := dcr.bondReserves.Load()
-	avail := sumUTXOs(utxos)
-	if avail-sum+extra /* avail-sendAmount-fees */ < reserves {
-		return 0, false, errors.New("violates reserves")
-	}
-
-	txSize := uint64(minTxSize + inputsSize)
+	txSize := uint64(minTxSize) + inputsSize
 	estFee := txSize * feeRate
 	remaining := sum - sendAmount
 
