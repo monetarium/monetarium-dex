@@ -164,6 +164,8 @@ type testData struct {
 	confsErr          error
 	walletTxSpent     bool
 	txFee             uint64
+	fundedChange      bool // fundrawtransaction keeps a change output
+	omitChangePos     bool // fundrawtransaction leaves changepos out
 	ownedAddresses    map[string]bool
 	ownsAddress       bool
 	ownsAddressErr    error
@@ -462,12 +464,21 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 		return encodeOrError(c.listUnspent, c.listUnspentErr)
 	case methodFundRawTransaction:
 		b, _ := serializeMsgTx(wire.NewMsgTx(wire.TxVersion))
+		changePos := -1
+		if c.fundedChange {
+			changePos = 0 // the node puts change at a random position
+		}
 		resp := &struct {
 			Transaction string  `json:"hex"`
 			Fee         float64 `json:"fee"`
+			ChangePos   *int    `json:"changepos,omitempty"`
 		}{
 			Transaction: hex.EncodeToString(b),
 			Fee:         toBTC(c.txFee),
+			ChangePos:   &changePos,
+		}
+		if c.omitChangePos {
+			resp.ChangePos = nil
 		}
 		return json.Marshal(resp)
 	case methodGetWalletInfo:
@@ -4341,12 +4352,14 @@ func testEstimateSendTxFee(t *testing.T, segwit bool, walletType string) {
 	// This should return fee estimate for one output.
 	node.txFee = minEstFee
 
+	// With the fee taken from the whole balance there is no change, and the
+	// estimate shows what Withdraw takes off: a change output's fee more.
 	estimate, _, err := wallet.EstimateSendTxFee(sendAddr, unspentSats, optimalFeeRate, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if estimate != minEstFee {
-		t.Fatalf("expected estimate to be %v, got %v)", minEstFee, estimate)
+	if want := minEstFee + uint64(opSize)*optimalFeeRate; estimate != want {
+		t.Fatalf("expected estimate to be %v, got %v)", want, estimate)
 	}
 
 	// This should return fee estimate for two output.
@@ -4363,14 +4376,16 @@ func testEstimateSendTxFee(t *testing.T, segwit bool, walletType string) {
 	dust := 0.00000016
 	node.listUnspent[0].Amount += dust
 	// This should return fee estimate for one output with dust added to fee.
+	// (Litecoin Core's node does that; Bitcoin Core 24+ gives the dust to the
+	// recipient instead.)
 	minFeeWithDust := minEstFee + toSatoshi(dust)
 	node.txFee = minFeeWithDust
 	estimate, _, err = wallet.EstimateSendTxFee(sendAddr, unspentSats, optimalFeeRate, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if estimate != minFeeWithDust {
-		t.Fatalf("expected estimate to be %v, got %v)", minFeeWithDust, estimate)
+	if want := minFeeWithDust + uint64(opSize)*optimalFeeRate; estimate != want {
+		t.Fatalf("expected estimate to be %v, got %v)", want, estimate)
 	}
 
 	// Invalid address

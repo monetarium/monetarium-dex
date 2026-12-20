@@ -61,6 +61,12 @@ type TxFeeEstimator interface {
 	EstimateSendTxFee(tx *wire.MsgTx, feeRate uint64, subtract bool) (fee uint64, err error)
 }
 
+// changeFeeEstimator is a TxFeeEstimator that also says whether the send it
+// priced keeps a change output.
+type changeFeeEstimator interface {
+	estimateSendTxFee(tx *wire.MsgTx, feeRate uint64, subtract bool) (fee uint64, change bool, err error)
+}
+
 // walletTxChecker provide a fast wallet tx query when block info not needed.
 // This should be treated as an optimization method, where getWalletTransaction
 // may always be used in its place if it does not exists.
