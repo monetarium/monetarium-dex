@@ -8534,6 +8534,9 @@ func (c *Core) handleReconnect(host string) {
 				// Skip the epoch re-check: without the trades negotiated, a
 				// status the server reports could retire a matched order.
 				loginFailed = true
+				// The login before the drop no longer holds, so the next one
+				// must not be skipped.
+				dc.acct.unAuth()
 			}
 		} else {
 			c.log.Infof("Connection to %v established, but you still need to login.", host)
