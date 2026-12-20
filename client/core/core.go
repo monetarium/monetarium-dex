@@ -5406,6 +5406,20 @@ func (c *Core) feeSuggestion(dc *dexConnection, assetID uint32) (feeSuggestion u
 // is true, fees are subtracted from the value else fees are taken from the
 // exchange wallet.
 func (c *Core) Send(pw []byte, assetID uint32, value uint64, address string, subtract bool) (asset.Coin, error) {
+	return c.send(pw, assetID, value, address, subtract, func() uint64 { return c.feeSuggestionAny(assetID) })
+}
+
+// SendAtFeeRate is Send at the fee rate EstimateSendTxFeeAndRate returned, so
+// the send pays the rate its estimate used even if the fee source has moved
+// since. The wallet applies its limits and fallback to the rate as it did for
+// the estimate. Wallets that take no fee rate (ETH, ZEC) ignore it.
+func (c *Core) SendAtFeeRate(pw []byte, assetID uint32, value uint64, address string, subtract bool, feeRate uint64) (asset.Coin, error) {
+	return c.send(pw, assetID, value, address, subtract, func() uint64 { return feeRate })
+}
+
+// send is Send with the fee rate from feeRate, called once the wallet is
+// connected.
+func (c *Core) send(pw []byte, assetID uint32, value uint64, address string, subtract bool, feeRate func() uint64) (asset.Coin, error) {
 	var crypter encrypt.Crypter
 	// Empty password can be provided if wallet is already unlocked. Webserver
 	// and RPCServer should not allow empty password, but this is used for
@@ -5436,7 +5450,7 @@ func (c *Core) Send(pw []byte, assetID uint32, value uint64, address string, sub
 	}
 
 	var coin asset.Coin
-	feeSuggestion := c.feeSuggestionAny(assetID)
+	feeSuggestion := feeRate()
 	if !subtract {
 		coin, err = wallet.Wallet.Send(address, value, feeSuggestion)
 	} else {
@@ -5572,28 +5586,39 @@ func (c *Core) ApproveTokenFee(assetID uint32, version uint32, approval bool) (u
 // EstimateSendTxFee returns an estimate of the tx fee needed to send or
 // withdraw the specified amount.
 func (c *Core) EstimateSendTxFee(address string, assetID uint32, amount uint64, subtract, maxWithdraw bool) (fee uint64, isValidAddress bool, err error) {
+	fee, _, isValidAddress, err = c.EstimateSendTxFeeAndRate(address, assetID, amount, subtract, maxWithdraw)
+	return fee, isValidAddress, err
+}
+
+// EstimateSendTxFeeAndRate is EstimateSendTxFee that also returns the fee rate
+// it gave the wallet, for SendAtFeeRate. The rate can be 0 or at or above the
+// wallet's limit, where the wallet uses its fallback rate, so it is not for
+// display.
+func (c *Core) EstimateSendTxFeeAndRate(address string, assetID uint32, amount uint64, subtract, maxWithdraw bool) (fee, feeRate uint64, isValidAddress bool, err error) {
 	if amount == 0 {
-		return 0, false, fmt.Errorf("cannot check fee for zero %s", unbip(assetID))
+		return 0, 0, false, fmt.Errorf("cannot check fee for zero %s", unbip(assetID))
 	}
 
 	wallet, found := c.wallet(assetID)
 	if !found {
-		return 0, false, newError(missingWalletErr, "no wallet found for %s", unbip(assetID))
+		return 0, 0, false, newError(missingWalletErr, "no wallet found for %s", unbip(assetID))
 	}
 
 	if !wallet.traits.IsTxFeeEstimator() {
-		return 0, false, fmt.Errorf("wallet does not support fee estimation")
+		return 0, 0, false, fmt.Errorf("wallet does not support fee estimation")
 	}
 
 	if subtract && !wallet.traits.IsWithdrawer() {
-		return 0, false, fmt.Errorf("wallet does not support checking network fee for withdrawal")
+		return 0, 0, false, fmt.Errorf("wallet does not support checking network fee for withdrawal")
 	}
 	estimator, is := wallet.Wallet.(asset.TxFeeEstimator)
 	if !is {
-		return 0, false, fmt.Errorf("wallet does not support fee estimation")
+		return 0, 0, false, fmt.Errorf("wallet does not support fee estimation")
 	}
 
-	return estimator.EstimateSendTxFee(address, amount, c.feeSuggestionAny(assetID), subtract, maxWithdraw)
+	feeRate = c.feeSuggestionAny(assetID)
+	fee, isValidAddress, err = estimator.EstimateSendTxFee(address, amount, feeRate, subtract, maxWithdraw)
+	return fee, feeRate, isValidAddress, err
 }
 
 // SingleLotFees returns the estimated swap, refund, and redeem fees for a single lot

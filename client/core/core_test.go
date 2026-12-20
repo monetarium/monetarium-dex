@@ -721,9 +721,10 @@ type TXCWallet struct {
 	confirmRedemptionErr    error
 	confirmRedemptionCalled bool
 
-	estFee    uint64
-	estFeeErr error
-	validAddr bool
+	estFee     uint64
+	estFeeErr  error
+	estFeeRate uint64
+	validAddr  bool
 
 	returnedAddr      string
 	returnedContracts [][]byte
@@ -954,6 +955,7 @@ func (w *TXCWallet) ValidateAddress(address string) bool {
 }
 
 func (w *TXCWallet) EstimateSendTxFee(address string, value, feeRate uint64, subtract, maxWithdraw bool) (fee uint64, isValidAddress bool, err error) {
+	w.estFeeRate = feeRate
 	return w.estFee, true, w.estFeeErr
 }
 
