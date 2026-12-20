@@ -1586,7 +1586,7 @@ func (dcr *ExchangeWallet) estimateSwap(lots, lotSize, feeSuggestion, maxFeeRate
 		}
 		// Like the fund() method, try with some utxos taken out of the mix for
 		// reserves, as precise in value as possible.
-		kept := leastOverFund(reserveEnough(reserves), utxos)
+		kept := keepForReserves(reserves, utxos)
 		utxos = utxoSetDiff(utxos, kept)
 		sum, _, inputsSize, _, _, _, err = tryFund(utxos, orderEnough(val, lots, bumpedMaxRate, false))
 		if err != nil { // no joy with the reduced set
@@ -2565,7 +2565,7 @@ func (dcr *ExchangeWallet) fundInternalWithUTXOs(utxos []*compositeUTXO, keep ui
 	// mitigate subsequent order funding failure due to reserves because we know
 	// this order will leave behind sufficient UTXOs without relying on change.
 	if keep > 0 {
-		kept := leastOverFund(reserveEnough(keep), utxos)
+		kept := keepForReserves(keep, utxos)
 		dcr.log.Debugf("Setting aside %v VAR in %d UTXOs to respect the %v VAR reserved amount",
 			toDCR(sumUTXOs(kept)), len(kept), toDCR(keep))
 		utxosPruned := utxoSetDiff(utxos, kept)
