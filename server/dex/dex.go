@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -240,6 +241,11 @@ func loadMarketConf(net dex.Network, src io.Reader) ([]*dex.MarketInfo, []*Asset
 
 		if mktConf.ParcelSize == 0 {
 			return nil, nil, fmt.Errorf("parcel size cannot be zero")
+		}
+		// Clients divide by the parcel's quantity and refuse a config where it is 0.
+		if hi, _ := bits.Mul64(mktConf.LotSize, uint64(mktConf.ParcelSize)); hi != 0 {
+			return nil, nil, fmt.Errorf("market (%s, %s): lot size %d times parcel size %d overflows",
+				mktConf.Base, mktConf.Quote, mktConf.LotSize, mktConf.ParcelSize)
 		}
 
 		mkt, err := dex.NewMarketInfoFromSymbols(baseConf.Symbol, quoteConf.Symbol,
