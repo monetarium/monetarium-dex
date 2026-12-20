@@ -694,6 +694,13 @@ func (w *spvWallet) Lock() error {
 
 // EstimateSendTxFee callers should provide at least one output value.
 func (w *spvWallet) EstimateSendTxFee(tx *wire.MsgTx, feeRate uint64, subtract bool) (fee uint64, err error) {
+	fee, _, err = w.estimateSendTxFee(tx, feeRate, subtract)
+	return fee, err
+}
+
+// estimateSendTxFee is EstimateSendTxFee that also says whether the send keeps
+// a change output.
+func (w *spvWallet) estimateSendTxFee(tx *wire.MsgTx, feeRate uint64, subtract bool) (fee uint64, change bool, err error) {
 	minTxSize := uint64(tx.SerializeSize())
 	var sendAmount uint64
 	for _, txOut := range tx.TxOut {
@@ -702,18 +709,18 @@ func (w *spvWallet) EstimateSendTxFee(tx *wire.MsgTx, feeRate uint64, subtract b
 
 	unspents, err := w.ListUnspent()
 	if err != nil {
-		return 0, fmt.Errorf("error listing unspent outputs: %w", err)
+		return 0, false, fmt.Errorf("error listing unspent outputs: %w", err)
 	}
 
 	utxos, _, _, err := ConvertUnspent(0, unspents, w.chainParams)
 	if err != nil {
-		return 0, fmt.Errorf("error converting unspent outputs: %w", err)
+		return 0, false, fmt.Errorf("error converting unspent outputs: %w", err)
 	}
 
 	enough := SendEnough(sendAmount, feeRate, subtract, minTxSize, true, false)
 	sum, _, inputsSize, _, _, _, _, err := TryFund(utxos, enough)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	txSize := minTxSize + inputsSize
@@ -740,9 +747,10 @@ func (w *spvWallet) EstimateSendTxFee(tx *wire.MsgTx, feeRate uint64, subtract b
 	} else {
 		// additional fee will be paid for non-dust change
 		finalFee = estFeeWithChange
+		change = true
 	}
 
-	return finalFee, nil
+	return finalFee, change, nil
 }
 
 // SwapConfirmations attempts to get the number of confirmations and the spend

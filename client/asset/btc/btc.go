@@ -5103,7 +5103,12 @@ func (btc *intermediaryWallet) EstimateSendTxFee(address string, sendAmount, fee
 	tx := wire.NewMsgTx(btc.txVersion())
 	tx.AddTxOut(wireOP)
 	feeRate = btc.feeRateWithFallback(feeRate)
-	fee, err = btc.txFeeEstimator.EstimateSendTxFee(tx, feeRate, subtract)
+	change := true // a wallet that does not say leaves its fee as it gave it
+	if est, ok := btc.txFeeEstimator.(changeFeeEstimator); ok {
+		fee, change, err = est.estimateSendTxFee(tx, feeRate, subtract)
+	} else {
+		fee, err = btc.txFeeEstimator.EstimateSendTxFee(tx, feeRate, subtract)
+	}
 	if err != nil {
 		return 0, false, err
 	}
@@ -5119,6 +5124,13 @@ func (btc *intermediaryWallet) EstimateSendTxFee(address string, sendAmount, fee
 			changeSize = dexbtc.P2WPKHOutputSize
 		}
 		withdrawFee := fee + changeSize*feeRate
+		// With no change, show the fee Withdraw takes off: it prices the
+		// destination and a change output as two change outputs. That is more
+		// than withdrawFee for a destination smaller than a change output.
+		if withdrawSize, size := uint64(dexbtc.MinimumTxOverhead)+2*changeSize, uint64(tx.SerializeSize()); !change && withdrawSize > size {
+			fee += (withdrawSize - size) * feeRate
+			withdrawFee = max(withdrawFee, fee)
+		}
 		if withdrawFee >= sendAmount || btc.IsDust(wire.NewTxOut(int64(sendAmount-withdrawFee), pkScript), btc.dustRate) {
 			return 0, false, errors.New("output value is dust")
 		}
