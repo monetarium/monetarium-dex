@@ -2514,9 +2514,23 @@ func (btc *baseWallet) FundOrder(ord *asset.Order) (asset.Coins, []dex.Bytes, ui
 			// Force a split if funding failure may be due to reserves.
 			btc.log.Infof("Retrying order funding with a forced split transaction to help respect reserves.")
 			useSplit = true
-			coins, fundingCoins, spents, redeemScripts, inputsSize, sum, err = btc.cm.Fund(reserves, minConfs, true,
-				orderEnough(ord.Value, ord.MaxSwapCount, bumpedMaxRate, btc.initTxSizeBase, btc.initTxSize, btc.segwit, useSplit))
 			extraSplitOutput = reserves + btc.BondsFeeBuffer(ord.FeeSuggestion)
+			// That output holds the reserves, so keep nothing else back, but
+			// select coins that pay it and the split's fees too.
+			_, baggage := btc.splitBaggageFees(bumpedMaxRate, true)
+			splitCost := extraSplitOutput + baggage
+			enough := orderEnough(ord.Value, ord.MaxSwapCount, bumpedMaxRate, btc.initTxSizeBase, btc.initTxSize, btc.segwit, true)
+			var splitErr error
+			coins, fundingCoins, spents, redeemScripts, inputsSize, sum, splitErr = btc.cm.Fund(0, minConfs, true,
+				func(inputCount, inputsSize, sum uint64) (bool, uint64) {
+					ok, excess := enough(inputCount, inputsSize, sum)
+					return ok && excess >= splitCost, 0
+				})
+			if splitErr == nil {
+				err = nil
+			} else { // keep the first error: it tells whether the reserves were short
+				btc.log.Warnf("No funding for a split that keeps %s for bonds: %v", amount(extraSplitOutput), splitErr)
+			}
 		}
 		if err != nil {
 			return nil, nil, 0, fmt.Errorf("error funding swap value of %s: %w", amount(ord.Value), err)
