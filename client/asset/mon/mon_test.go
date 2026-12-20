@@ -201,6 +201,7 @@ type tRPCClient struct {
 	sentRawTxs      []*wire.MsgTx // every tx passed to sendrawtransaction
 	txOutRes        map[outPoint]*chainjson.GetTxOutResult
 	txOutErr        error
+	txOutFn         func(txHash *chainhash.Hash, vout uint32, tree int8) (*chainjson.GetTxOutResult, error)
 	bestBlockErr    error
 	mempoolErr      error
 	rawTxErr        error
@@ -376,6 +377,9 @@ func (c *tRPCClient) SendRawTransaction(_ context.Context, tx *wire.MsgTx, allow
 }
 
 func (c *tRPCClient) GetTxOut(_ context.Context, txHash *chainhash.Hash, vout uint32, tree int8, mempool bool) (*chainjson.GetTxOutResult, error) {
+	if c.txOutFn != nil {
+		return c.txOutFn(txHash, vout, tree)
+	}
 	return c.txOutRes[newOutPoint(txHash, vout)], c.txOutErr
 }
 

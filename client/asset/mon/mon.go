@@ -5125,10 +5125,39 @@ func (dcr *ExchangeWallet) sendCoins(coins asset.Coins, addr, addr2 stdaddr.Addr
 	}
 
 	tx, err := dcr.sendWithReturn(baseTx, feeRate, feeSource)
-	if err != nil {
+	if tx == nil {
 		return nil, 0, err
 	}
-	return tx, uint64(tx.TxOut[0].Value), err
+	if err != nil {
+		// The broadcast can return an error for a tx that is out, e.g. when a
+		// reply is lost, and the error would hide it. A wallet connected to a
+		// node removes a tx whose publish to the node failed, a lost reply
+		// included, so a tx it lacks is looked up at the node too: gettxout
+		// reads its mempool.
+		txHash := tx.TxHash()
+		holder := "wallet"
+		_, txErr := dcr.wallet.GetTransaction(dcr.ctx, &txHash)
+		if errors.Is(txErr, asset.CoinNotFoundError) {
+			holder = "node"
+			_, txErr = dcr.wallet.UnspentOutput(dcr.ctx, &txHash, 0, wire.TxTreeRegular)
+		}
+		if txErr != nil {
+			if !errors.Is(txErr, asset.CoinNotFoundError) {
+				dcr.log.Errorf("error checking if the %s has %s after a broadcast error: %v", holder, txHash, txErr)
+			}
+			return nil, 0, err
+		}
+		dcr.log.Errorf("error broadcasting %s, which the %s has: %v", txHash, holder, err)
+		if holder == "node" {
+			// Publish it again so the wallet records it again, its inputs spent:
+			// the node answers a tx it has as a duplicate, which the wallet
+			// takes as sent.
+			if _, err := dcr.wallet.SendRawTransaction(dcr.ctx, tx, false); err != nil {
+				dcr.log.Errorf("error handing %s, which the node has, back to the wallet: %v", txHash, err)
+			}
+		}
+	}
+	return tx, uint64(tx.TxOut[0].Value), nil
 }
 
 // sendAll sends the maximum sendable amount (total input amount minus fees) to
