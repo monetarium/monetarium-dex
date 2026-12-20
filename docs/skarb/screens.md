@@ -516,9 +516,9 @@ shows.
 | Step 5 | One install at a time, a lost DEX database, after a restore, a bond not yet stored by the server or one with less than ~30 days left until its refund date when trading is turned on, keep the computer on, the first BTC and LTC sync | Turn-on dialog, before the confirm |
 | Step 5 | The login stage; a failed login or wallet unlock, with its error, a retry and continuing without trading; the line that swaps and bond refunds wait until trading starts | Start screen, in place of the wallet pages ([`ui/page/start_page.go:254-259`][skarb:ui/page/start_page.go:254-259]) |
 | Step 5 | Removing the startup passphrase is refused while core is initialized | App settings' startup passphrase switch |
-| Step 5 | A spending passphrase change asks for the startup passphrase | The wallet's change spending passphrase dialog ([`ui/page/wallet/wallet_settings_page.go:440`][skarb:ui/page/wallet/wallet_settings_page.go:440]) |
+| Step 5 | The trading wallet's spending passphrase change asks for the startup passphrase | The wallet's change spending passphrase dialog ([`ui/page/wallet/wallet_settings_page.go:440`][skarb:ui/page/wallet/wallet_settings_page.go:440]) |
 | Step 5 | A send refused because an order locked a picked coin | Send confirm dialog ([`ui/page/send/send_confirm_modal.go:100`][skarb:ui/page/send/send_confirm_modal.go:100]) |
-| Step 5 | A send from the trading account whose amount and fee together exceed core's available VAR is refused, naming the available amount; with renewal on, VAR the configured bond asset and no bond reserve reported yet, any send from it is refused, naming that; while core has no server config, any VAR send from it is refused, naming the cause | Send confirm dialog |
+| Step 5 | While core runs, with a VARDEX account that is not disabled, a VAR send from the trading account is refused, naming the cause, while core has no server config, and then, with renewal on and VAR the configured bond asset, while core has set no bond reserve; past those, a VAR send from it whose amount and fee together exceed core's available VAR is refused, naming the available amount | Send confirm dialog |
 | Step 5 | A ticket purchase from the trading account is refused | Manual purchase dialog ([`ui/page/staking/manual_purchase_modal.go:69`][skarb:ui/page/staking/manual_purchase_modal.go:69]); the ticket buyer's account choice ([`ui/page/staking/stake_modal.go:197`][skarb:ui/page/staking/stake_modal.go:197]) |
 | Step 5 | Delete, reset and switch: the refusal with each blocker's way out; the wait line during turn-on (delete, reset and switch); the trading-data line and the dust line | Remove wallet dialog; the Trading section's reset and switch (step 1) |
 | Step 5 | Bond renewal off and what follows | Bond (step 2) |
@@ -532,9 +532,10 @@ shows.
 Passphrase prompts: the spending and startup passphrases at turn-on (step 1), the startup passphrase
 at start (plan.md step 5) and for the reset the turn-on refusal offers, which logs in first (step
 1); the startup passphrase for an order (step 6), a BTC or LTC send (step 3), a first bond,
-disabling and enabling the account (step 2), and a spending passphrase change (plan.md step 5); the
-spending passphrase for Skarb's own sends from the trading account, as today. Turning renewal on or
-off and the extra bond take none. The startup passphrase's field is labelled "Startup Password".
+disabling and enabling the account (step 2), and the trading wallet's spending passphrase change
+(plan.md step 5); the spending passphrase for Skarb's own sends from the trading account, as today.
+Turning renewal on or off and the extra bond take none. The startup passphrase's field is labelled
+"Startup Password".
 
 ## Placed, or dropped with a reason
 

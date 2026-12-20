@@ -286,8 +286,8 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   account until it is published or fails, Skarb locks its inputs, so a DEX funding call in
   between cannot select them. At that build Skarb also checks the coins the user picked, and
   refuses the send if any is locked.
-- **A send's amount.** While trading is on, a send from the trading account is refused unless core's
-  available VAR covers its amount and fee together (`AssetBalance`, DEX
+- **A send's amount.** While trading is on, a VAR send from the trading account is refused unless
+  core's available VAR covers its amount and fee together (`AssetBalance`, DEX
   [`client/core/core.go:7173`][dex:client/core/core.go:7173]), which leaves out what the VAR driver
   holds back for the next bond
   ([`client/asset/mon/mon.go:1245-1261`][dex:client/asset/mon/mon.go:1245-1261]). A larger send is
@@ -296,15 +296,16 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   at tier 0 once its bond expires. Core sets that reserve only once it holds the server's bond
   config ([`client/core/bond.go:193-197`][dex:client/core/bond.go:193-197]), and on its next bond
   pass (every 20 s), so with renewal on and VAR the account's configured bond asset
-  (`Exchange.Auth.BondAssetID`), until core's VAR balance reports a bond reserve (`BondReserves`), a
-  send from the trading account is refused, naming that. While core has no server config (since
-  Skarb started the server has been out of reach, or core refused its config), `Exchange.Auth` is
-  empty ([`client/core/core.go:479-489`][dex:client/core/core.go:479-489]), so Skarb cannot tell
-  whether a reserve is needed: a VAR send from the trading account is then refused whatever renewal
-  is, naming the cause, until core has the server's config or the VARDEX account is disabled. Core's
-  reserve pass also stops, where it means to skip, at the first wallet that can bond but is no bond
-  asset ([`:226-229`][dex:client/core/bond.go:226-229]), so VAR's reserve can go unset; the first
-  fix here makes it skip that wallet.
+  (`Exchange.Auth.BondAssetID`), until core's VAR balance reports a bond reserve (`BondReserves` or
+  `ReservesDeficit`), and unless the VARDEX account is disabled, a VAR send from the trading account
+  is refused, naming that. While core has no server config (since Skarb started the server has been
+  out of reach, or core refused its config), `Exchange.Auth` is empty
+  ([`client/core/core.go:479-489`][dex:client/core/core.go:479-489]), so Skarb cannot tell whether a
+  reserve is needed: a VAR send from the trading account is then refused whatever renewal is, naming
+  the cause, until core has the server's config or the VARDEX account is disabled. Core's reserve
+  pass also stops, where it means to skip, at the first wallet that can bond but is no bond asset
+  ([`:226-229`][dex:client/core/bond.go:226-229]), so VAR's reserve can go unset; the first fix here
+  makes it skip that wallet.
 - **No fiat rate sources.** Core turns on every rate source not stored as off and fetches from them
   at start (DEX [`client/core/core.go:1732-1748`][dex:client/core/core.go:1732-1748]), so the first
   turn-on would query them before Skarb could turn them off. The second fix here adds a core
@@ -444,7 +445,7 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   refund from the account each succeed. With VAR the configured bond asset and renewal on, a send of
   more than core's available VAR from the trading account is refused; a send of all of it, the fee
   taken from the amount, succeeds, and the next renewal posts its bond. With the server stopped
-  since Skarb started, a send from the trading account is refused, naming the cause; once core
+  since Skarb started, a VAR send from the trading account is refused, naming the cause; once core
   reaches the server and its VAR balance reports a bond reserve, the capped send succeeds.
 - **Item 15, passphrases.** Removing the startup passphrase while core is initialized is refused.
   After changing it, Skarb's next start logs in to the DEX with the new one. After changing the
