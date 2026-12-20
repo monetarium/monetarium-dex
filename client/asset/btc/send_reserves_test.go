@@ -134,6 +134,10 @@ func testSendAllAboveReserves(t *testing.T, segwit bool, walletType string) {
 			{"send", w.Send, maxSend},
 		} {
 			name := fmt.Sprintf("excess %d: %s of all available", tt.excess, s.name)
+			// The estimate prices the same pick, retry included.
+			if fee, _, err := w.EstimateSendTxFee(w.addr.String(), s.max, feeRate, s.name == "withdraw", false); s.name == "withdraw" && (err != nil || fee != fees(uint64(tt.inputs))) {
+				t.Fatalf("%s: estimate %d, error %v, want %d", name, fee, err, fees(uint64(tt.inputs)))
+			}
 			w.node.sentRawTx = nil
 			if _, err := s.send(w.addr.String(), s.max+1, feeRate); !errors.Is(err, asset.ErrInsufficientBalance) || w.node.sentRawTx != nil {
 				t.Fatalf("%s and one more: sent %v, error %v", name, w.node.sentRawTx != nil, err)
