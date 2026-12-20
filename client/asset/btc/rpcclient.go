@@ -884,16 +884,9 @@ func (wc *rpcClient) Locked() bool {
 // EstimateSendTxFee returns the fee required to send tx using the provided
 // feeRate.
 func (wc *rpcClient) EstimateSendTxFee(tx *wire.MsgTx, feeRate uint64, subtract bool) (txfee uint64, err error) {
-	txfee, _, err = wc.estimateSendTxFee(tx, feeRate, subtract)
-	return txfee, err
-}
-
-// estimateSendTxFee is EstimateSendTxFee that also says whether the node's
-// funded transaction keeps a change output.
-func (wc *rpcClient) estimateSendTxFee(tx *wire.MsgTx, feeRate uint64, subtract bool) (txfee uint64, change bool, err error) {
 	txBytes, err := wc.serializeTx(tx)
 	if err != nil {
-		return 0, false, fmt.Errorf("tx serialization error: %w", err)
+		return 0, fmt.Errorf("tx serialization error: %w", err)
 	}
 	args := anylist{hex.EncodeToString(txBytes)}
 
@@ -915,9 +908,8 @@ func (wc *rpcClient) estimateSendTxFee(tx *wire.MsgTx, feeRate uint64, subtract 
 	args = append(args, options)
 
 	var res struct {
-		TxBytes   dex.Bytes `json:"hex"`
-		Fees      float64   `json:"fee"`
-		ChangePos int       `json:"changepos"`
+		TxBytes dex.Bytes `json:"hex"`
+		Fees    float64   `json:"fee"`
 	}
 	err = wc.call(methodFundRawTransaction, args, &res)
 	if err != nil {
@@ -933,17 +925,15 @@ func (wc *rpcClient) estimateSendTxFee(tx *wire.MsgTx, feeRate uint64, subtract 
 			// args: "(dummy)" minconf includeWatchonly inZat
 			// Using default inZat = false for compatibility with ZCL.
 			if err := wc.call(methodGetBalance, anylist{"", 0, false}, &bal); err != nil {
-				return 0, false, err
+				return 0, err
 			}
 			if subtract && sendAmount <= toSatoshi(bal) {
-				return 0, false, errors.New("wallet does not support options")
+				return 0, errors.New("wallet does not support options")
 			}
 		}
-		return 0, false, fmt.Errorf("error calculating transaction fee: %w", err)
+		return 0, fmt.Errorf("error calculating transaction fee: %w", err)
 	}
-	// changepos is -1 with no change; a node without it reads as change, so
-	// its estimate stays as it was.
-	return toSatoshi(res.Fees), res.ChangePos >= 0, nil
+	return toSatoshi(res.Fees), nil
 }
 
 // GetWalletInfo gets the getwalletinfo RPC result.
