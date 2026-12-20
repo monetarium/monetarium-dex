@@ -4,8 +4,11 @@
 package btc
 
 import (
+	"bytes"
+	"cmp"
 	"math"
 	"math/rand"
+	"slices"
 	"sort"
 	"time"
 
@@ -88,12 +91,12 @@ func SumUTXOs(set []*CompositeUTXO) (tot uint64) {
 // involves two passes over the UTXOs. The first pass randomly selects
 // each UTXO with 50% probability. Then, the second pass selects any
 // unused UTXOs until the total value is enough.
-func subsetWithLeastOverFund(enough EnoughFunc, maxFund uint64, utxos []*CompositeUTXO) []*CompositeUTXO {
+func subsetWithLeastOverFund(enough EnoughFunc, maxFund uint64, utxos []*CompositeUTXO, seed int64) []*CompositeUTXO {
 	best := uint64(1 << 62)
 	var bestIncluded []bool
 	bestNumIncluded := 0
 
-	rnd := rand.New(rand.NewSource(time.Now().Unix()))
+	rnd := rand.New(rand.NewSource(seed))
 
 	shuffledUTXOs := make([]*CompositeUTXO, len(utxos))
 	copy(shuffledUTXOs, utxos)
@@ -184,6 +187,25 @@ func leastOverFund(enough EnoughFunc, utxos []*CompositeUTXO) []*CompositeUTXO {
 // maxFund parameter. The total value of the returned UTXOs will not exceed
 // maxFund.
 func leastOverFundWithLimit(enough EnoughFunc, maxFund uint64, utxos []*CompositeUTXO) []*CompositeUTXO {
+	return leastOverFundSeeded(enough, maxFund, utxos, time.Now().Unix())
+}
+
+// keepForReserves picks the coins kept for bond reserves of keep, sorted by
+// amount and outpoint and searched with a fixed seed: the same coins give the
+// same set however the wallet lists them, so a fee estimate and the send or
+// order that follows keep the same coins. The search for an order's own coins
+// keeps the clock seed, so a try that misses can find coins on a later one.
+func keepForReserves(keep uint64, utxos []*CompositeUTXO) []*CompositeUTXO {
+	sorted := slices.Clone(utxos)
+	slices.SortFunc(sorted, func(a, b *CompositeUTXO) int {
+		return cmp.Or(cmp.Compare(a.Amount, b.Amount), bytes.Compare(a.TxHash[:], b.TxHash[:]), cmp.Compare(a.Vout, b.Vout))
+	})
+	return leastOverFundSeeded(reserveEnough(keep), math.MaxUint64, sorted, 1)
+}
+
+// leastOverFundSeeded is leastOverFundWithLimit with the seed of its random
+// subset search.
+func leastOverFundSeeded(enough EnoughFunc, maxFund uint64, utxos []*CompositeUTXO, seed int64) []*CompositeUTXO {
 	// Remove the UTXOs that are larger than maxFund
 	var smallEnoughUTXOs []*CompositeUTXO
 	idx := sort.Search(len(utxos), func(i int) bool {
@@ -222,7 +244,7 @@ func leastOverFundWithLimit(enough EnoughFunc, maxFund uint64, utxos []*Composit
 			return nil
 		}
 	} else {
-		set = subsetWithLeastOverFund(enough, maxFund, small)
+		set = subsetWithLeastOverFund(enough, maxFund, small, seed)
 	}
 
 	// Return the small UTXO subset if it is less than the single big UTXO.

@@ -3,11 +3,13 @@ package btc
 import (
 	"math/rand"
 	"reflect"
+	"slices"
 	"sort"
 	"testing"
 	"time"
 
 	dexbtc "decred.org/dcrdex/dex/networks/btc"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 )
 
 func Test_leastOverFund(t *testing.T) {
@@ -222,5 +224,37 @@ func BenchmarkLeastOverFund(b *testing.B) {
 			return sum >= 10_000*1e8, 0
 		}
 		leastOverFund(enough, utxos)
+	}
+}
+
+// TestKeepForReservesRepeatable checks that the coins kept for the reserves,
+// where many sets keep them equally well, are the same when picked again in
+// another second and when the coins are listed in the reverse order: ten equal
+// coins, three of which reach the reserves, 120 ways.
+func TestKeepForReservesRepeatable(t *testing.T) {
+	utxos := make([]*CompositeUTXO, 10)
+	for i := range utxos {
+		utxos[i] = &CompositeUTXO{
+			UTxO:  &UTxO{TxHash: &chainhash.Hash{byte(i + 1)}, Amount: 1e7},
+			Input: &dexbtc.SpendInfo{},
+		}
+	}
+	pick := func() (hashes []chainhash.Hash) {
+		for _, u := range keepForReserves(3e7, utxos) {
+			hashes = append(hashes, *u.TxHash)
+		}
+		return hashes
+	}
+	first := pick()
+	if len(first) != 3 {
+		t.Fatalf("picked %d coins, want 3", len(first))
+	}
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+	if again := pick(); !reflect.DeepEqual(first, again) {
+		t.Fatalf("picked %v, then %v a second later", first, again)
+	}
+	slices.Reverse(utxos)
+	if reversed := pick(); !reflect.DeepEqual(first, reversed) {
+		t.Fatalf("picked %v, then %v from the reverse listing", first, reversed)
 	}
 }
