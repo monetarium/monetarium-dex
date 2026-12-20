@@ -10566,6 +10566,7 @@ func TestUpdateBondOptions(t *testing.T) {
 		after       acctState
 		expReserves uint64
 		addOtherDC  bool
+		otherTier   uint64 // the other exchange's target tier
 		wantErr     bool
 	}{
 		{
@@ -10639,9 +10640,56 @@ func TestUpdateBondOptions(t *testing.T) {
 				targetTier:   1,
 				maxBondedAmt: defaultMaxBondedAmt,
 			},
-			addOtherDC:  true,
-			after:       acctState{},
-			expReserves: bondFeeBuffer,
+			addOtherDC: true,
+			otherTier:  1,
+			after:      acctState{},
+			// The other exchange's tier 1 still needs its bond and the
+			// next, and its fee buffer.
+			expReserves: singlyBondedReserves,
+		},
+		{
+			// Renewal off there: no bond to reserve for, and no fee buffer.
+			name: "raise target tier with another exchange at tier 0",
+			bal:  singlyBondedReserves,
+			form: BondOptionsForm{
+				Host:        acct.host,
+				TargetTier:  &targetTier,
+				BondAssetID: &bondAsset.ID,
+			},
+			addOtherDC: true,
+			after: acctState{
+				targetTier:   1,
+				maxBondedAmt: defaultMaxBondedAmt,
+			},
+			expReserves: singlyBondedReserves,
+		},
+		{
+			name: "raise target tier with another exchange at tier 2, one short",
+			bal:  bondAsset.Amt*targetTier*2 + bondAsset.Amt*2*2 + 2*bondFeeBuffer - 1,
+			form: BondOptionsForm{
+				Host:        acct.host,
+				TargetTier:  &targetTier,
+				BondAssetID: &bondAsset.ID,
+			},
+			addOtherDC: true,
+			otherTier:  2,
+			wantErr:    true,
+		},
+		{
+			name: "raise target tier with another exchange at tier 2",
+			bal:  bondAsset.Amt*targetTier*2 + bondAsset.Amt*2*2 + 2*bondFeeBuffer,
+			form: BondOptionsForm{
+				Host:        acct.host,
+				TargetTier:  &targetTier,
+				BondAssetID: &bondAsset.ID,
+			},
+			addOtherDC: true,
+			otherTier:  2,
+			after: acctState{
+				targetTier:   1,
+				maxBondedAmt: defaultMaxBondedAmt,
+			},
+			expReserves: bondAsset.Amt*targetTier*2 + bondAsset.Amt*2*2 + 2*bondFeeBuffer,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -10656,7 +10704,7 @@ func TestUpdateBondOptions(t *testing.T) {
 				rig.core.conns[acct.host] = dc
 				defer delete(rig.core.conns, acct.host)
 				acct.bondAsset = bondAsset.ID
-				acct.targetTier = 1
+				acct.targetTier = tt.otherTier
 			}
 
 			if err := rig.core.UpdateBondOptions(&tt.form); err != nil {
