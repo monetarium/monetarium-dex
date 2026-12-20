@@ -1318,8 +1318,9 @@ func (c *Core) UpdateBondOptions(form *BondOptionsForm) error {
 			if otherDC.acct.host == dc.acct.host { // Only adding others
 				continue
 			}
-			assetID, _, _ := otherDC.bondOpts()
-			if assetID != bondAssetID {
+			// A tier 0 account renews no bond, as updateBondReserves counts it.
+			assetID, otherTier, _ := otherDC.bondOpts()
+			if assetID != bondAssetID || otherTier == 0 {
 				continue
 			}
 			bondAsset, _ := otherDC.bondAsset(assetID)
@@ -1327,10 +1328,10 @@ func (c *Core) UpdateBondOptions(form *BondOptionsForm) error {
 				continue
 			}
 			n++
-			tiers += targetTier
 			ba := BondAsset(*bondAsset)
 			otherDC.acct.authMtx.RLock()
-			nominalReserves += c.minBondReserves(dc, &ba)
+			tiers += otherDC.acct.targetTier
+			nominalReserves += c.minBondReserves(otherDC, &ba)
 			otherDC.acct.authMtx.RUnlock()
 		}
 
