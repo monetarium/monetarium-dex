@@ -8499,12 +8499,16 @@ func (c *Core) handleReconnect(host string) {
 	go dc.subPriceFeed()
 
 	// If this isn't a view-only connection, authenticate.
+	var loginFailed bool
 	if !dc.acct.isViewOnly() {
 		if !dc.acct.locked() /* && dc.acct.feePaid() */ {
 			err = c.authDEX(dc)
 			if err != nil {
 				c.log.Errorf("handleReconnect: Unable to authorize DEX at %s: %v", host, err)
-				return
+				// The books are public: resubscribe them below, or they stop.
+				// Skip the epoch re-check: without the trades negotiated, a
+				// status the server reports could retire a matched order.
+				loginFailed = true
 			}
 		} else {
 			c.log.Infof("Connection to %v established, but you still need to login.", host)
@@ -8517,7 +8521,7 @@ func (c *Core) handleReconnect(host string) {
 	// have missed the preimage request while disconnected.
 	epochOrders := make(map[string][]*trackedTrade)
 	for _, trade := range dc.trackedTrades() {
-		if trade.status() == order.OrderStatusEpoch {
+		if trade.status() == order.OrderStatusEpoch && !loginFailed {
 			epochOrders[trade.mktID] = append(epochOrders[trade.mktID], trade)
 		}
 	}
