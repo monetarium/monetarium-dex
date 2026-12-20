@@ -4744,11 +4744,12 @@ func (dcr *ExchangeWallet) Withdraw(address string, value, feeRate uint64) (asse
 		txType = asset.SelfSend
 	}
 
+	_, _, fees, _, _ := reduceMsgTx(msgTx)
 	dcr.addTxToHistory(&asset.WalletTransaction{
 		Type:      txType,
 		ID:        msgTx.CachedTxHash().String(),
 		Amount:    sentVal,
-		Fees:      value - sentVal,
+		Fees:      fees, // dust left over goes to the amount, so not value - sentVal
 		Recipient: &address,
 	}, msgTx.CachedTxHash(), true)
 
