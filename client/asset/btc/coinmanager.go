@@ -116,7 +116,7 @@ func (c *CoinManager) fundWithUTXOs(
 	}
 
 	if keep > 0 {
-		kept := leastOverFund(reserveEnough(keep), utxos)
+		kept := keepForReserves(keep, utxos)
 		c.log.Debugf("Setting aside %v BTC in %d UTXOs to respect the %v BTC reserved amount",
 			toBTC(SumUTXOs(kept)), len(kept), toBTC(keep))
 		utxosPruned := UTxOSetDiff(utxos, kept)

@@ -2351,7 +2351,7 @@ func (btc *baseWallet) estimateSwap(lots, lotSize, feeSuggestion, maxFeeRate uin
 		if trySplit {
 			return nil, false, 0, errors.New("balance too low to both fund order and maintain bond reserves")
 		}
-		kept := leastOverFund(reserveEnough(reserves), utxos)
+		kept := keepForReserves(reserves, utxos)
 		utxos := UTxOSetDiff(utxos, kept)
 		sum, _, inputsSize, _, _, _, _, err = TryFund(utxos, orderEnough(val, lots, bumpedMaxRate, btc.initTxSizeBase, btc.initTxSize, btc.segwit, false))
 		if err != nil {
