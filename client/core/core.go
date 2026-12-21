@@ -103,6 +103,9 @@ var (
 	// When waiting for a wallet to sync, a SyncStatus check will be performed
 	// every syncTickerPeriod. var instead of const for testing purposes.
 	syncTickerPeriod = 3 * time.Second
+	// A server config request that timed out is made again after
+	// configRetryDelay while the connection that made it stays up.
+	configRetryDelay = 10 * time.Second
 	// supportedAPIVers are the DEX server API versions this client is capable
 	// of communicating with.
 	//
@@ -8435,6 +8438,7 @@ func (c *Core) startDexConnection(acctInfo *db.AccountInfo, dc *dexConnection) e
 	}
 
 	// Request the market configuration.
+	connected := dc.lastConnectTime()
 	cfg, err := dc.refreshServerConfig() // handleReconnect must too
 	if err != nil {
 		// Sort out the bonds with current time to indicate refundable bonds.
@@ -8442,6 +8446,7 @@ func (c *Core) startDexConnection(acctInfo *db.AccountInfo, dc *dexConnection) e
 		if errors.Is(err, outdatedClientErr) {
 			sendOutdatedClientNotification(c, dc)
 		}
+		c.retryServerConfig(dc, connected, err)
 		return err // no dc.acct.dexPubKey
 	}
 	// handleConnectEvent sets dc.connected, even on first connect
@@ -8459,6 +8464,37 @@ func (c *Core) startDexConnection(acctInfo *db.AccountInfo, dc *dexConnection) e
 	return nil
 }
 
+// lastConnectTime is when the connection last came up.
+func (dc *dexConnection) lastConnectTime() time.Time {
+	dc.lastConnectMtx.RLock()
+	defer dc.lastConnectMtx.RUnlock()
+	return dc.lastConnect
+}
+
+// retryServerConfig runs handleReconnect after configRetryDelay if the config
+// request failed with a timeout and the connection that made it, up since
+// connected, is still the host's and still up: only a new connection would
+// otherwise ask again. A reconnect since asks for itself.
+func (c *Core) retryServerConfig(dc *dexConnection, connected time.Time, err error) {
+	if !errors.Is(err, errTimeout) {
+		return
+	}
+	time.AfterFunc(configRetryDelay, func() {
+		if c.ctx.Err() != nil || dc.acct.isDisabled() || dc.status() != comms.Connected {
+			return
+		}
+		reconnected := !dc.lastConnectTime().Equal(connected)
+		c.connMtx.RLock()
+		current := c.conns[dc.acct.host] == dc
+		c.connMtx.RUnlock()
+		if reconnected || !current {
+			return
+		}
+		c.log.Infof("Asking %s for its config again.", dc.acct.host)
+		c.handleReconnect(dc.acct.host)
+	})
+}
+
 // handleReconnect is called when a WsConn indicates that a lost connection has
 // been re-established.
 func (c *Core) handleReconnect(host string) {
@@ -8472,12 +8508,14 @@ func (c *Core) handleReconnect(host string) {
 
 	// The server's configuration may have changed, so retrieve the current
 	// server configuration.
+	connected := dc.lastConnectTime()
 	cfg, err := dc.refreshServerConfig()
 	if err != nil {
 		if errors.Is(err, outdatedClientErr) {
 			sendOutdatedClientNotification(c, dc)
 		}
 		c.log.Errorf("handleReconnect: Unable to apply new configuration for DEX at %s: %v", host, err)
+		c.retryServerConfig(dc, connected, err)
 		return
 	}
 	c.notify(newServerConfigUpdateNote(host))
