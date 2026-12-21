@@ -115,35 +115,22 @@ func (a *Archiver) LoadEpochStats(base, quote uint32, caches []*candles.Cache) e
 
 	// First. load stored candles from the candles table. Establish a start
 	// stamp for scanning epoch reports for partial candles.
-	var oldestNeeded uint64 = math.MaxUint64
-	sinceCaches := make(map[uint64]*candles.Cache, 0) // maps oldest end stamp
-	now := uint64(time.Now().UnixMilli())
 	for _, cache := range caches {
 		if err = a.loadCandles(base, quote, cache, candles.CacheSize); err != nil {
 			return fmt.Errorf("loadCandles: %w", err)
 		}
-
-		var since uint64
-		if len(cache.Candles) > 0 {
-			// If we have candles, set our since value to the next expected
-			// epoch stamp.
-			idx := cache.Last().EndStamp / cache.BinSize
-			since = (idx + 1) * cache.BinSize
-		} else {
-			since = now - (cache.BinSize * candles.CacheSize)
-			since = since - since%cache.BinSize // truncate to first end stamp of the epoch
-		}
-		if since < oldestNeeded {
-			oldestNeeded = since
-		}
-		sinceCaches[since] = cache
+	}
+	sinceCaches := epochCaches(caches, uint64(time.Now().UnixMilli()))
+	var oldestNeeded uint64 = math.MaxUint64
+	for _, sc := range sinceCaches {
+		oldestNeeded = min(oldestNeeded, sc.since)
 	}
 
 	tstart := time.Now()
 	defer func() { log.Debugf("select epoch candles in: %v", time.Since(tstart)) }()
 
 	stmt := fmt.Sprintf(internal.SelectEpochCandles, epochReportsTableName)
-	rows, err := a.db.QueryContext(ctx, stmt, oldestNeeded) // +1 because candles aren't stored until the end stamp is surpassed.
+	rows, err := a.db.QueryContext(ctx, stmt, oldestNeeded)
 	if err != nil {
 		return fmt.Errorf("SelectEpochCandles: %w", err)
 	}
@@ -166,14 +153,49 @@ func (a *Archiver) LoadEpochStats(base, quote uint32, caches []*candles.Cache) e
 			StartRate:   uint64(startRate),
 			EndRate:     uint64(endRate),
 		}
-		for since, cache := range sinceCaches {
-			if uint64(endStamp) > since {
-				cache.Add(candle)
-			}
-		}
+		addEpochCandle(sinceCaches, candle)
 	}
 
 	return rows.Err()
+}
+
+// sinceCache is a candle cache and the end stamp of the first epoch it does not
+// hold.
+type sinceCache struct {
+	since uint64
+	cache *candles.Cache
+}
+
+// epochCaches returns, for each cache holding its stored candles, the end stamp
+// of the first epoch it does not hold: the start of the bin after its last
+// candle, or with none, of the oldest bin it has room for before now.
+func epochCaches(caches []*candles.Cache, now uint64) []sinceCache {
+	scs := make([]sinceCache, 0, len(caches))
+	for _, cache := range caches {
+		var since uint64
+		if len(cache.Candles) > 0 {
+			// If we have candles, set our since value to the next expected
+			// epoch stamp.
+			idx := cache.Last().EndStamp / cache.BinSize
+			since = (idx + 1) * cache.BinSize
+		} else {
+			since = now - (cache.BinSize * candles.CacheSize)
+			since = since - since%cache.BinSize // truncate to first end stamp of the epoch
+		}
+		scs = append(scs, sinceCache{since, cache})
+	}
+	return scs
+}
+
+// addEpochCandle adds an epoch's candle to each cache that does not hold it.
+// Cache.Add bins an epoch by its end stamp, so the epoch that ends on a bin's
+// start is that bin's first.
+func addEpochCandle(sinceCaches []sinceCache, candle *candles.Candle) {
+	for _, sc := range sinceCaches {
+		if candle.EndStamp >= sc.since {
+			sc.cache.Add(candle)
+		}
+	}
 }
 
 // LastCandleEndStamp pulls the last stored candles end stamp for a market and
