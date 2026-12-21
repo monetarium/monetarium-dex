@@ -27,7 +27,7 @@ func TestSendReservesLargerOutput(t *testing.T) {
 	// A send of 0.1 VAR from a 0.6 VAR coin to a pubkey address: the overhead,
 	// one input at its largest signature, the 47-byte P2PK output and the
 	// change output.
-	change := uint64(6e7 - val - feeRate*(dexmon.MsgTxOverhead+dexmon.P2PKHInputSize+47+dexmon.P2PKHOutputSize))
+	change := 6e7 - val - feeRate*(dexmon.MsgTxOverhead+dexmon.P2PKHInputSize+47+dexmon.P2PKHOutputSize)
 	for _, reserves := range []uint64{change + 1, change} {
 		wallet, node, shutdown := tNewWallet()
 		node.changeAddr = tPKHAddr
