@@ -2351,7 +2351,7 @@ func (btc *baseWallet) estimateSwap(lots, lotSize, feeSuggestion, maxFeeRate uin
 		if trySplit {
 			return nil, false, 0, errors.New("balance too low to both fund order and maintain bond reserves")
 		}
-		kept := leastOverFund(reserveEnough(reserves), utxos)
+		kept := keepForReserves(reserves, utxos)
 		utxos := UTxOSetDiff(utxos, kept)
 		sum, _, inputsSize, _, _, _, _, err = TryFund(utxos, orderEnough(val, lots, bumpedMaxRate, btc.initTxSizeBase, btc.initTxSize, btc.segwit, false))
 		if err != nil {
@@ -2514,9 +2514,23 @@ func (btc *baseWallet) FundOrder(ord *asset.Order) (asset.Coins, []dex.Bytes, ui
 			// Force a split if funding failure may be due to reserves.
 			btc.log.Infof("Retrying order funding with a forced split transaction to help respect reserves.")
 			useSplit = true
-			coins, fundingCoins, spents, redeemScripts, inputsSize, sum, err = btc.cm.Fund(reserves, minConfs, true,
-				orderEnough(ord.Value, ord.MaxSwapCount, bumpedMaxRate, btc.initTxSizeBase, btc.initTxSize, btc.segwit, useSplit))
 			extraSplitOutput = reserves + btc.BondsFeeBuffer(ord.FeeSuggestion)
+			// That output holds the reserves, so keep nothing else back, but
+			// select coins that pay it and the split's fees too.
+			_, baggage := btc.splitBaggageFees(bumpedMaxRate, true)
+			splitCost := extraSplitOutput + baggage
+			enough := orderEnough(ord.Value, ord.MaxSwapCount, bumpedMaxRate, btc.initTxSizeBase, btc.initTxSize, btc.segwit, true)
+			var splitErr error
+			coins, fundingCoins, spents, redeemScripts, inputsSize, sum, splitErr = btc.cm.Fund(0, minConfs, true,
+				func(inputCount, inputsSize, sum uint64) (bool, uint64) {
+					ok, excess := enough(inputCount, inputsSize, sum)
+					return ok && excess >= splitCost, 0
+				})
+			if splitErr == nil {
+				err = nil
+			} else { // keep the first error: it tells whether the reserves were short
+				btc.log.Warnf("No funding for a split that keeps %s for bonds: %v", amount(extraSplitOutput), splitErr)
+			}
 		}
 		if err != nil {
 			return nil, nil, 0, fmt.Errorf("error funding swap value of %s: %w", amount(ord.Value), err)
@@ -4564,6 +4578,68 @@ func (btc *baseWallet) ValidateSecret(secret, secretHash []byte) bool {
 	return bytes.Equal(h[:], secretHash)
 }
 
+// fundSend picks the coins a send of val at feeRate to pkScript spends, keeping
+// the bond reserves, without locking them. baseSize is the size the send prices
+// besides its inputs: the destination and a change output, as two change
+// outputs.
+func (btc *baseWallet) fundSend(pkScript []byte, val, feeRate uint64, subtract bool) (coins asset.Coins, inputsSize, sum, baseSize uint64, err error) {
+	changeSize := uint64(dexbtc.P2PKHOutputSize)
+	if btc.segwit {
+		changeSize = dexbtc.P2WPKHOutputSize
+	}
+	baseSize = dexbtc.MinimumTxOverhead + 2*changeSize
+
+	sendEnough := SendEnough(val, feeRate, subtract, baseSize, btc.segwit, false)
+	sendChange := btc.sendChange(pkScript, feeRate)
+	// Only the change signTxAndAddChange makes counts toward the reserves.
+	enough := func(inputCount, inputsSize, sum uint64) (bool, uint64) {
+		if ok, _ := sendEnough(inputCount, inputsSize, sum); !ok {
+			return false, 0
+		}
+		toSend := val
+		if subtract {
+			toSend -= min(val, feeRate*(inputsSize+baseSize))
+		}
+		return true, sendChange(toSend, inputsSize, sum)
+	}
+	minConfs := uint32(0)
+	reserves := btc.bondReserves.Load()
+	coins, _, _, _, inputsSize, sum, err = btc.cm.Fund(reserves, minConfs, false, enough)
+	if errors.Is(err, asset.ErrInsufficientBalance) {
+		// The inputs picked may leave an excess too small for change, which
+		// would go to the fee and leave the wallet short of its bond reserves,
+		// though a send with change would not. Pick again, requiring change.
+		withChange := func(inputCount, inputsSize, sum uint64) (bool, uint64) {
+			ok, change := enough(inputCount, inputsSize, sum)
+			return ok && change > 0, change
+		}
+		if c, _, _, _, size, total, changeErr := btc.cm.Fund(reserves, minConfs, false, withChange); changeErr == nil {
+			coins, inputsSize, sum, err = c, size, total, nil
+		}
+	}
+	return coins, inputsSize, sum, baseSize, err
+}
+
+// sendChange returns the change signTxAndAddChange adds to a send to pkScript at
+// feeRate, from the value sent and its inputs' size and sum: 0 when the change
+// would be dust, which leaves all that is over toSend to the fee.
+func (btc *baseWallet) sendChange(pkScript []byte, feeRate uint64) func(toSend, inputsSize, sum uint64) uint64 {
+	changeSize, changeScript := uint64(dexbtc.P2PKHOutputSize), dummyP2PKHScript
+	if btc.segwit {
+		changeSize, changeScript = dexbtc.P2WPKHOutputSize, dummyP2WPKHScript
+	}
+	tx := wire.NewMsgTx(btc.txVersion())
+	tx.AddTxOut(wire.NewTxOut(0, pkScript))
+	noChangeSize := btc.calcTxSize(tx)
+	return func(toSend, inputsSize, sum uint64) uint64 {
+		fee := feeRate * (noChangeSize + inputsSize + changeSize)
+		if sum < toSend+fee || btc.IsDust(wire.NewTxOut(int64(sum-toSend-fee), changeScript), max(feeRate, btc.dustRate)) {
+			return 0
+		}
+		return sum - toSend - fee
+	}
+}
+
 // send the value to the address, with the given fee rate. If subtract is true,
 // the fees will be subtracted from the value. If false, the fees are in
 // addition to the value. feeRate is in units of sats/byte.
@@ -4582,36 +4658,7 @@ func (btc *baseWallet) send(address string, val uint64, feeRate uint64, subtract
 		return nil, 0, 0, fmt.Errorf("PayToAddrScript error: %w", err)
 	}
 
-	changeSize := dexbtc.P2PKHOutputSize
-	if btc.segwit {
-		changeSize = dexbtc.P2WPKHOutputSize
-	}
-	baseSize := dexbtc.MinimumTxOverhead + 2*changeSize
-
-	sendEnough := SendEnough(val, feeRate, subtract, uint64(baseSize), btc.segwit, true)
-	// Change that signTxAndAddChange drops does not count toward the reserves.
-	enough := func(inputCount, inputsSize, sum uint64) (bool, uint64) {
-		ok, change := sendEnough(inputCount, inputsSize, sum)
-		if change < btc.dustLimit || dexbtc.IsDustVal(uint64(changeSize), change, max(feeRate, btc.dustRate), btc.segwit) {
-			change = 0
-		}
-		return ok, change
-	}
-	minConfs := uint32(0)
-	reserves := btc.bondReserves.Load()
-	coins, _, _, _, inputsSize, _, err := btc.cm.Fund(reserves, minConfs, false, enough)
-	if errors.Is(err, asset.ErrInsufficientBalance) {
-		// The inputs picked may leave an excess too small for change, which
-		// would go to the fee and leave the wallet short of its bond reserves,
-		// though a send with change would not. Pick again, requiring change.
-		withChange := func(inputCount, inputsSize, sum uint64) (bool, uint64) {
-			ok, change := enough(inputCount, inputsSize, sum)
-			return ok && change > 0, change
-		}
-		if c, _, _, _, size, _, changeErr := btc.cm.Fund(reserves, minConfs, false, withChange); changeErr == nil {
-			coins, inputsSize, err = c, size, nil
-		}
-	}
+	coins, inputsSize, _, baseSize, err := btc.fundSend(pay2script, val, feeRate, subtract)
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("error funding transaction: %w", err)
 	}
@@ -4621,7 +4668,7 @@ func (btc *baseWallet) send(address string, val uint64, feeRate uint64, subtract
 		return nil, 0, 0, fmt.Errorf("error adding inputs to transaction: %w", err)
 	}
 
-	fees := feeRate * (inputsSize + uint64(baseSize))
+	fees := feeRate * (inputsSize + baseSize)
 	toSend := val
 	if subtract {
 		if fees >= val {
@@ -5100,30 +5147,29 @@ func (btc *intermediaryWallet) EstimateSendTxFee(address string, sendAmount, fee
 		return 0, false, errors.New("output value is dust")
 	}
 
-	tx := wire.NewMsgTx(btc.txVersion())
-	tx.AddTxOut(wireOP)
 	feeRate = btc.feeRateWithFallback(feeRate)
-	fee, err = btc.txFeeEstimator.EstimateSendTxFee(tx, feeRate, subtract)
+	// Price the coins the send spends, as the send does.
+	_, inputsSize, sum, baseSize, err := btc.fundSend(pkScript, sendAmount, feeRate, subtract)
 	if err != nil {
 		return 0, false, err
 	}
+	toSend := sendAmount
 	if subtract {
-		// Withdraw charges for a change output whether or not one comes out,
-		// so reserve its fee too. For a whole balance that is Withdraw's fee
-		// (an RPC wallet's node may size inputs a byte or two smaller);
-		// otherwise it is stricter by the change output's fee, plus any change
-		// the wallet would give up as fee. Nothing left is dust too: callers
-		// read this error as "too small to send".
-		changeSize := uint64(dexbtc.P2PKHOutputSize)
-		if btc.segwit {
-			changeSize = dexbtc.P2WPKHOutputSize
-		}
-		withdrawFee := fee + changeSize*feeRate
-		if withdrawFee >= sendAmount || btc.IsDust(wire.NewTxOut(int64(sendAmount-withdrawFee), pkScript), btc.dustRate) {
+		// Withdraw takes off the fee of its base size, whether or not change
+		// comes out. Nothing left is dust too: callers read this error as "too
+		// small to send".
+		fee = feeRate * (inputsSize + baseSize)
+		if fee >= sendAmount || btc.IsDust(wire.NewTxOut(int64(sendAmount-fee), pkScript), btc.dustRate) {
 			return 0, false, errors.New("output value is dust")
 		}
+		toSend = sendAmount - fee
 	}
-	return fee, isValidAddress, nil
+	// Without change, all that is left goes to the fee.
+	change := btc.sendChange(pkScript, feeRate)(toSend, inputsSize, sum)
+	if subtract && change > 0 {
+		return fee, isValidAddress, nil
+	}
+	return sum - toSend - change, isValidAddress, nil
 }
 
 // StandardSendFees returns the fees for a simple send tx with one input and two

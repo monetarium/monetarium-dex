@@ -5,6 +5,7 @@ package mon
 import (
 	"math/rand"
 	"reflect"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -306,5 +307,38 @@ func Test_utxoSetDiff(t *testing.T) {
 				t.Errorf("utxoSetDiff() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestKeepForReservesRepeatable checks that the coins kept for the reserves,
+// where many sets keep them equally well, are the same when picked again in
+// another second and when the coins are listed in the reverse order: ten equal
+// coins, three of which reach the reserves, 120 ways.
+func TestKeepForReservesRepeatable(t *testing.T) {
+	utxos := make([]*compositeUTXO, 10)
+	for i := range utxos {
+		utxos[i] = &compositeUTXO{
+			rpc:   &walletjson.ListUnspentResult{TxID: string(rune('a' + i)), Amount: toCoinStr(0.1)},
+			value: 1e7,
+			input: &dexmon.SpendInfo{},
+		}
+	}
+	pick := func() (txids []string) {
+		for _, u := range keepForReserves(3e7, utxos) {
+			txids = append(txids, u.rpc.TxID)
+		}
+		return txids
+	}
+	first := pick()
+	if len(first) != 3 {
+		t.Fatalf("picked %d coins, want 3", len(first))
+	}
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+	if again := pick(); !reflect.DeepEqual(first, again) {
+		t.Fatalf("picked %v, then %v a second later", first, again)
+	}
+	slices.Reverse(utxos)
+	if reversed := pick(); !reflect.DeepEqual(first, reversed) {
+		t.Fatalf("picked %v, then %v from the reverse listing", first, reversed)
 	}
 }

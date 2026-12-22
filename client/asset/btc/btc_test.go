@@ -4180,15 +4180,7 @@ func testSendFeeFloor(t *testing.T, segwit bool, walletType string) {
 				Spendable:     true,
 			}}
 			to := btcAddr(segwit && !tt.legacy).String()
-			recipientSize := uint64(dexbtc.P2PKHOutputSize)
-			if segwit && !tt.legacy {
-				recipientSize = dexbtc.P2WPKHOutputSize
-			}
-			node.txFee = (dexbtc.MinimumTxOverhead + recipientSize + inputSize) * feeRate
-
-			// The estimate prices a P2PKH recipient 3 bytes above the segwit
-			// output send charges for, so there it refuses the smallest output.
-			estOK := tt.expSent != 0 && !(tt.legacy && segwit)
+			estOK := tt.expSent != 0
 			_, _, err := wallet.EstimateSendTxFee(to, tt.val, feeRate, tt.subtract, false)
 			if estOK && err != nil {
 				t.Fatalf("%s: estimate refused: %v", name, err)
@@ -4250,9 +4242,8 @@ func testSendFeeFloor(t *testing.T, segwit bool, walletType string) {
 		})
 	}
 	smallSum := uint64(nSmall * smallVal)
-	node.txFee = (dexbtc.MinimumTxOverhead + outSize + nSmall*inputSize) * feeRate
-	if node.txFee <= smallSum {
-		t.Fatalf("fee %d does not exceed the balance %d", node.txFee, smallSum)
+	if fee := (dexbtc.MinimumTxOverhead + outSize + nSmall*inputSize) * feeRate; fee <= smallSum {
+		t.Fatalf("fee %d does not exceed the balance %d", fee, smallSum)
 	}
 	if _, _, err := wallet.EstimateSendTxFee(addr.String(), smallSum, feeRate, true, false); err == nil || err.Error() != "output value is dust" {
 		t.Fatalf("small inputs: estimate error %v, expected the dust error", err)
@@ -4266,7 +4257,6 @@ func testSendFeeFloor(t *testing.T, segwit bool, walletType string) {
 	const dustLimit = 1_000_000
 	wallet.dustLimit = dustLimit
 	defer func() { wallet.dustLimit = 0 }()
-	node.txFee = (dexbtc.MinimumTxOverhead + outSize + inputSize) * feeRate
 	for _, subtract := range []bool{false, true} {
 		for _, out := range []uint64{dustLimit - 1, dustLimit} {
 			val, balance := out, uint64(100e8)
@@ -4338,20 +4328,18 @@ func testEstimateSendTxFee(t *testing.T, segwit bool, walletType string) {
 	txSize := bSize + tx.SerializeSize()
 	minEstFee := optimalFeeRate * uint64(txSize)
 
-	// This should return fee estimate for one output.
-	node.txFee = minEstFee
-
+	// With the fee taken from the whole balance there is no change, and the
+	// estimate shows what Withdraw takes off: a change output's fee more.
 	estimate, _, err := wallet.EstimateSendTxFee(sendAddr, unspentSats, optimalFeeRate, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if estimate != minEstFee {
-		t.Fatalf("expected estimate to be %v, got %v)", minEstFee, estimate)
+	if want := minEstFee + uint64(opSize)*optimalFeeRate; estimate != want {
+		t.Fatalf("expected estimate to be %v, got %v)", want, estimate)
 	}
 
 	// This should return fee estimate for two output.
 	minEstFeeWithEstChangeFee := uint64(txSize+opSize) * optimalFeeRate
-	node.txFee = minEstFeeWithEstChangeFee
 	estimate, _, err = wallet.EstimateSendTxFee(sendAddr, unspentSats/2, optimalFeeRate, false, false)
 	if err != nil {
 		t.Fatal(err)
@@ -4364,13 +4352,12 @@ func testEstimateSendTxFee(t *testing.T, segwit bool, walletType string) {
 	node.listUnspent[0].Amount += dust
 	// This should return fee estimate for one output with dust added to fee.
 	minFeeWithDust := minEstFee + toSatoshi(dust)
-	node.txFee = minFeeWithDust
 	estimate, _, err = wallet.EstimateSendTxFee(sendAddr, unspentSats, optimalFeeRate, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if estimate != minFeeWithDust {
-		t.Fatalf("expected estimate to be %v, got %v)", minFeeWithDust, estimate)
+	if want := minFeeWithDust + uint64(opSize)*optimalFeeRate; estimate != want {
+		t.Fatalf("expected estimate to be %v, got %v)", want, estimate)
 	}
 
 	// Invalid address
@@ -6455,13 +6442,12 @@ func TestChangeDustRate(t *testing.T) {
 	}
 }
 
-// TestSPVEstimateChangeDustRate checks that the SPV fee estimate drops change
-// below the clone's dust rule as a send does, so at 5 sat/vB change of 2000 is
+// TestSPVEstimateChangeDustRate checks that an SPV wallet's fee estimate drops
+// change below the clone's dust rule as a send does, so at 5 sat/vB change of 2000 is
 // kept under Bitcoin's rule and paid as fee under Litecoin's.
 func TestSPVEstimateChangeDustRate(t *testing.T) {
 	wallet, node, shutdown := tNewWallet(true, walletTypeSPV)
 	defer shutdown()
-	spvw := wallet.node.(*spvWallet)
 	addr := btcAddr(true)
 	pkScript, _ := txscript.PayToAddrScript(addr)
 	const sendAmt, feeRate, change = 500_000, 5, 2000
@@ -6508,7 +6494,7 @@ func TestSPVEstimateChangeDustRate(t *testing.T) {
 		{dustRate: 1, keepChange: true},
 		{dustRate: 10, keepChange: false},
 	} {
-		spvw.dustRate = tt.dustRate
+		wallet.dustRate = tt.dustRate // the send's rule, which the estimate now runs
 		fee, _, err := wallet.EstimateSendTxFee(addr.String(), sendAmt, feeRate, false, false)
 		if err != nil {
 			t.Fatal(err)

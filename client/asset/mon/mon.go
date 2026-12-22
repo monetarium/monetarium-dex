@@ -1586,7 +1586,7 @@ func (dcr *ExchangeWallet) estimateSwap(lots, lotSize, feeSuggestion, maxFeeRate
 		}
 		// Like the fund() method, try with some utxos taken out of the mix for
 		// reserves, as precise in value as possible.
-		kept := leastOverFund(reserveEnough(reserves), utxos)
+		kept := keepForReserves(reserves, utxos)
 		utxos = utxoSetDiff(utxos, kept)
 		sum, _, inputsSize, _, _, _, err = tryFund(utxos, orderEnough(val, lots, bumpedMaxRate, false))
 		if err != nil { // no joy with the reduced set
@@ -2565,7 +2565,7 @@ func (dcr *ExchangeWallet) fundInternalWithUTXOs(utxos []*compositeUTXO, keep ui
 	// mitigate subsequent order funding failure due to reserves because we know
 	// this order will leave behind sufficient UTXOs without relying on change.
 	if keep > 0 {
-		kept := leastOverFund(reserveEnough(keep), utxos)
+		kept := keepForReserves(keep, utxos)
 		dcr.log.Debugf("Setting aside %v VAR in %d UTXOs to respect the %v VAR reserved amount",
 			toDCR(sumUTXOs(kept)), len(kept), toDCR(keep))
 		utxosPruned := utxoSetDiff(utxos, kept)
@@ -4744,11 +4744,12 @@ func (dcr *ExchangeWallet) Withdraw(address string, value, feeRate uint64) (asse
 		txType = asset.SelfSend
 	}
 
+	_, _, fees, _, _ := reduceMsgTx(msgTx)
 	dcr.addTxToHistory(&asset.WalletTransaction{
 		Type:      txType,
 		ID:        msgTx.CachedTxHash().String(),
 		Amount:    sentVal,
-		Fees:      value - sentVal,
+		Fees:      fees, // dust left over goes to the amount, so not value - sentVal
 		Recipient: &address,
 	}, msgTx.CachedTxHash(), true)
 
@@ -5063,8 +5064,12 @@ func (dcr *ExchangeWallet) withdraw(addr stdaddr.Address, val, feeRate uint64) (
 // in addition to the sent amount, and the output will be the zeroth output.
 // TODO: Just use the sendtoaddress rpc since dcrwallet respects locked utxos!
 func (dcr *ExchangeWallet) sendToAddress(addr stdaddr.Address, amt, feeRate uint64) (*wire.MsgTx, uint64, uint64, error) {
-	baseSize := uint32(dexmon.MsgTxOverhead + dexmon.P2PKHOutputSize*2) // may be extra if change gets omitted (see signTxAndAddChange)
-	reportChange := dcr.wallet.Accounts().UnmixedAccount == ""          // otherwise change goes to unmixed account
+	// The destination's own output and a change output, which may be omitted
+	// (see signTxAndAddChange). The fee on top is priced by the outputs the
+	// tx has, so the excess is at most the change it makes.
+	payScriptVer, payScript := addr.PaymentScript()
+	baseSize := uint32(dexmon.MsgTxOverhead + newTxOut(int64(amt), payScriptVer, payScript).SerializeSize() + dexmon.P2PKHOutputSize)
+	reportChange := dcr.wallet.Accounts().UnmixedAccount == "" // otherwise change goes to unmixed account
 	enough := sendEnough(amt, feeRate, false, baseSize, reportChange)
 	reserves := dcr.bondReserves.Load()
 	coins, _, _, _, err := dcr.fund(reserves, enough)
@@ -5124,10 +5129,39 @@ func (dcr *ExchangeWallet) sendCoins(coins asset.Coins, addr, addr2 stdaddr.Addr
 	}
 
 	tx, err := dcr.sendWithReturn(baseTx, feeRate, feeSource)
-	if err != nil {
+	if tx == nil {
 		return nil, 0, err
 	}
-	return tx, uint64(tx.TxOut[0].Value), err
+	if err != nil {
+		// The broadcast can return an error for a tx that is out, e.g. when a
+		// reply is lost, and the error would hide it. A wallet connected to a
+		// node removes a tx whose publish to the node failed, a lost reply
+		// included, so a tx it lacks is looked up at the node too: gettxout
+		// reads its mempool.
+		txHash := tx.TxHash()
+		holder := "wallet"
+		_, txErr := dcr.wallet.GetTransaction(dcr.ctx, &txHash)
+		if errors.Is(txErr, asset.CoinNotFoundError) {
+			holder = "node"
+			_, txErr = dcr.wallet.UnspentOutput(dcr.ctx, &txHash, 0, wire.TxTreeRegular)
+		}
+		if txErr != nil {
+			if !errors.Is(txErr, asset.CoinNotFoundError) {
+				dcr.log.Errorf("error checking if the %s has %s after a broadcast error: %v", holder, txHash, txErr)
+			}
+			return nil, 0, err
+		}
+		dcr.log.Errorf("error broadcasting %s, which the %s has: %v", txHash, holder, err)
+		if holder == "node" {
+			// Publish it again so the wallet records it again, its inputs spent:
+			// the node answers a tx it has as a duplicate, which the wallet
+			// takes as sent.
+			if _, err := dcr.wallet.SendRawTransaction(dcr.ctx, tx, false); err != nil {
+				dcr.log.Errorf("error handing %s, which the node has, back to the wallet: %v", txHash, err)
+			}
+		}
+	}
+	return tx, uint64(tx.TxOut[0].Value), nil
 }
 
 // sendAll sends the maximum sendable amount (total input amount minus fees) to
@@ -5420,21 +5454,18 @@ func (dcr *ExchangeWallet) EstimateSendTxFee(address string, sendAmount, feeRate
 		return 0, false, err
 	}
 
+	// Pick the coins withdraw and sendToAddress pick, keeping the bond
+	// reserves, without locking them.
 	minTxSize := uint32(tx.SerializeSize())
+	baseSize := uint32(dexmon.MsgTxOverhead + tx.TxOut[0].SerializeSize() + dexmon.P2PKHOutputSize) // as sendToAddress
 	reportChange := dcr.wallet.Accounts().UnmixedAccount == ""
-	enough := sendEnough(sendAmount, feeRate, subtract, minTxSize, reportChange)
-	sum, extra, inputsSize, _, _, _, err := tryFund(utxos, enough)
+	enough := sendEnough(sendAmount, feeRate, subtract, baseSize, reportChange)
+	_, _, _, sum, inputsSize, err := dcr.fundInternalWithUTXOs(utxos, dcr.bondReserves.Load(), enough, false)
 	if err != nil {
 		return 0, false, err
 	}
 
-	reserves := dcr.bondReserves.Load()
-	avail := sumUTXOs(utxos)
-	if avail-sum+extra /* avail-sendAmount-fees */ < reserves {
-		return 0, false, errors.New("violates reserves")
-	}
-
-	txSize := uint64(minTxSize + inputsSize)
+	txSize := uint64(minTxSize) + inputsSize
 	estFee := txSize * feeRate
 	remaining := sum - sendAmount
 

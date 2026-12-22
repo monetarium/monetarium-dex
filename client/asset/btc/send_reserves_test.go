@@ -11,6 +11,7 @@ import (
 	"decred.org/dcrdex/client/asset"
 	dexbtc "decred.org/dcrdex/dex/networks/btc"
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -96,9 +97,10 @@ func testSendAllAboveReserves(t *testing.T, segwit bool, walletType string) {
 	fees := func(inputs uint64) uint64 {
 		return (dexbtc.MinimumTxOverhead + 2*outSize + inputs*inputSize) * feeRate
 	}
-	// The smallest excess that funding counts as change at feeRate.
+	// The smallest change the tx keeps at feeRate.
+	changeScript, _ := txscript.PayToAddrScript(w.addr)
 	minChange := uint64(sort.Search(1e6, func(v int) bool {
-		return !dexbtc.IsDustVal(dexbtc.P2PKHOutputSize, uint64(v), feeRate, segwit)
+		return !w.IsDust(wire.NewTxOut(int64(v), changeScript), max(feeRate, w.dustRate))
 	}))
 
 	for _, tt := range []struct {
@@ -134,6 +136,10 @@ func testSendAllAboveReserves(t *testing.T, segwit bool, walletType string) {
 			{"send", w.Send, maxSend},
 		} {
 			name := fmt.Sprintf("excess %d: %s of all available", tt.excess, s.name)
+			// The estimate prices the same pick, retry included.
+			if fee, _, err := w.EstimateSendTxFee(w.addr.String(), s.max, feeRate, s.name == "withdraw", false); s.name == "withdraw" && (err != nil || fee != fees(uint64(tt.inputs))) {
+				t.Fatalf("%s: estimate %d, error %v, want %d", name, fee, err, fees(uint64(tt.inputs)))
+			}
 			w.node.sentRawTx = nil
 			if _, err := s.send(w.addr.String(), s.max+1, feeRate); !errors.Is(err, asset.ErrInsufficientBalance) || w.node.sentRawTx != nil {
 				t.Fatalf("%s and one more: sent %v, error %v", name, w.node.sentRawTx != nil, err)
@@ -184,5 +190,68 @@ func TestSendReservesDustRule(t *testing.T) {
 			w.setOutputs(first, second, val+reserves-first-second)
 			w.checkSend(t, "second pick", w.Withdraw, val, tt.feeRate)
 		})
+	}
+}
+
+// TestSendReservesLargerOutput checks that a send to an output larger than the
+// change output counts only the change the tx makes toward the bond reserves.
+func TestSendReservesLargerOutput(t *testing.T) {
+	runRubric(t, testSendReservesLargerOutput)
+}
+
+func testSendReservesLargerOutput(t *testing.T, segwit bool, walletType string) {
+	const feeRate, val, reserves, excess = 10, uint64(50_000_000), uint64(30_000_000), uint64(100_000)
+	w := newTReservesWallet(t, segwit, walletType, reserves)
+	p2wsh, err := btcutil.NewAddressWitnessScriptHash(make([]byte, 32), &chaincfg.MainNetParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputSize, outSize := uint64(dexbtc.RedeemP2PKHInputSize), uint64(dexbtc.P2PKHOutputSize)
+	if segwit {
+		inputSize, outSize = dexbtc.RedeemP2WPKHInputTotalSize, dexbtc.P2WPKHOutputSize
+	}
+	// The large output pays val and leaves excess over a fee that prices the
+	// destination as a change output; the 43-byte P2WSH output costs more.
+	fee := (dexbtc.MinimumTxOverhead + 2*outSize + inputSize) * feeRate
+	change := excess - (dexbtc.P2WSHOutputSize-outSize)*feeRate
+
+	for _, s := range []struct {
+		name     string
+		send     func(string, uint64, uint64) (asset.Coin, error)
+		subtract bool
+		large    uint64
+	}{
+		{"send", w.Send, false, val + fee + excess},
+		{"withdraw", w.Withdraw, true, val + excess},
+	} {
+		send := func(_ string, val, feeRate uint64) (asset.Coin, error) {
+			return s.send(p2wsh.String(), val, feeRate)
+		}
+		w.setOutputs(reserves-change-1, s.large)
+		name := s.name + ": change one short of the reserves"
+		if _, _, err := w.EstimateSendTxFee(p2wsh.String(), val, feeRate, s.subtract, false); !errors.Is(err, asset.ErrInsufficientBalance) {
+			t.Fatalf("%s: estimate error %v", name, err)
+		}
+		w.node.sentRawTx = nil
+		if _, err := send("", val, feeRate); !errors.Is(err, asset.ErrInsufficientBalance) || w.node.sentRawTx != nil {
+			t.Fatalf("%s: sent %v, error %v", name, w.node.sentRawTx != nil, err)
+		}
+		w.setOutputs(reserves-change, s.large)
+		name = s.name + ": change that makes the reserves"
+		est, _, err := w.EstimateSendTxFee(p2wsh.String(), val, feeRate, s.subtract, false)
+		if err != nil {
+			t.Fatalf("%s: estimate error %v", name, err)
+		}
+		if n := w.checkSend(t, name, send, val, feeRate); n != 1 {
+			t.Fatalf("%s: %d inputs, want 1", name, n)
+		}
+		// A send pays the estimate; a withdraw takes it off the value sent.
+		outs := w.node.sentRawTx.TxOut
+		if paid := s.large - uint64(outs[0].Value) - uint64(outs[1].Value); !s.subtract && paid != est {
+			t.Fatalf("%s: paid %d, estimated %d", name, paid, est)
+		}
+		if sent := uint64(outs[0].Value); s.subtract && sent != val-est {
+			t.Fatalf("%s: sent %d, estimated fee %d", name, sent, est)
+		}
 	}
 }

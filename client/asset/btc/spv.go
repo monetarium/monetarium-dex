@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,7 +60,7 @@ var errStopping = errors.New("wallet is stopping")
 
 // stoppableHeaders lets Stop end a running rescan. Until it reaches the tip,
 // neutrino's rescan loop reads no quit signal, and btcwallet's shutdown waits
-// for it: minutes on a first sync, hours when an address was added during one.
+// for it, minutes on a chain walked from its first block.
 // The loop reads each block's header by height, so an error there ends it with
 // no block skipped. Not the tip: a new peer's handshake reads that, and a
 // filter or block fetch, which the stop still waits for, may need a new peer.
@@ -79,34 +80,62 @@ func (h *stoppableHeaders) FetchHeaderByHeight(height uint32) (*wire.BlockHeader
 	return h.BlockHeaderStore.FetchHeaderByHeight(height)
 }
 
-// stoppableClient keeps address requests and publishes that wait for a rescan
-// safe from the stop. A NeutrinoClient whose Rescan fails, or is told to quit
-// at the tip, is left with no rescan, and its next NotifyReceived panics. Here
-// that call waits for Rescan on this mutex and then checks the stop, which is
-// set before either can happen in Stop. It gives no error: the address is in
-// the wallet, which watches it from the next start.
+// stoppableClient keeps an address requested before the wallet's own rescan for
+// that rescan. A NeutrinoClient starts a rescan for the first such address, on a
+// first sync from block 0. That one walks the whole chain while the wallet waits
+// for it, and adds a second address to its watch list again for every block that
+// syncs. The wallet's own rescan starts only after its address recovery, which
+// covers the blocks before it. Each rescan of the wallet is also given every
+// address requested since the last one, because the wallet may have listed its
+// own before one was made, and the client ends the rescan that was told of it.
+//
+// It also keeps address requests and publishes that wait for a rescan safe from
+// the stop. A NeutrinoClient whose Rescan fails, or is told to quit at the tip,
+// is left with no rescan, and its next NotifyReceived panics. Here that call
+// waits for Rescan on this mutex and then checks the stop, which is set before
+// either can happen in Stop. It gives no error: the address is in the wallet,
+// which watches it from the next start.
 type stoppableClient struct {
 	*chain.NeutrinoClient
-	headers *stoppableHeaders
-	mtx     sync.Mutex
+	headers   *stoppableHeaders
+	mtx       sync.Mutex
+	early     []btcutil.Address // requested since the last rescan
+	rescanned bool              // a rescan has started
 }
 
-// Rescan is the client's Rescan, one at a time with NotifyReceived.
+// Rescan is the client's Rescan, also for the addresses requested since the last
+// one, one at a time with NotifyReceived.
 func (c *stoppableClient) Rescan(start *chainhash.Hash, addrs []btcutil.Address, ops map[wire.OutPoint]btcutil.Address) error {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
-	return c.NeutrinoClient.Rescan(start, addrs, ops)
+	if err := c.NeutrinoClient.Rescan(start, slices.Concat(addrs, c.early), ops); err != nil {
+		return err
+	}
+	c.early, c.rescanned = nil, true
+	return nil
 }
 
-// NotifyReceived is the client's NotifyReceived, and does nothing once stopped.
+// NotifyReceived keeps the addresses for the next rescan. If one has started, it
+// is also the client's NotifyReceived. Once stopped it does nothing.
 func (c *stoppableClient) NotifyReceived(addrs []btcutil.Address) error {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 	if c.headers.stopped.Load() {
 		return nil
 	}
+	c.early = append(c.early, addrs...)
+	if !c.rescanned {
+		return nil
+	}
 	return c.NeutrinoClient.NotifyReceived(addrs)
 }
+
+// NotifyBlocks does nothing. The wallet calls it just before its own rescan, which
+// reports the blocks too, and after that the client ignores it. A rescan started
+// here would report a new block without what it pays to an address it does not
+// know, and a wallet closed before its own rescan reports that block again
+// starts above it the next time.
+func (c *stoppableClient) NotifyBlocks() error { return nil }
 
 // createSPVWallet creates a new SPV wallet.
 func createSPVWallet(privPass []byte, seed []byte, bday time.Time, walletDir string, log dex.Logger, extIdx, intIdx uint32, net *chaincfg.Params) error {

@@ -103,6 +103,9 @@ var (
 	// When waiting for a wallet to sync, a SyncStatus check will be performed
 	// every syncTickerPeriod. var instead of const for testing purposes.
 	syncTickerPeriod = 3 * time.Second
+	// A server config request that timed out is made again after
+	// configRetryDelay while the connection that made it stays up.
+	configRetryDelay = 10 * time.Second
 	// supportedAPIVers are the DEX server API versions this client is capable
 	// of communicating with.
 	//
@@ -5406,6 +5409,20 @@ func (c *Core) feeSuggestion(dc *dexConnection, assetID uint32) (feeSuggestion u
 // is true, fees are subtracted from the value else fees are taken from the
 // exchange wallet.
 func (c *Core) Send(pw []byte, assetID uint32, value uint64, address string, subtract bool) (asset.Coin, error) {
+	return c.send(pw, assetID, value, address, subtract, func() uint64 { return c.feeSuggestionAny(assetID) })
+}
+
+// SendAtFeeRate is Send at the fee rate EstimateSendTxFeeAndRate returned, so
+// the send pays the rate its estimate used even if the fee source has moved
+// since. The wallet applies its limits and fallback to the rate as it did for
+// the estimate. Wallets that take no fee rate (ETH, ZEC) ignore it.
+func (c *Core) SendAtFeeRate(pw []byte, assetID uint32, value uint64, address string, subtract bool, feeRate uint64) (asset.Coin, error) {
+	return c.send(pw, assetID, value, address, subtract, func() uint64 { return feeRate })
+}
+
+// send is Send with the fee rate from feeRate, called once the wallet is
+// connected.
+func (c *Core) send(pw []byte, assetID uint32, value uint64, address string, subtract bool, feeRate func() uint64) (asset.Coin, error) {
 	var crypter encrypt.Crypter
 	// Empty password can be provided if wallet is already unlocked. Webserver
 	// and RPCServer should not allow empty password, but this is used for
@@ -5436,7 +5453,7 @@ func (c *Core) Send(pw []byte, assetID uint32, value uint64, address string, sub
 	}
 
 	var coin asset.Coin
-	feeSuggestion := c.feeSuggestionAny(assetID)
+	feeSuggestion := feeRate()
 	if !subtract {
 		coin, err = wallet.Wallet.Send(address, value, feeSuggestion)
 	} else {
@@ -5572,28 +5589,39 @@ func (c *Core) ApproveTokenFee(assetID uint32, version uint32, approval bool) (u
 // EstimateSendTxFee returns an estimate of the tx fee needed to send or
 // withdraw the specified amount.
 func (c *Core) EstimateSendTxFee(address string, assetID uint32, amount uint64, subtract, maxWithdraw bool) (fee uint64, isValidAddress bool, err error) {
+	fee, _, isValidAddress, err = c.EstimateSendTxFeeAndRate(address, assetID, amount, subtract, maxWithdraw)
+	return fee, isValidAddress, err
+}
+
+// EstimateSendTxFeeAndRate is EstimateSendTxFee that also returns the fee rate
+// it gave the wallet, for SendAtFeeRate. The rate can be 0 or at or above the
+// wallet's limit, where the wallet uses its fallback rate, so it is not for
+// display.
+func (c *Core) EstimateSendTxFeeAndRate(address string, assetID uint32, amount uint64, subtract, maxWithdraw bool) (fee, feeRate uint64, isValidAddress bool, err error) {
 	if amount == 0 {
-		return 0, false, fmt.Errorf("cannot check fee for zero %s", unbip(assetID))
+		return 0, 0, false, fmt.Errorf("cannot check fee for zero %s", unbip(assetID))
 	}
 
 	wallet, found := c.wallet(assetID)
 	if !found {
-		return 0, false, newError(missingWalletErr, "no wallet found for %s", unbip(assetID))
+		return 0, 0, false, newError(missingWalletErr, "no wallet found for %s", unbip(assetID))
 	}
 
 	if !wallet.traits.IsTxFeeEstimator() {
-		return 0, false, fmt.Errorf("wallet does not support fee estimation")
+		return 0, 0, false, fmt.Errorf("wallet does not support fee estimation")
 	}
 
 	if subtract && !wallet.traits.IsWithdrawer() {
-		return 0, false, fmt.Errorf("wallet does not support checking network fee for withdrawal")
+		return 0, 0, false, fmt.Errorf("wallet does not support checking network fee for withdrawal")
 	}
 	estimator, is := wallet.Wallet.(asset.TxFeeEstimator)
 	if !is {
-		return 0, false, fmt.Errorf("wallet does not support fee estimation")
+		return 0, 0, false, fmt.Errorf("wallet does not support fee estimation")
 	}
 
-	return estimator.EstimateSendTxFee(address, amount, c.feeSuggestionAny(assetID), subtract, maxWithdraw)
+	feeRate = c.feeSuggestionAny(assetID)
+	fee, isValidAddress, err = estimator.EstimateSendTxFee(address, amount, feeRate, subtract, maxWithdraw)
+	return fee, feeRate, isValidAddress, err
 }
 
 // SingleLotFees returns the estimated swap, refund, and redeem fees for a single lot
@@ -8410,6 +8438,7 @@ func (c *Core) startDexConnection(acctInfo *db.AccountInfo, dc *dexConnection) e
 	}
 
 	// Request the market configuration.
+	connected := dc.lastConnectTime()
 	cfg, err := dc.refreshServerConfig() // handleReconnect must too
 	if err != nil {
 		// Sort out the bonds with current time to indicate refundable bonds.
@@ -8417,6 +8446,7 @@ func (c *Core) startDexConnection(acctInfo *db.AccountInfo, dc *dexConnection) e
 		if errors.Is(err, outdatedClientErr) {
 			sendOutdatedClientNotification(c, dc)
 		}
+		c.retryServerConfig(dc, connected, err)
 		return err // no dc.acct.dexPubKey
 	}
 	// handleConnectEvent sets dc.connected, even on first connect
@@ -8434,6 +8464,37 @@ func (c *Core) startDexConnection(acctInfo *db.AccountInfo, dc *dexConnection) e
 	return nil
 }
 
+// lastConnectTime is when the connection last came up.
+func (dc *dexConnection) lastConnectTime() time.Time {
+	dc.lastConnectMtx.RLock()
+	defer dc.lastConnectMtx.RUnlock()
+	return dc.lastConnect
+}
+
+// retryServerConfig runs handleReconnect after configRetryDelay if the config
+// request failed with a timeout and the connection that made it, up since
+// connected, is still the host's and still up: only a new connection would
+// otherwise ask again. A reconnect since asks for itself.
+func (c *Core) retryServerConfig(dc *dexConnection, connected time.Time, err error) {
+	if !errors.Is(err, errTimeout) {
+		return
+	}
+	time.AfterFunc(configRetryDelay, func() {
+		if c.ctx.Err() != nil || dc.acct.isDisabled() || dc.status() != comms.Connected {
+			return
+		}
+		reconnected := !dc.lastConnectTime().Equal(connected)
+		c.connMtx.RLock()
+		current := c.conns[dc.acct.host] == dc
+		c.connMtx.RUnlock()
+		if reconnected || !current {
+			return
+		}
+		c.log.Infof("Asking %s for its config again.", dc.acct.host)
+		c.handleReconnect(dc.acct.host)
+	})
+}
+
 // handleReconnect is called when a WsConn indicates that a lost connection has
 // been re-established.
 func (c *Core) handleReconnect(host string) {
@@ -8447,12 +8508,14 @@ func (c *Core) handleReconnect(host string) {
 
 	// The server's configuration may have changed, so retrieve the current
 	// server configuration.
+	connected := dc.lastConnectTime()
 	cfg, err := dc.refreshServerConfig()
 	if err != nil {
 		if errors.Is(err, outdatedClientErr) {
 			sendOutdatedClientNotification(c, dc)
 		}
 		c.log.Errorf("handleReconnect: Unable to apply new configuration for DEX at %s: %v", host, err)
+		c.retryServerConfig(dc, connected, err)
 		return
 	}
 	c.notify(newServerConfigUpdateNote(host))
@@ -8499,12 +8562,19 @@ func (c *Core) handleReconnect(host string) {
 	go dc.subPriceFeed()
 
 	// If this isn't a view-only connection, authenticate.
+	var loginFailed bool
 	if !dc.acct.isViewOnly() {
 		if !dc.acct.locked() /* && dc.acct.feePaid() */ {
 			err = c.authDEX(dc)
 			if err != nil {
 				c.log.Errorf("handleReconnect: Unable to authorize DEX at %s: %v", host, err)
-				return
+				// The books are public: resubscribe them below, or they stop.
+				// Skip the epoch re-check: without the trades negotiated, a
+				// status the server reports could retire a matched order.
+				loginFailed = true
+				// The login before the drop no longer holds, so the next one
+				// must not be skipped.
+				dc.acct.unAuth()
 			}
 		} else {
 			c.log.Infof("Connection to %v established, but you still need to login.", host)
@@ -8517,7 +8587,7 @@ func (c *Core) handleReconnect(host string) {
 	// have missed the preimage request while disconnected.
 	epochOrders := make(map[string][]*trackedTrade)
 	for _, trade := range dc.trackedTrades() {
-		if trade.status() == order.OrderStatusEpoch {
+		if trade.status() == order.OrderStatusEpoch && !loginFailed {
 			epochOrders[trade.mktID] = append(epochOrders[trade.mktID], trade)
 		}
 	}

@@ -52,7 +52,7 @@ func TestDustRule(t *testing.T) {
 }
 
 // estimateSaysDust reports whether the estimate refuses val as dust. The dust
-// check comes before the wallet node is asked for the fee, and with no node
+// check comes before the wallet node is asked for its coins, and with no node
 // connected that call panics: a panic or any other error means not dust.
 func estimateSaysDust(estimator asset.TxFeeEstimator, addr string, val uint64) (isDust bool) {
 	defer func() { _ = recover() }()

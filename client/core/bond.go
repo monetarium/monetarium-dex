@@ -22,7 +22,7 @@ import (
 
 const (
 	// lockTimeLimit is an upper limit on the allowable bond lockTime.
-	lockTimeLimit = 120 * 24 * time.Hour
+	lockTimeLimit = time.Duration(dex.MaxBondExpiry) * time.Second
 
 	defaultBondAsset = 42 // DCR
 
@@ -1318,8 +1318,9 @@ func (c *Core) UpdateBondOptions(form *BondOptionsForm) error {
 			if otherDC.acct.host == dc.acct.host { // Only adding others
 				continue
 			}
-			assetID, _, _ := otherDC.bondOpts()
-			if assetID != bondAssetID {
+			// A tier 0 account renews no bond, as updateBondReserves counts it.
+			assetID, otherTier, _ := otherDC.bondOpts()
+			if assetID != bondAssetID || otherTier == 0 {
 				continue
 			}
 			bondAsset, _ := otherDC.bondAsset(assetID)
@@ -1327,10 +1328,10 @@ func (c *Core) UpdateBondOptions(form *BondOptionsForm) error {
 				continue
 			}
 			n++
-			tiers += targetTier
 			ba := BondAsset(*bondAsset)
 			otherDC.acct.authMtx.RLock()
-			nominalReserves += c.minBondReserves(dc, &ba)
+			tiers += otherDC.acct.targetTier
+			nominalReserves += c.minBondReserves(otherDC, &ba)
 			otherDC.acct.authMtx.RUnlock()
 		}
 
