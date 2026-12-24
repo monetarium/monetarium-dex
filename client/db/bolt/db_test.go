@@ -1744,3 +1744,65 @@ func TestPruneArchivedOrders(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestRestoreMatchStatus checks the status that a match set back by a repeated
+// audit is loaded with, and that other matches keep theirs.
+func TestRestoreMatchStatus(t *testing.T) {
+	boltdb, shutdown := newTestDB(t)
+	defer shutdown()
+	id := []byte{1}
+	ours := db.MatchProof{ContractData: id, MakerSwap: id, TakerSwap: id}
+	makerRedeemed, bothRedeemed := ours, ours
+	makerRedeemed.MakerRedeem = id
+	bothRedeemed.MakerRedeem, bothRedeemed.TakerRedeem = id, id
+	for i, tt := range []struct {
+		side         order.MatchSide
+		stored, want order.MatchStatus
+		proof        db.MatchProof
+	}{
+		{order.Taker, order.MakerSwapCast, order.MakerSwapCast, db.MatchProof{MakerSwap: id}}, // our swap is not out
+		{order.Taker, order.MakerSwapCast, order.TakerSwapCast, ours},
+		{order.Taker, order.MakerSwapCast, order.MakerRedeemed, makerRedeemed},
+		{order.Taker, order.MakerSwapCast, order.MatchComplete, bothRedeemed},
+		{order.Taker, order.TakerSwapCast, order.TakerSwapCast, ours},
+		{order.Taker, order.MakerRedeemed, order.MakerRedeemed, makerRedeemed},
+		{order.Maker, order.MakerSwapCast, order.MakerSwapCast, ours},
+		{order.Maker, order.TakerSwapCast, order.TakerSwapCast, ours},
+		{order.Maker, order.TakerSwapCast, order.MakerRedeemed, makerRedeemed},
+		{order.Maker, order.MatchConfirmed, order.MatchConfirmed, makerRedeemed},
+	} {
+		m := ordertest.RandomUserMatch()
+		m.Side, m.Status = tt.side, tt.stored
+		if err := boltdb.UpdateMatch(&db.MetaMatch{MetaData: &db.MatchMetaData{DEX: "dex.example", Base: 1, Quote: 2, Proof: tt.proof}, UserMatch: m}); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := boltdb.MatchesForOrder(m.OrderID, true)
+		if err != nil || len(loaded) != 1 {
+			t.Fatalf("case %d: %d matches, error %v", i, len(loaded), err)
+		}
+		if loaded[0].Status != tt.want {
+			t.Errorf("case %d: %v in %v is loaded in %v, want %v", i, tt.side, tt.stored, loaded[0].Status, tt.want)
+		}
+	}
+}
+
+// TestUpdateArchivedMatch checks that a match that is active again leaves no
+// second record in the archive.
+func TestUpdateArchivedMatch(t *testing.T) {
+	boltdb, shutdown := newTestDB(t)
+	defer shutdown()
+	m := ordertest.RandomUserMatch()
+	m.Side, m.Status = order.Taker, order.MatchConfirmed
+	mm := &db.MetaMatch{MetaData: &db.MatchMetaData{DEX: "dex.example", Base: 1, Quote: 2}, UserMatch: m}
+	mm.MetaData.Proof.Auth.InitSig = []byte{1} // not a cancel match
+	for _, status := range []order.MatchStatus{order.MatchConfirmed, order.MatchComplete, order.MatchConfirmed} {
+		m.Status = status
+		if err := boltdb.UpdateMatch(mm); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := boltdb.MatchesForOrder(m.OrderID, true)
+		if err != nil || len(stored) != 1 || stored[0].Status != status {
+			t.Fatalf("%d records, error %v; want one in %v", len(stored), err, status)
+		}
+	}
+}

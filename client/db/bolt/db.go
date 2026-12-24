@@ -1567,7 +1567,13 @@ func (db *BoltDB) ordersUpdate(f func(ob, archivedOB *bbolt.Bucket) error) error
 // matches bucket.
 func matchBucket(mb, archivedMB *bbolt.Bucket, metaID []byte, active bool) (*bbolt.Bucket, error) {
 	if active {
-		// Active match would be in active bucket if it was previously inserted.
+		// Active match would be in active bucket if it was previously inserted,
+		// unless it was archived in a status that has been restored since.
+		if archivedMB.Bucket(metaID) != nil {
+			if err := archivedMB.DeleteBucket(metaID); err != nil {
+				return nil, fmt.Errorf("unable to delete archived match bucket: %w", err)
+			}
+		}
 		return mb.CreateBucketIfNotExists(metaID) // might exist already
 	}
 
@@ -1754,6 +1760,7 @@ func loadMatchBucket(mBkt *bbolt.Bucket, excludeCancels bool) (*dexdb.MetaMatch,
 	if excludeCancels && (len(proof.Auth.InitSig) == 0 && match.Status == order.MatchComplete) {
 		return nil, nil
 	}
+	restoreMatchStatus(match, proof)
 	return &dexdb.MetaMatch{
 		MetaData: &dexdb.MatchMetaData{
 			Proof: *proof,
@@ -1764,6 +1771,26 @@ func loadMatchBucket(mBkt *bbolt.Bucket, excludeCancels bool) (*dexdb.MetaMatch,
 		},
 		UserMatch: match,
 	}, nil
+}
+
+// restoreMatchStatus corrects the status of a match that a repeated audit of the
+// counterparty's contract has set back, as earlier versions allowed. What is on
+// record of our swap and of the redemptions tells how far the match had got.
+func restoreMatchStatus(match *order.UserMatch, proof *dexdb.MatchProof) {
+	switch {
+	case len(proof.ContractData) == 0:
+	case match.Side == order.Maker && match.Status == order.TakerSwapCast && len(proof.MakerRedeem) != 0:
+		match.Status = order.MakerRedeemed
+	case match.Side == order.Taker && match.Status == order.MakerSwapCast:
+		switch {
+		case len(proof.TakerRedeem) != 0:
+			match.Status = order.MatchComplete
+		case len(proof.MakerRedeem) != 0:
+			match.Status = order.MakerRedeemed
+		default:
+			match.Status = order.TakerSwapCast
+		}
+	}
 }
 
 // matchesView is a convenience function for reading from the match bucket.

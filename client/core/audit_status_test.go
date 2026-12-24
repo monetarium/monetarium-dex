@@ -232,6 +232,51 @@ func TestRepeatedAuditRefund(t *testing.T) {
 	}
 }
 
+// TestMatchSetBack checks a match whose status an earlier version has set back
+// after our swap: no second swap goes out, and the first one is refunded once
+// its lock time has passed.
+func TestMatchSetBack(t *testing.T) {
+	for _, tt := range []struct {
+		side             order.MatchSide
+		expired, revoked bool
+	}{
+		{order.Taker, false, false},
+		{order.Taker, true, false},
+		{order.Taker, true, true},
+		{order.Maker, false, false},
+		{order.Maker, true, false},
+		{order.Maker, true, true},
+	} {
+		side, expired := tt.side, tt.expired
+		t.Run(fmt.Sprintf("%v/expired=%t/revoked=%t", side, expired, tt.revoked), func(t *testing.T) {
+			a := newTAudit(t, side, order.TakerSwapCast)
+			a.allowSwap()
+			a.match.MetaData.Proof.ServerRevoked = tt.revoked
+			a.match.Status = order.MakerSwapCast
+			if side == order.Maker {
+				a.match.Status = order.NewlyMatched
+			}
+			if expired { // the counterparty's contract can not be redeemed
+				a.to.setConfs(a.coinID, 0, nil)
+				a.from.contractExpired, a.from.refundCoin = true, encode.RandomBytes(36)
+			}
+			a.tracker.mtx.Lock()
+			err := a.rig.core.swapMatches(a.tracker, []*matchTracker{a.match}) // as if tick had found it swappable
+			a.tracker.mtx.Unlock()
+			if err == nil {
+				t.Error("no error for a second swap")
+			}
+			a.rig.core.tick(a.tracker)
+			if a.from.swapCounter != 0 {
+				t.Errorf("%d more swaps sent", a.from.swapCounter)
+			}
+			if refunded := len(a.match.MetaData.Proof.RefundCoin) > 0; refunded != expired {
+				t.Errorf("refunded %t, want %t", refunded, expired)
+			}
+		})
+	}
+}
+
 // TestRevisedAudit checks that another contract of the maker replaces the first
 // one as long as our swap is not out, and that our swap then goes out once.
 func TestRevisedAudit(t *testing.T) {
@@ -415,6 +460,41 @@ func TestTwoAuditsAtOnce(t *testing.T) {
 			a.rig.core.tick(a.tracker)
 			if a.from.swapCounter != 1 {
 				t.Errorf("%d swaps sent, want 1", a.from.swapCounter)
+			}
+		})
+	}
+}
+
+// TestRevokeDuringTick checks that a match revoked after a tick has found it
+// swappable, and before the tick takes the lock to swap, is not swapped.
+func TestRevokeDuringTick(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		t.Run(fmt.Sprintf("revoked=%t", revoke), func(t *testing.T) {
+			a := newTAudit(t, order.Taker, order.MakerSwapCast)
+			a.allowSwap()
+			done := make(chan struct{})
+			var once sync.Once
+			a.tracker.wallets.toWallet.Wallet = &tSpentWallet{TXCWallet: a.to, onConfs: func() {
+				once.Do(func() {
+					go func() {
+						defer close(done)
+						if revoke {
+							a.tracker.mtx.Lock() // waits for the tick's checks to end
+							defer a.tracker.mtx.Unlock()
+							a.tracker.revokeMatch(a.match.MatchID, true)
+						}
+					}()
+					time.Sleep(100 * time.Millisecond) // it is waiting now
+				})
+			}}
+			a.rig.core.tick(a.tracker)
+			<-done
+			want := 1
+			if revoke {
+				want = 0
+			}
+			if a.from.swapCounter != want {
+				t.Fatalf("%d swaps sent, want %d", a.from.swapCounter, want)
 			}
 		})
 	}

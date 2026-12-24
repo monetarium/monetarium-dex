@@ -518,8 +518,9 @@ func MatchIsActive(match *order.UserMatch, proof *MatchProof) bool {
 		return false
 	}
 
-	// Revoked matches may need to be refunded or auto-redeemed first.
-	if proof.IsRevoked() {
+	// Revoked matches may need to be refunded or auto-redeemed first. With a swap
+	// of ours on record they do, whatever the status.
+	if proof.IsRevoked() && len(proof.ContractData) == 0 {
 		// - NewlyMatched requires no further action from either side
 		// - MakerSwapCast requires no further action from the taker
 		// - (TakerSwapCast requires action on both sides)

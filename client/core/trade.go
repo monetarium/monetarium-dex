@@ -1392,10 +1392,13 @@ func (t *trackedTrade) isSwappable(ctx context.Context, match *matchTracker) (re
 
 	switch match.Status {
 	case order.NewlyMatched:
-		return match.Side == order.Maker, false
+		return match.Side == order.Maker && len(match.MetaData.Proof.ContractData) == 0, false
 	case order.MakerSwapCast:
 		// Get the confirmation count on the maker's coin.
 		if match.Side == order.Taker {
+			if len(match.MetaData.Proof.ContractData) != 0 {
+				return false, false // our swap is out, whatever the status says
+			}
 			// If the maker is the counterparty, we can determine swappability
 			// based on the confirmations.
 			confs, req, changed, spent, expired, err := t.counterPartyConfirms(ctx, match, 0)
@@ -2285,6 +2288,13 @@ func (c *Core) swapMatches(t *trackedTrade, matches []*matchTracker) error {
 	groupables := make([]*matchTracker, 0, len(matches)) // Over-allocating if there are suspect matches
 	var suspects []*matchTracker
 	for _, m := range matches {
+		// The last check before a swap goes out, whatever led here: the match may
+		// have been revoked since tick looked, and one swap is all it ever gets.
+		if proof := &m.MetaData.Proof; proof.IsRevoked() || len(proof.ContractData) != 0 {
+			errs.add("no swap for match %s in status %s: revoked = %t, already swapped = %t",
+				m, m.Status, proof.IsRevoked(), len(proof.ContractData) != 0)
+			continue
+		}
 		if m.suspectSwap {
 			suspects = append(suspects, m)
 		} else {
@@ -3328,13 +3338,13 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 		var swapCoinID dex.Bytes
 		var matchFailureReason string
 		switch {
-		case match.Side == order.Maker && match.Status == order.MakerSwapCast:
+		case match.Side == order.Maker && match.Status <= order.MakerSwapCast:
 			swapCoinID = dex.Bytes(match.MetaData.Proof.MakerSwap)
 			matchFailureReason = "no valid counterswap received from Taker"
 		case match.Side == order.Maker && match.Status == order.TakerSwapCast && len(match.MetaData.Proof.MakerRedeem) == 0:
 			swapCoinID = dex.Bytes(match.MetaData.Proof.MakerSwap)
 			matchFailureReason = "unable to redeem Taker's swap"
-		case match.Side == order.Taker && match.Status == order.TakerSwapCast:
+		case match.Side == order.Taker && match.Status < order.MakerRedeemed:
 			swapCoinID = dex.Bytes(match.MetaData.Proof.TakerSwap)
 			matchFailureReason = "no valid redemption received from Maker"
 		default:
