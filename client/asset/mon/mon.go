@@ -1280,10 +1280,13 @@ func bondsFeeBuffer(highFeeRate uint64) uint64 {
 }
 
 // BondsFeeBuffer suggests how much extra may be required for the transaction
-// fees part of required bond reserves when bond rotation is enabled.
+// fees part of required bond reserves when bond rotation is enabled. A fee rate
+// at or over the wallet's limit gives the fallback, as it does in MakeBondTx.
 func (dcr *ExchangeWallet) BondsFeeBuffer(feeRate uint64) uint64 {
 	if feeRate == 0 {
 		feeRate = dcr.targetFeeRateWithFallback(2, 0)
+	} else {
+		feeRate = dcr.feeRateWithFallback(feeRate)
 	}
 	feeRate *= 2 // double the current live fee rate estimate
 	return bondsFeeBuffer(feeRate)
@@ -4046,18 +4049,14 @@ func (dcr *ExchangeWallet) fatalFindRedemptionsError(err error, contractOutpoint
 
 // Refund refunds a contract. This can only be used after the time lock has
 // expired. This MUST return an asset.CoinNotFoundError error if the coin is
-// spent. If the provided fee rate is zero, an internal estimate will be used,
-// otherwise it will be used directly, but this behavior may change.
+// spent. The fee rate is the wallet's own estimate, or its fallback, whatever
+// rate is provided.
 // NOTE: The contract cannot be retrieved from the unspent coin info as the
 // wallet does not store it, even though it was known when the init transaction
 // was created. The client should store this information for persistence across
 // sessions.
-func (dcr *ExchangeWallet) Refund(coinID, contract dex.Bytes, feeRate uint64) (dex.Bytes, error) {
-	// Caller should provide a non-zero fee rate, so we could just do
-	// dcr.feeRateWithFallback(feeRate), but be permissive for now.
-	if feeRate == 0 {
-		feeRate = dcr.targetFeeRateWithFallback(2, 0)
-	}
+func (dcr *ExchangeWallet) Refund(coinID, contract dex.Bytes, _ uint64) (dex.Bytes, error) {
+	feeRate := dcr.targetFeeRateWithFallback(2, 0)
 	msgTx, refundVal, fee, err := dcr.refundTx(coinID, contract, 0, nil, feeRate)
 	if err != nil {
 		return nil, fmt.Errorf("error creating refund tx: %w", err)
