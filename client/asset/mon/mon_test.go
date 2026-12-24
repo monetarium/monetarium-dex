@@ -3137,7 +3137,7 @@ func TestAuditContract(t *testing.T) {
 		t.Fatalf("error preparing invalid contract txdata: %v", err)
 	}
 	_, err = wallet.AuditContract(contractCoinID, contract, invalidContractTxData, false)
-	if err == nil {
+	if !errors.Is(err, asset.ErrInvalidTxData) {
 		t.Fatalf("no error for unknown txout")
 	}
 
@@ -3153,8 +3153,14 @@ func TestAuditContract(t *testing.T) {
 		t.Fatalf("error preparing wrong contract txdata: %v", err)
 	}
 	_, err = wallet.AuditContract(contractCoinID, contract, wrongContractTxData, false)
-	if err == nil {
+	if !errors.Is(err, asset.ErrInvalidTxData) {
 		t.Fatalf("no error for unknown txout")
+	}
+
+	// Contract tx without the output
+	_, err = wallet.AuditContract(toCoinID(&contractHash, 1), contract, contractTxData, false)
+	if !errors.Is(err, asset.ErrInvalidTxData) {
+		t.Fatalf("wrong error for a missing output: %v", err)
 	}
 }
 

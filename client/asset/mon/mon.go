@@ -3516,16 +3516,16 @@ func (dcr *ExchangeWallet) AuditContract(coinID, contract, txData dex.Bytes, reb
 	} else {
 		contractTx, err = msgTxFromBytes(txData)
 		if err != nil {
-			return nil, fmt.Errorf("invalid contract tx data: %w", err)
+			return nil, fmt.Errorf("%w: %w", asset.ErrInvalidTxData, err)
 		}
 		if err = blockchain.CheckTransactionSanity(contractTx, uint64(dcr.chainParams.MaxTxSize)); err != nil {
-			return nil, fmt.Errorf("invalid contract tx data: %w", err)
+			return nil, fmt.Errorf("%w: %w", asset.ErrInvalidTxData, err)
 		}
 		if checkHash := contractTx.TxHash(); checkHash != *txHash {
-			return nil, fmt.Errorf("invalid contract tx data: expected hash %s, got %s", txHash, checkHash)
+			return nil, fmt.Errorf("%w: expected hash %s, got %s", asset.ErrInvalidTxData, txHash, checkHash)
 		}
 		if int(vout) >= len(contractTx.TxOut) {
-			return nil, fmt.Errorf("invalid contract tx data: no output at %d", vout)
+			return nil, fmt.Errorf("%w: no output at %d", asset.ErrInvalidTxData, vout)
 		}
 		contractTxOut = contractTx.TxOut[vout]
 		txTree = determineTxTree(contractTx)

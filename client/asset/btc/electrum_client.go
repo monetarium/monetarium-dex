@@ -440,7 +440,8 @@ func (ew *electrumWallet) getTxOutput(ctx context.Context, txHash *chainhash.Has
 	// then fall back to the more expensive server request.
 	txid := txHash.String()
 	txRaw, confs, err := ew.checkWalletTx(txid)
-	if err != nil {
+	fromServer := err != nil
+	if fromServer {
 		txRes, err := ew.chain().GetTransaction(ctx, txid)
 		if err != nil {
 			return nil, 0, err
@@ -455,6 +456,9 @@ func (ew *electrumWallet) getTxOutput(ctx context.Context, txHash *chainhash.Has
 	msgTx, err := msgTxFromBytes(txRaw)
 	if err != nil {
 		return nil, 0, err
+	}
+	if h := msgTx.TxHash(); fromServer && h != *txHash {
+		return nil, 0, fmt.Errorf("electrum server sent tx %s for %s", h, txid)
 	}
 	if vout >= uint32(len(msgTx.TxOut)) {
 		return nil, 0, fmt.Errorf("output %d of tx %v does not exists", vout, txid)

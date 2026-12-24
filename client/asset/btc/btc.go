@@ -4198,10 +4198,13 @@ func (btc *baseWallet) AuditContract(coinID, contract, txData dex.Bytes, rebroad
 	} else {
 		tx, err = btc.deserializeTx(txData)
 		if err != nil {
-			return nil, fmt.Errorf("coin not found, and error encountered decoding tx data: %v", err)
+			return nil, fmt.Errorf("%w: decoding error: %v", asset.ErrInvalidTxData, err)
+		}
+		if checkHash := btc.hashTx(tx); *checkHash != *txHash {
+			return nil, fmt.Errorf("%w: expected hash %s, got %s", asset.ErrInvalidTxData, txHash, checkHash)
 		}
 		if len(tx.TxOut) <= int(vout) {
-			return nil, fmt.Errorf("specified output %d not found in decoded tx %s", vout, txHash)
+			return nil, fmt.Errorf("%w: specified output %d not found in decoded tx %s", asset.ErrInvalidTxData, vout, txHash)
 		}
 		txOut = tx.TxOut[vout]
 	}
