@@ -90,6 +90,9 @@ type DB interface {
 	// UpdateMatch updates the match information in the database. Any existing
 	// entry for the match will be overwritten without indication.
 	UpdateMatch(m *MetaMatch) error
+	// UpdateOrderAndMatches updates an order's metadata and matches together:
+	// either all of it is stored or none.
+	UpdateOrderAndMatches(oid order.OrderID, md *OrderMetaData, matches []*MetaMatch) error
 	// ActiveMatches retrieves the matches that are in an active state, which is
 	// any state except order.MatchComplete.
 	ActiveMatches() ([]*MetaMatch, error)

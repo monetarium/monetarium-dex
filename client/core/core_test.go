@@ -493,6 +493,15 @@ func (tdb *TDB) UpdateMatch(m *db.MetaMatch) error {
 	return nil
 }
 
+func (tdb *TDB) UpdateOrderAndMatches(_ order.OrderID, _ *db.OrderMetaData, matches []*db.MetaMatch) error {
+	for _, m := range matches {
+		if err := tdb.UpdateMatch(m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (tdb *TDB) ActiveMatches() ([]*db.MetaMatch, error) {
 	return nil, nil
 }

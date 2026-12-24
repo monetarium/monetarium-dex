@@ -3,6 +3,7 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -138,5 +139,93 @@ func TestCancelMatchRecords(t *testing.T) {
 		if want := map[bool]int{false: 2, true: 0}[exclude]; len(matches) != want {
 			t.Errorf("exclude cancels %t: %d matches, want %d", exclude, len(matches), want)
 		}
+	}
+}
+
+// tCrashDB stores only the first writes, as if the client crashed after them.
+type tCrashDB struct {
+	db.DB
+	writes int
+}
+
+func (d *tCrashDB) write(f func() error) error {
+	if d.writes == 0 {
+		return nil
+	}
+	d.writes--
+	return f()
+}
+
+func (d *tCrashDB) UpdateOrderMetaData(oid order.OrderID, md *db.OrderMetaData) error {
+	return d.write(func() error { return d.DB.UpdateOrderMetaData(oid, md) })
+}
+
+func (d *tCrashDB) UpdateMatch(m *db.MetaMatch) error {
+	return d.write(func() error { return d.DB.UpdateMatch(m) })
+}
+
+func (d *tCrashDB) UpdateOrderAndMatches(oid order.OrderID, md *db.OrderMetaData, matches []*db.MetaMatch) error {
+	return d.write(func() error { return d.DB.UpdateOrderAndMatches(oid, md, matches) })
+}
+
+// TestCrashAfterSwap checks that when the client crashes after the first write
+// that follows a swap, the swap is on record and no second one goes out.
+func TestCrashAfterSwap(t *testing.T) {
+	for _, side := range []order.MatchSide{order.Maker, order.Taker} {
+		t.Run(side.String(), func(t *testing.T) {
+			status := order.NewlyMatched
+			if side == order.Taker {
+				status = order.MakerSwapCast
+			}
+			a := newTAudit(t, side, status)
+			a.store(t)
+			coinID, _ := a.allowSwap()
+			a.from.changeCoin = &tCoin{id: encode.RandomBytes(36), val: dcrBtcLotSize}
+			a.tracker.db = &tCrashDB{a.rig.core.db, 1}
+			a.rig.core.tick(a.tracker)
+			if a.from.swapCounter != 1 {
+				t.Fatalf("%d swaps before the crash, want 1", a.from.swapCounter)
+			}
+
+			tracker := a.restart(t)
+			match := tracker.matches[a.match.MatchID]
+			match.checkServerRevoke = false // the server still has it
+			if !bytes.Equal(tracker.metaData.ChangeCoin, a.from.changeCoin.ID()) {
+				t.Error("the change coin is not on record")
+			}
+			if proof := &match.MetaData.Proof; !bytes.Equal(proof.MakerSwap, coinID) && !bytes.Equal(proof.TakerSwap, coinID) {
+				t.Errorf("the swap is not on record: status %v", match.Status)
+			}
+			a.rig.core.tick(tracker)
+			if a.from.swapCounter != 1 {
+				t.Errorf("%d swaps, want 1", a.from.swapCounter)
+			}
+		})
+	}
+}
+
+// TestSwapStoredWithoutOrder checks that a swap is on record after a restart
+// when the order itself could not be stored: the server's order status, which is
+// copied to the order, may be one the database refuses.
+func TestSwapStoredWithoutOrder(t *testing.T) {
+	for _, side := range []order.MatchSide{order.Maker, order.Taker} {
+		t.Run(side.String(), func(t *testing.T) {
+			status := order.NewlyMatched
+			if side == order.Taker {
+				status = order.MakerSwapCast
+			}
+			a := newTAudit(t, side, status)
+			a.store(t)
+			_, contract := a.allowSwap()
+			a.tracker.metaData.Status = order.OrderStatusUnknown
+			a.rig.core.tick(a.tracker)
+			if a.from.swapCounter != 1 {
+				t.Fatalf("%d swaps, want 1", a.from.swapCounter)
+			}
+			match := a.restart(t).matches[a.match.MatchID]
+			if !bytes.Equal(match.MetaData.Proof.ContractData, contract) {
+				t.Fatalf("the swap is not on record: status %v", match.Status)
+			}
+		})
 	}
 }

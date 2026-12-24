@@ -2518,16 +2518,13 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 			coinIDString(fromWallet.AssetID, t.metaData.ChangeCoin), fromWallet.Symbol, t.ID())
 	}
 	t.change = change
-	err = t.db.UpdateOrderMetaData(t.ID(), t.metaData)
-	if err != nil {
-		c.log.Errorf("Error updating order metadata for order %s: %v", t.ID(), err)
-	}
 
 	// Process the swap for each match by updating the match with swap
 	// details and sending the `init` request to the DEX.
 	// Saving the swap details now makes it possible to resend the `init`
 	// request at a later time if sending it now fails OR to refund the
 	// swap after locktime expires if the trade does not progress as expected.
+	swapped := make([]*db.MetaMatch, len(receipts))
 	for i, receipt := range receipts {
 		match := matches[i]
 		coin := receipt.Coin()
@@ -2553,13 +2550,23 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 			proof.MakerSwap = coinID
 			match.Status = order.MakerSwapCast
 		}
+		swapped[i] = &match.MetaMatch
+	}
 
-		if err := t.db.UpdateMatch(&match.MetaMatch); err != nil {
-			errs.add("error storing swap details in database for match %s, coin %s: %v",
-				match, coinIDString(fromWallet.AssetID, coinID), err)
+	// Store the change coin and the swaps together: with the change coin alone,
+	// a restart would find the coins for a second swap and no first one.
+	if err := t.db.UpdateOrderAndMatches(t.ID(), t.metaData, swapped); err != nil {
+		errs.add("error storing the change coin and swap details in database for order %s: %v", t.ID(), err)
+		// The swaps are sent and must be on record, whatever is wrong with the order.
+		for _, m := range swapped {
+			if err := t.db.UpdateMatch(m); err != nil {
+				errs.add("error storing swap details in database for match %s: %v", m.MatchID, err)
+			}
 		}
+	}
 
-		c.sendInitAsync(t, match, coin.ID(), contract)
+	for i, receipt := range receipts {
+		c.sendInitAsync(t, matches[i], receipt.Coin().ID(), receipt.Contract())
 	}
 }
 

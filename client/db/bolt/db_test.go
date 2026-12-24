@@ -1745,6 +1745,48 @@ func TestPruneArchivedOrders(t *testing.T) {
 	}
 }
 
+// TestUpdateOrderAndMatches checks that an order's metadata and its matches are
+// stored together or not at all.
+func TestUpdateOrderAndMatches(t *testing.T) {
+	boltdb, shutdown := newTestDB(t)
+	defer shutdown()
+	ord := randOrderForMarket(1, 2)
+	md := &db.OrderMetaData{Status: order.OrderStatusBooked, Host: "dex.example", Proof: db.OrderProof{DEXSig: randBytes(73)}}
+	if err := boltdb.UpdateOrder(&db.MetaOrder{MetaData: md, Order: ord}); err != nil {
+		t.Fatal(err)
+	}
+	matches := make([]*db.MetaMatch, 2)
+	for i := range matches {
+		m := ordertest.RandomUserMatch()
+		m.OrderID, m.Status = ord.ID(), order.MakerSwapCast
+		matches[i] = &db.MetaMatch{MetaData: &db.MatchMetaData{DEX: md.Host, Base: 1, Quote: 2}, UserMatch: m}
+	}
+	md.ChangeCoin = randBytes(36)
+	for _, valid := range []bool{false, true} {
+		matches[1].MetaData.Quote = 1 // same as Base: refused
+		if valid {
+			matches[1].MetaData.Quote = 2
+		}
+		if err := boltdb.UpdateOrderAndMatches(ord.ID(), md, matches); (err == nil) != valid {
+			t.Fatalf("valid %t, error %v", valid, err)
+		}
+		mord, err := boltdb.Order(ord.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, err := boltdb.MatchesForOrder(ord.ID(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changeStored := bytes.Equal(mord.MetaData.ChangeCoin, md.ChangeCoin); changeStored != valid || (len(stored) == 2) != valid || !valid && len(stored) != 0 {
+			t.Fatalf("valid %t: change coin stored %t, %d matches stored", valid, changeStored, len(stored))
+		}
+	}
+	if err := boltdb.UpdateOrderAndMatches(ordertest.RandomOrderID(), md, matches); err == nil {
+		t.Fatal("no error for an unknown order")
+	}
+}
+
 // TestRestoreMatchStatus checks the status that a match set back by a repeated
 // audit is loaded with, and that other matches keep theirs.
 func TestRestoreMatchStatus(t *testing.T) {

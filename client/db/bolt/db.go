@@ -1605,6 +1605,37 @@ func matchBucket(mb, archivedMB *bbolt.Bucket, metaID []byte, active bool) (*bbo
 // UpdateMatch updates the match information in the database. Any existing
 // entry for the same match ID will be overwritten without indication.
 func (db *BoltDB) UpdateMatch(m *dexdb.MetaMatch) error {
+	return db.matchesUpdate(func(mb, archivedMB *bbolt.Bucket) error {
+		return updateMatch(mb, archivedMB, m)
+	})
+}
+
+// UpdateOrderAndMatches updates an order's metadata and matches in one
+// transaction.
+func (db *BoltDB) UpdateOrderAndMatches(oid order.OrderID, md *dexdb.OrderMetaData, matches []*dexdb.MetaMatch) error {
+	return db.Update(func(tx *bbolt.Tx) error {
+		ob, archivedOB := tx.Bucket(activeOrdersBucket), tx.Bucket(archivedOrdersBucket)
+		mb, archivedMB := tx.Bucket(activeMatchesBucket), tx.Bucket(archivedMatchesBucket)
+		if ob == nil || archivedOB == nil || mb == nil || archivedMB == nil {
+			return errors.New("failed to open the orders and matches buckets")
+		}
+		oBkt, err := updateOrderBucket(ob, archivedOB, oid, md.Status)
+		if err != nil {
+			return fmt.Errorf("UpdateOrderAndMatches: %w", err)
+		}
+		if err := updateOrderMetaData(oBkt, md); err != nil {
+			return err
+		}
+		for _, m := range matches {
+			if err := updateMatch(mb, archivedMB, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func updateMatch(mb, archivedMB *bbolt.Bucket, m *dexdb.MetaMatch) error {
 	match, md := m.UserMatch, m.MetaData
 	if md.Quote == md.Base {
 		return fmt.Errorf("quote and base asset cannot be the same")
@@ -1612,27 +1643,25 @@ func (db *BoltDB) UpdateMatch(m *dexdb.MetaMatch) error {
 	if md.DEX == "" {
 		return fmt.Errorf("empty DEX not allowed")
 	}
-	return db.matchesUpdate(func(mb, archivedMB *bbolt.Bucket) error {
-		metaID := m.MatchOrderUniqueID()
-		active := dexdb.MatchIsActive(m.UserMatch, &m.MetaData.Proof)
-		mBkt, err := matchBucket(mb, archivedMB, metaID, active)
-		if err != nil {
-			return err
-		}
+	metaID := m.MatchOrderUniqueID()
+	active := dexdb.MatchIsActive(m.UserMatch, &m.MetaData.Proof)
+	mBkt, err := matchBucket(mb, archivedMB, metaID, active)
+	if err != nil {
+		return err
+	}
 
-		return newBucketPutter(mBkt).
-			put(baseKey, uint32Bytes(md.Base)).
-			put(quoteKey, uint32Bytes(md.Quote)).
-			put(statusKey, []byte{byte(match.Status)}).
-			put(dexKey, []byte(md.DEX)).
-			put(updateTimeKey, uint64Bytes(timeNow())).
-			put(proofKey, md.Proof.Encode()).
-			put(orderIDKey, match.OrderID[:]).
-			put(matchIDKey, match.MatchID[:]).
-			put(matchKey, order.EncodeMatch(match)).
-			put(stampKey, uint64Bytes(md.Stamp)).
-			err()
-	})
+	return newBucketPutter(mBkt).
+		put(baseKey, uint32Bytes(md.Base)).
+		put(quoteKey, uint32Bytes(md.Quote)).
+		put(statusKey, []byte{byte(match.Status)}).
+		put(dexKey, []byte(md.DEX)).
+		put(updateTimeKey, uint64Bytes(timeNow())).
+		put(proofKey, md.Proof.Encode()).
+		put(orderIDKey, match.OrderID[:]).
+		put(matchIDKey, match.MatchID[:]).
+		put(matchKey, order.EncodeMatch(match)).
+		put(stampKey, uint64Bytes(md.Stamp)).
+		err()
 }
 
 // ActiveMatches retrieves the matches that are in an active state, which is
