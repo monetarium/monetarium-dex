@@ -106,6 +106,9 @@ type matchTracker struct {
 	// request. Additional requests will just error and they don't really care
 	// if we redeem as taker anyway.
 	matchCompleteSent bool
+	// awaitingRefundRate is true while refundAtServerRate asks servers for the
+	// match's refund fee rate.
+	awaitingRefundRate bool
 
 	// The fields below need to be modified without the parent trackedTrade's
 	// mutex being write locked, so they have dedicated mutexes.
@@ -1940,6 +1943,9 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 		// Ensures that redemption search is not started if locktime has expired.
 		// If we've already started redemption search for this match, the search
 		// will be aborted if/when auto-refund succeeds.
+		if match.awaitingRefundRate {
+			return nil // refundAtServerRate refunds it
+		}
 		if t.isRefundable(ctx, match) { // does not matter if revoked
 			c.log.Debugf("Refundable match %s for order %v (%v)", match, t.ID(), side)
 			refunds = append(refunds, match)
@@ -2113,25 +2119,10 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 	}
 
 	if len(refunds) > 0 {
-		didUnlock, err := t.wallets.fromWallet.refreshUnlock()
-		if err != nil { // Just log it and try anyway.
-			c.log.Errorf("refreshUnlock error refunding %s: %v", t.wallets.fromWallet.Symbol, err)
-		}
-		if didUnlock {
-			c.log.Infof("Unexpected unlock needed for the %s wallet while sending a refund", t.wallets.fromWallet.Symbol)
-		}
-		refunded, err := c.refundMatches(t, refunds)
-		corder := t.coreOrderInternal()
-		ui := t.wallets.fromWallet.Info().UnitInfo
-		if err != nil {
+		if feeRate := c.refundFeeRate(t); feeRate == 0 {
+			c.refundAtServerRate(t, refunds)
+		} else if err := c.sendRefunds(t, refunds, feeRate); err != nil {
 			errs.addErr(err)
-			subject, details := c.formatDetails(TopicRefundFailure,
-				ui.ConventionalString(refunded), ui.Conventional.Unit, makeOrderToken(t.token()))
-			t.notify(newOrderNote(TopicRefundFailure, subject, details, db.ErrorLevel, corder))
-		} else {
-			subject, details := c.formatDetails(TopicMatchesRefunded,
-				ui.ConventionalString(refunded), ui.Conventional.Unit, makeOrderToken(t.token()))
-			t.notify(newOrderNote(TopicMatchesRefunded, subject, details, db.WarningLevel, corder))
 		}
 	}
 
@@ -3230,11 +3221,97 @@ func (t *trackedTrade) findMakersRedemption(ctx context.Context, match *matchTra
 	}()
 }
 
+// refundFeeRate is the fee rate for the trade's refunds: the server's maximum
+// for an account asset, else the wallet's or a synced book's. It is zero if only
+// a request to a server can tell.
+//
+// This method MUST be called with the trackedTrade mutex lock held.
+func (c *Core) refundFeeRate(t *trackedTrade) uint64 {
+	if _, is := t.accountRefunder(); is && t.metaData.MaxFeeRate != 0 {
+		return t.metaData.MaxFeeRate
+	}
+	return c.feeSuggestionNoRequest(t.wallets.fromWallet.AssetID, c.dexConnections())
+}
+
+// refundAtServerRate refunds the matches once servers were asked for a fee rate,
+// at whatever rate the wallet picks if none has one. A server that does not
+// answer takes a minute to time out, so nothing waits for this but shutdown.
+//
+// This method modifies match fields and MUST be called with the trackedTrade
+// mutex lock held for writes.
+func (c *Core) refundAtServerRate(t *trackedTrade, matches []*matchTracker) {
+	for _, match := range matches {
+		match.awaitingRefundRate = true
+	}
+	assetID := t.wallets.fromWallet.AssetID
+
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		feeRate := c.feeSuggestionAny(assetID)
+
+		refund := func() error {
+			t.tickLock.Lock() // no tick is about to redeem a match refunded here
+			defer t.tickLock.Unlock()
+			t.mtx.Lock()
+			defer t.mtx.Unlock()
+			// Not c.ctx alone: a shutdown lets the refund finish.
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), 40*time.Second)
+			defer cancel()
+			var refunds []*matchTracker
+			for _, match := range matches {
+				match.awaitingRefundRate = false
+				// The match may have been redeemed or the wallet replaced meanwhile. A
+				// later tick refunds a match whose wallet is not ready.
+				if t.isRefundable(ctx, match) {
+					refunds = append(refunds, match)
+				}
+			}
+			if len(refunds) == 0 {
+				return nil
+			}
+			return c.sendRefunds(t, refunds, feeRate)
+		}
+		if err := refund(); err != nil {
+			c.log.Errorf("%s refund: %v", t.dc.acct.host, err)
+		}
+		c.updateAssetBalance(assetID)
+	}()
+}
+
+// sendRefunds unlocks the wallet if needed, refunds the matches and notifies the
+// user of the result.
+//
+// This method modifies match fields and MUST be called with the trackedTrade
+// mutex lock held for writes.
+func (c *Core) sendRefunds(t *trackedTrade, refunds []*matchTracker, feeRate uint64) error {
+	didUnlock, err := t.wallets.fromWallet.refreshUnlock()
+	if err != nil { // Just log it and try anyway.
+		c.log.Errorf("refreshUnlock error refunding %s: %v", t.wallets.fromWallet.Symbol, err)
+	}
+	if didUnlock {
+		c.log.Infof("Unexpected unlock needed for the %s wallet while sending a refund", t.wallets.fromWallet.Symbol)
+	}
+	refunded, err := c.refundMatches(t, refunds, feeRate)
+	corder := t.coreOrderInternal()
+	ui := t.wallets.fromWallet.Info().UnitInfo
+	if err != nil {
+		subject, details := c.formatDetails(TopicRefundFailure,
+			ui.ConventionalString(refunded), ui.Conventional.Unit, makeOrderToken(t.token()))
+		t.notify(newOrderNote(TopicRefundFailure, subject, details, db.ErrorLevel, corder))
+		return err
+	}
+	subject, details := c.formatDetails(TopicMatchesRefunded,
+		ui.ConventionalString(refunded), ui.Conventional.Unit, makeOrderToken(t.token()))
+	t.notify(newOrderNote(TopicMatchesRefunded, subject, details, db.WarningLevel, corder))
+	return nil
+}
+
 // refundMatches will send refund transactions for the specified matches.
 //
 // This method modifies match fields and MUST be called with the trackedTrade
 // mutex lock held for writes.
-func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker) (uint64, error) {
+func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate uint64) (uint64, error) {
 	errs := newErrorSet("refundMatches: order %s - ", t.ID())
 
 	refundWallet := t.wallets.fromWallet // refunding to our wallet
@@ -3269,14 +3346,6 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker) (uint64, 
 		swapCoinString := coinIDString(assetID, swapCoinID)
 		c.log.Infof("Refunding %s contract %s for match %s (%s)",
 			symbol, swapCoinString, match, matchFailureReason)
-
-		var feeRate uint64
-		if _, is := t.accountRefunder(); is {
-			feeRate = t.metaData.MaxFeeRate
-		}
-		if feeRate == 0 {
-			feeRate = c.feeSuggestionAny(assetID) // includes wallet itself
-		}
 
 		refundCoin, err := refundWallet.Refund(swapCoinID, contractToRefund, feeRate)
 		if err != nil {

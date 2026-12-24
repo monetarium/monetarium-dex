@@ -441,6 +441,9 @@ func (w *xcWallet) Connect() error {
 			return fmt.Errorf("DepositAddress error: %w", err)
 		}
 	}
+	if w.disabled { // while connecting; Disconnect would do nothing now
+		return fmt.Errorf(walletDisabledErrStr, strings.ToUpper(unbip(w.AssetID)))
+	}
 	w.feeRate() // prime the feeState
 	w.hookedUp = true
 	w.syncStatus = ss
