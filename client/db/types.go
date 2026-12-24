@@ -494,10 +494,17 @@ func (m *MetaMatch) MatchOrderUniqueID() []byte {
 	return hashKey(append(m.MatchID[:], m.OrderID[:]...))
 }
 
+// IsCancelMatch is true for a match with a cancel order. It starts complete and
+// has no swap. A trade match can also be complete without an InitSig, when the
+// server's ack of our init request was lost, but it has our contract.
+func IsCancelMatch(match *order.UserMatch, proof *MatchProof) bool {
+	return match.Status == order.MatchComplete && len(proof.Auth.InitSig) == 0 && len(proof.ContractData) == 0
+}
+
 // MatchIsActive returns false (i.e. the match is inactive) if any: (1) status
-// is MatchConfirmed OR InitSig unset, signaling a cancel order match, which is
-// never active, (2) the match is refunded, or (3) it is revoked and this side
-// of the match requires no further action like refund or auto-redeem.
+// is MatchConfirmed OR it is a cancel order match, which is never active, (2)
+// the match is refunded, or (3) it is revoked and this side of the match
+// requires no further action like refund or auto-redeem.
 func MatchIsActive(match *order.UserMatch, proof *MatchProof) bool {
 	// MatchComplete only means inactive if: (a) cancel order match or (b) the
 	// redeem request was accepted for trade orders. A cancel order match starts
@@ -509,7 +516,7 @@ func MatchIsActive(match *order.UserMatch, proof *MatchProof) bool {
 	}
 
 	// Cancel match
-	if match.Status == order.MatchComplete && len(proof.Auth.InitSig) == 0 {
+	if IsCancelMatch(match, proof) {
 		return false
 	}
 

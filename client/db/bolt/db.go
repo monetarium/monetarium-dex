@@ -1756,8 +1756,9 @@ func loadMatchBucket(mBkt *bbolt.Bucket, excludeCancels bool) (*dexdb.MetaMatch,
 		return nil, fmt.Errorf("error decoding proof: %w", err)
 	}
 	// A cancel match for a taker (the cancel) order is complete with no
-	// InitSig. Unfortunately, the trade Address was historically set.
-	if excludeCancels && (len(proof.Auth.InitSig) == 0 && match.Status == order.MatchComplete) {
+	// InitSig and no contract of ours. Unfortunately, the trade Address was
+	// historically set.
+	if excludeCancels && dexdb.IsCancelMatch(match, proof) {
 		return nil, nil
 	}
 	restoreMatchStatus(match, proof)
