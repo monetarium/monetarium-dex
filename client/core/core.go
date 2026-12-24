@@ -7853,7 +7853,9 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 							// The match may be revoked by server. Only refund possible now.
 							return
 						}
-						match.counterSwap = auditInfo
+						if match.counterSwap == nil { // else another contract was audited meanwhile
+							match.counterSwap = auditInfo
+						}
 						match.swapErr = nil // unblock tick actions
 						c.log.Infof("Successfully re-validated counterparty contract %v (%s)",
 							contractStr, unbip(toAssetID))

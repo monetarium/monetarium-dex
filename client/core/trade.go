@@ -3439,12 +3439,15 @@ func (t *trackedTrade) processAuditMsg(msgID uint64, audit *msgjson.Audit) error
 			return
 		}
 
-		// The audit succeeded. Update and store match data.
+		// The audit succeeded. Update and store match data, unless this is a
+		// repeated audit or another contract has been audited since.
 		t.mtx.Lock()
 		auth := &match.MetaData.Proof.Auth
-		auth.AuditStamp, auth.AuditSig = audit.Time, audit.Sig
-		t.notify(newMatchNote(TopicAudit, "", "", db.Data, t, match))
-		err = t.db.UpdateMatch(&match.MetaMatch)
+		if len(auth.AuditSig) == 0 && bytes.Equal(match.MetaData.Proof.CounterContract, audit.Contract) {
+			auth.AuditStamp, auth.AuditSig = audit.Time, audit.Sig
+			t.notify(newMatchNote(TopicAudit, "", "", db.Data, t, match))
+			err = t.db.UpdateMatch(&match.MetaMatch)
+		}
 		t.mtx.Unlock()
 		if err != nil {
 			t.dc.log.Errorf("Error updating database for match %s: %v", match, err)
@@ -3589,9 +3592,31 @@ func (t *trackedTrade) auditContract(match *matchTracker, coinID, contract, txDa
 		return fmt.Errorf("lock time too early. Need %s, got %s", reqLockTime, auditInfo.Expiration)
 	}
 
+	// Not during a tick, which may be about to swap against the contract that it
+	// has just checked the confirmations of.
+	t.tickLock.Lock()
+	defer t.tickLock.Unlock()
 	t.mtx.Lock()
 	defer t.mtx.Unlock()
 	proof := &match.MetaData.Proof
+
+	// The search may have taken long, and audits may be repeated or run at once.
+	// An audit only moves the match forward. As taker, another contract may also
+	// replace the maker's first one as long as ours is not out.
+	expected, counterSwapID := order.NewlyMatched, proof.MakerSwap
+	if match.Side == order.Maker {
+		expected, counterSwapID = order.MakerSwapCast, proof.TakerSwap
+	}
+	if match.Status != expected {
+		if bytes.Equal(counterSwapID, coinID) && bytes.Equal(proof.CounterContract, contract) {
+			return nil // already audited
+		}
+		if match.Side == order.Maker || match.Status != order.MakerSwapCast || len(proof.ContractData) != 0 {
+			return fmt.Errorf("contract coin %v (%s) audited too late: match %s is in status %s with another contract",
+				contractID, contractSymb, match, match.Status)
+		}
+	}
+
 	if match.Side == order.Maker {
 		// Check that the secret hash is correct.
 		if !bytes.Equal(proof.SecretHash, auditInfo.SecretHash) {
@@ -3608,6 +3633,7 @@ func (t *trackedTrade) auditContract(match *matchTracker, coinID, contract, txDa
 	}
 	proof.CounterTxData = txData
 	proof.CounterContract = contract
+	proof.Auth.AuditStamp, proof.Auth.AuditSig = 0, nil // of another audit, if any
 	match.counterSwap = auditInfo
 
 	err = t.db.UpdateMatch(&match.MetaMatch)
