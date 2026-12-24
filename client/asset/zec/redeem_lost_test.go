@@ -1,7 +1,9 @@
 package zec
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -26,7 +28,7 @@ func TestConfirmLostRedeemSpent(t *testing.T) {
 	newTx := func(sigScript []byte) *dexzec.Tx {
 		return dexzec.NewTxFromMsgTx(&wire.MsgTx{
 			Version: 5,
-			TxIn:    []*wire.TxIn{wire.NewTxIn(wire.NewOutPoint(tTxHash, 0), sigScript, nil)},
+			TxIn:    []*wire.TxIn{wire.NewTxIn(wire.NewOutPoint(tTxHash, 1), sigScript, nil)},
 			TxOut:   []*wire.TxOut{wire.NewTxOut(1e8, encode.RandomBytes(25))},
 		}, dexzec.MaxExpiryHeight)
 	}
@@ -42,7 +44,7 @@ func TestConfirmLostRedeemSpent(t *testing.T) {
 
 	redemption := &asset.Redemption{
 		Spends: &asset.AuditInfo{
-			Coin:       btc.NewOutput(tTxHash, 0, 1e8),
+			Coin:       btc.NewOutput(tTxHash, 1, 1e8),
 			Contract:   contract,
 			Recipient:  addr.String(),
 			Expiration: lockTime,
@@ -55,10 +57,18 @@ func TestConfirmLostRedeemSpent(t *testing.T) {
 		cl.responses = make(map[string][]any)
 		cl.queueResponse("gettransaction", tErr)
 		cl.queueResponse("gettxout", nil)
-		cl.queueResponse("gettxout", txOutInBlocks) // without the mempool
+		cl.queueResponse("gettxout", func(args []json.RawMessage) (json.RawMessage, error) {
+			if got := fmt.Sprintf("%s", args); got != fmt.Sprintf("[%q 1 false]", tTxHash) { // without the mempool
+				t.Errorf("wrong output asked for: %s", got)
+			}
+			if err, is := txOutInBlocks.(error); is {
+				return nil, err
+			}
+			return json.Marshal(txOutInBlocks)
+		})
 		cl.queueResponse("getrawtransaction", contractTx)
-		cl.queueResponse("getblock", getBlock)
 		cl.queueResponse("getblock", blockHex(t, other)) // the last block
+		cl.queueResponse("getblock", getBlock)
 		return w.ConfirmRedemption(btc.ToCoinID(tTxHash, 1), redemption, 0)
 	}
 

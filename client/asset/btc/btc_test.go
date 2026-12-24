@@ -106,17 +106,18 @@ type msgBlockWithHeight struct {
 }
 
 type testData struct {
-	walletCfg     *baseWalletConfig
-	badSendHash   *chainhash.Hash
-	sendErr       error
-	sentRawTx     *wire.MsgTx
-	txOutRes      *btcjson.GetTxOutResult
-	txOutInBlocks *btcjson.GetTxOutResult // without the mempool
-	rawTxConfs    int64                   // of any transaction, as with an index
-	txOutErr      error
-	sigIncomplete bool
-	signFunc      func(*wire.MsgTx)
-	signMsgFunc   func([]json.RawMessage) (json.RawMessage, error)
+	walletCfg       *baseWalletConfig
+	badSendHash     *chainhash.Hash
+	sendErr         error
+	sentRawTx       *wire.MsgTx
+	txOutRes        *btcjson.GetTxOutResult
+	txOutInBlocks   *btcjson.GetTxOutResult // without the mempool
+	txOutInBlocksAt OutPoint
+	rawTxConfs      int64 // of any transaction, as with an index
+	txOutErr        error
+	sigIncomplete   bool
+	signFunc        func(*wire.MsgTx)
+	signMsgFunc     func([]json.RawMessage) (json.RawMessage, error)
 
 	blockchainMtx       sync.RWMutex
 	verboseBlocks       map[chainhash.Hash]*msgBlockWithHeight
@@ -279,6 +280,9 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 		return json.Marshal(c.badSendHash.String())
 	case methodGetTxOut:
 		if string(params[2]) == "false" {
+			if op := c.txOutInBlocksAt; string(params[0]) != fmt.Sprintf("%q", op.TxHash) || string(params[1]) != fmt.Sprint(op.Vout) {
+				return encodeOrError(nil, c.txOutErr)
+			}
 			return encodeOrError(c.txOutInBlocks, c.txOutErr)
 		}
 		return encodeOrError(c.txOutRes, c.txOutErr)
@@ -6183,7 +6187,7 @@ func TestReconfigure(t *testing.T) {
 func TestConfirmRedemption(t *testing.T) {
 	segwit := true
 	wallet, node, shutdown := tNewWallet(segwit, walletTypeRPC)
-	defer shutdown()
+	shutdown() // no block watcher
 	wallet.ctx = tCtx
 
 	swapVal := toSatoshi(5)

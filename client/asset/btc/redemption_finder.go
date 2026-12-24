@@ -218,7 +218,8 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 		pkScript:     pkScript,
 		contractHash: dexbtc.ExtractScriptHash(pkScript),
 	}
-	for i := len(blocks) - 1; i >= 0; i-- {
+	for n := range blocks {
+		i := (len(blocks) - n) % len(blocks) // the last block, then from the lowest up
 		discovered, err := r.searchBlockForRedemptions(ctx, map[OutPoint]*FindRedemptionReq{outPt: req}, *blocks[i])
 		if err != nil {
 			return fmt.Errorf("error searching block %s: %w", blocks[i], err)

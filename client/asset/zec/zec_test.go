@@ -1395,7 +1395,7 @@ func TestPreSwap(t *testing.T) {
 
 func TestConfirmRedemption(t *testing.T) {
 	w, cl, shutdown := tNewWallet()
-	defer shutdown()
+	shutdown() // the block watcher reads the context
 	defer cl.checkEmptiness(t)
 	w.ctx = tCtx
 

@@ -372,7 +372,9 @@ func CheckSpentInBlock(ctx context.Context, r RawRequester, txHash *chainhash.Ha
 		Confirmations int64 `json:"confirmations"`
 	}
 	err = Call(ctx, r, methodGetRawTransaction, anylist{txHash.String(), 1}, &tx)
-	if IsTxNotFoundErr(err) { // in a block, if the node has no transaction index
+	if IsTxNotFoundErr(err) {
+		// Not in the mempool. Without a transaction index, the node says the same
+		// of a contract in a block and of one that is gone.
 		return nil
 	}
 	if err != nil {
