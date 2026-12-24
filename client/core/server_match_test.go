@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"decred.org/dcrdex/client/asset"
+	"decred.org/dcrdex/dex"
 	"decred.org/dcrdex/dex/calc"
 	"decred.org/dcrdex/dex/encode"
 	"decred.org/dcrdex/dex/msgjson"
@@ -451,15 +452,17 @@ func TestExcessMatchTwoMessages(t *testing.T) {
 	}
 }
 
-// TestExpiredMakerSwap checks that a maker sends no swap that has expired
-// already, as when the server dates a match far back.
+// TestExpiredMakerSwap checks that a maker sends no swap when it is too late
+// to redeem the taker's, as when the server dates a match back.
 func TestExpiredMakerSwap(t *testing.T) {
+	// We do not redeem in the last eighth of the taker's lock time.
+	margin := dex.LockTimeTaker(dex.Testnet) / 8
 	for _, tt := range []struct {
-		left  time.Duration
+		left  time.Duration // of the taker's lock time
 		swaps int
-	}{{time.Hour, 1}, {-time.Minute, 0}} {
+	}{{margin + time.Minute, 1}, {margin - time.Minute, 0}, {-time.Minute, 0}} {
 		a := newTAudit(t, order.Maker, order.NewlyMatched)
-		stamp := uint64(time.Now().Add(tt.left - a.tracker.lockTimeMaker).UnixMilli())
+		stamp := uint64(time.Now().Add(tt.left - a.tracker.lockTimeTaker).UnixMilli())
 		a.match.MetaData.Proof.Auth.MatchStamp, a.match.MetaData.Stamp = stamp, stamp
 		a.allowSwap()
 		if _, err := a.rig.core.tick(a.tracker); err != nil {

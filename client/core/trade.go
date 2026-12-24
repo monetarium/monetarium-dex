@@ -1441,8 +1441,8 @@ func (t *trackedTrade) unspentContractAmounts() (amount uint64) {
 // In certain situations, the match should be revoked and the return will
 // indicate this. In particular, the situations are when the match is in
 // MakerSwapCast on the taker side and the maker's swap is found to be either
-// spent or expired, or if, on either side, our future contract would have an
-// expiry in the past.
+// spent or expired, or our future contract would have an expiry in the past, or
+// if a NewlyMatched match is too old for the maker to redeem the taker's swap.
 // Such matches are also not swappable.
 //
 // This method accesses match fields and MUST be called with the trackedTrade
@@ -1486,8 +1486,10 @@ func (t *trackedTrade) isSwappable(ctx context.Context, match *matchTracker) (re
 		if match.Side != order.Maker || len(match.MetaData.Proof.ContractData) != 0 {
 			return false, false
 		}
-		if lockTime := match.matchTime().Add(t.lockTimeMaker); time.Until(lockTime) < 0 {
-			t.dc.log.Errorf("Our contract would expire in the past (%v). REVOKING!", lockTime)
+		// The same margin as in isRedeemable: the taker's swap could not be
+		// redeemed any more, ours would only wait for its refund.
+		if lockTime := match.matchTime().Add(t.lockTimeTaker); time.Until(lockTime) < t.lockTimeTaker/8 {
+			t.dc.log.Errorf("Too late to redeem the taker's swap, which would expire at %v. REVOKING!", lockTime)
 			return false, true // REVOKE!
 		}
 		return true, false
