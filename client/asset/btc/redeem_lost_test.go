@@ -58,7 +58,11 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 		// The false branch of the contract can be chosen with the secret, if that is
 		// all zeros, and a non-segwit redeem can be given another form by others.
 		{name: "refunded, script as a redeem's", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
-			spender: "refund as redeem", spentHeight: 20, wantRefunded: true},
+			spender: "refund as redeem", spentHeight: tipHeight - 1, wantRefunded: true},
+		{name: "refunded in the last block", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
+			spender: "refund", spentHeight: tipHeight, wantErr: true},
+		{name: "redeemed in the last block", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
+			spender: "redeem", spentHeight: tipHeight, wantErr: true},
 		{name: "redeemed, secret not found", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
 			spender: "redeem as refund", spentHeight: 20, wantConfirmed: true},
 		{name: "refunded, a later block stamped early", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
@@ -152,16 +156,18 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 					t.Fatal("taken as redeemed with a block that was not read")
 				}
 			}
-			if tt.spender == "redeem" && tt.wantErr { // the searched blocks are not read again
+			if tt.spentHeight == 12 && tt.wantErr { // the searched blocks are not read again
 				node.noBlock = *node.mainchain[tt.contractHeight+10]
 				if _, err2 := wallet.ConfirmRedemption(lostID, redemption, 0); err2 == nil || err2.Error() != err.Error() {
 					t.Fatalf("second try: error %v, want %v", err2, err)
 				}
-				// A new block is.
+				// New blocks are.
 				in := wire.NewTxIn(wire.NewOutPoint(&contractHash, 0), nil, nil)
 				tx := makeRawTx([]dex.Bytes{randBytes(22)}, []*wire.TxIn{in})
 				tx.LockTime = uint32(lockTime.Unix())
 				_, block := node.addRawTx(tipHeight+1, tx)
+				block.Header.Timestamp = time.Now()
+				_, block = node.addRawTx(tipHeight+2, dummyTx())
 				block.Header.Timestamp = time.Now()
 				if _, err = wallet.ConfirmRedemption(lostID, redemption, 0); !errors.Is(err, asset.ErrSwapRefunded) {
 					t.Fatalf("refund in a new block: error %v", err)

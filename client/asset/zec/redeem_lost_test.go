@@ -33,8 +33,10 @@ func TestConfirmLostRedeemSpent(t *testing.T) {
 	redeemScript, _ := dexbtc.RedeemP2SHContract(contract, sig, pubkey, secret)
 	refund, redeem, other := newTx(refundScript), newTx(redeemScript), dummyTx()
 	refund.LockTime = uint32(lockTime.Unix())
-	_, block := cl.addRawTx(cl.getBestBlockHeight()+1, other)
-	block.Header.Timestamp = time.Now() // after the lock time
+	for i := 0; i < 2; i++ {
+		_, block := cl.addRawTx(cl.getBestBlockHeight()+1, dummyTx())
+		block.Header.Timestamp = time.Now() // after the lock time
+	}
 
 	redemption := &asset.Redemption{
 		Spends: &asset.AuditInfo{
@@ -50,6 +52,7 @@ func TestConfirmLostRedeemSpent(t *testing.T) {
 		cl.queueResponse("gettransaction", tErr)
 		cl.queueResponse("gettxout", nil)
 		cl.queueResponse("getblock", getBlock)
+		cl.queueResponse("getblock", blockHex(t, other)) // the last block
 		return w.ConfirmRedemption(btc.ToCoinID(tTxHash, 1), redemption, 0)
 	}
 

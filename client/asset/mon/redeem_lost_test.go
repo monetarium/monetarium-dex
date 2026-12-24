@@ -40,7 +40,7 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 		name           string
 		contractHeight int64 // 0 if not mined
 		lockTime       time.Duration
-		spender        string // "", "redeem", "refund", or a refund with a redeem\'s script
+		spender        string // "", "redeem", "refund", or a refund with a redeem's script
 		spentHeight    int64  // 0 if the spender is in the mempool
 		noBlock        int64  // this block cannot be read
 		contractErr    error  // from the lookup of the contract
@@ -62,7 +62,7 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 		{name: "refunded in the last block", contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: tipHeight, wantErr: true},
 		{name: "refund disapproved", contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: tipHeight - 1, disapproved: true, wantErr: true},
 		{name: "redeem disapproved", contractHeight: 10, lockTime: pastLock, spender: "redeem", spentHeight: tipHeight - 1, disapproved: true, wantErr: true},
-		{name: "refunded", contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: 20, wantRefunded: true},
+		{name: "refunded", contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: tipHeight - 1, wantRefunded: true},
 		{name: "redeemed", contractHeight: 10, lockTime: pastLock, spender: "redeem", spentHeight: 12, wantConfs: 29},
 		{name: "redeemed in the last block", contractHeight: 10, lockTime: pastLock, spender: "redeem", spentHeight: tipHeight, wantConfs: 1},
 		{name: "contract's block not read", contractHeight: 10, lockTime: pastLock, spender: "redeem", spentHeight: 12, noBlock: 10, wantErr: true},

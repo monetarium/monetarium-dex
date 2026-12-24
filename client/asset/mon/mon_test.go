@@ -436,11 +436,15 @@ func (c *tRPCClient) GetBlockHeaderVerbose(_ context.Context, blockHash *chainha
 	if next := c.blockchain.mainchain[int64(hdr.Height)+1]; next != nil {
 		nextHash = next.String()
 	}
+	var tipHeight int64
+	for height := range c.blockchain.mainchain {
+		tipHeight = max(tipHeight, height)
+	}
 	return &chainjson.GetBlockHeaderVerboseResult{
 		Height:        hdr.Height,
 		Hash:          blockHash.String(),
 		PreviousHash:  hdr.PrevBlock.String(),
-		Confirmations: 1, // just not -1, which indicates side chain
+		Confirmations: tipHeight - int64(hdr.Height) + 1, // never -1, which indicates side chain
 		NextHash:      nextHash,
 	}, nil
 }

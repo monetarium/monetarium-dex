@@ -7350,18 +7350,14 @@ func (dcr *ExchangeWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset
 			break
 		}
 		spendTx, spendBlock := outFound.spenderTx, outFound.spenderBlock
-		_, _, approved, err := dcr.blockHeader(dcr.ctx, spendBlock.hash)
+		spendHeader, _, approved, err := dcr.blockHeader(dcr.ctx, spendBlock.hash)
 		if err != nil {
 			return nil, err
 		}
 		if !approved {
 			return nil, fmt.Errorf("contract %s is spent in block %s, which is orphaned or disapproved", op, spendBlock.hash)
 		}
-		_, height, err := dcr.wallet.GetBestBlock(dcr.ctx)
-		if err != nil {
-			return nil, err
-		}
-		confs := uint64(max(height-spendBlock.height+1, 0))
+		confs := uint64(spendHeader.Confirmations) // not negative if approved
 		spendHash := spendTx.TxHash()
 		// The contract forces its lock time on a refund, and a redeem has none.
 		if int64(spendTx.LockTime) >= redemption.Spends.Expiration.Unix() {

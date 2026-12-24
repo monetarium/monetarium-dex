@@ -188,9 +188,11 @@ func (r *RedemptionFinder) FindRedemption(ctx context.Context, coinID dex.Bytes)
 // CheckRedeemed returns nil if the spent contract was redeemed, and
 // asset.ErrSwapRefunded if it was refunded. A refund can only be in a block
 // stamped after the lock time, so only those blocks are searched. If there are
-// none yet, it was redeemed. If there are, and the spender is in none of them,
+// none yet, it was redeemed, though to a full node perhaps only in the mempool.
+// If there are, and the spender is in none of them,
 // it was redeemed before if mined is true. Otherwise it is an error, as the
-// spender may be a refund in the mempool.
+// spender may be a refund in the mempool. A spender in the last block is an
+// error too, as a reorg could still make the contract redeemable.
 func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pkScript []byte, lockTime time.Time, mined bool) error {
 	height, err := r.getBestBlockHeight()
 	if err != nil {
@@ -200,12 +202,17 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 	lastSearched, searched := r.refundSearched[outPt]
 	r.mtx.RUnlock()
 	// Blocks can be stamped out of order, so one block that is not after the lock
-	// time does not end the walk.
+	// time does not end the walk. If the chain compares lock times with the median
+	// time of the last blocks, no refund is below medianTimeBlocks of them.
 	var blocks []*chainhash.Hash // highest first
+	var tip *chainhash.Hash
 	for early := 0; height >= 0 && early < medianTimeBlocks; height-- {
 		blockHash, err := r.getBlockHash(int64(height))
 		if err != nil {
 			return fmt.Errorf("getBlockHash error for height %d: %w", height, err)
+		}
+		if tip == nil {
+			tip = blockHash
 		}
 		if searched && *blockHash == lastSearched {
 			break
@@ -243,6 +250,9 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 		}
 		if spend == nil {
 			continue
+		}
+		if blocks[i] == tip {
+			return fmt.Errorf("contract %s is spent in the last block, waiting for one more", outPt)
 		}
 		// The contract forces its lock time on a refund, and a redeem has none.
 		if int64(spend.lockTime) >= lockTime.Unix() {
