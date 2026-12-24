@@ -615,7 +615,7 @@ func (client *simulationClient) quoteNode() string {
 // the taker's match must end, and the maker refunds.
 //
 // It needs a BTC or LTC quote wallet on each node, the default RPC wallets or
-// --quote1type spv with --quote2node delta. Without, the test that --all runs is
+// --quote1type spv with --quote2node beta. Without, the test that --all runs is
 // skipped and the others fail. No other miner may run on the quote chain
 // (NOMINER=1 for its harness).
 func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error) {
@@ -634,9 +634,15 @@ func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error
 		return nil
 	}
 	maker.isSeller, taker.isSeller = true, false
+	beaten := maker
+	if redemptionWins {
+		beaten = taker
+	}
+	beaten.quoteTxLoses = beaten.QuoteWalletType == WTSPVNative
+	defer func() { beaten.quoteTxLoses = false }()
 
 	quote, base := newHarnessCtrl(s.quote.id), newHarnessCtrl(s.base.id)
-	// The beta node's own mining address is that of the default beta wallet, client 1's.
+	// The beta node's own mining address is in its default wallet, a client's.
 	minerAddr, err := quote.output(s.ctx, "./alpha", "getnewaddress")
 	if err != nil {
 		return fmt.Errorf("no address to mine to: %w", err)
@@ -2220,8 +2226,12 @@ type simulationClient struct {
 	// Update after each test run to perform post-test balance
 	// change validation. Set to nil to NOT perform balance checks.
 	expectBalanceDiffs map[uint32]int64
-	lastOrder          []byte
-	filteredConn       *tConn
+	// quoteTxLoses leaves the immature part out of the quote balance. A native
+	// wallet keeps a transaction of ours that lost to one of the counterparty as
+	// unconfirmed, and counts its output there. It must not be available.
+	quoteTxLoses bool
+	lastOrder    []byte
+	filteredConn *tConn
 }
 
 var clientCounter uint32
@@ -2463,7 +2473,10 @@ func (s *simulationTest) updateBalances(client *simulationClient) error {
 		if err != nil {
 			return err
 		}
-		client.balances[a.id] = balances.Available + balances.Immature + balances.Locked
+		client.balances[a.id] = balances.Available + balances.Locked
+		if a.id != s.quote.id || !client.quoteTxLoses {
+			client.balances[a.id] += balances.Immature
+		}
 		client.log.Infof("Client %s %s balance: available %s, immature %s, locked %s.", client.name, a.symbol,
 			a.valFmt(balances.Available), a.valFmt(balances.Immature), a.valFmt(balances.Locked))
 		return nil
