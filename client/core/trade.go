@@ -87,9 +87,12 @@ type matchTracker struct {
 	trade       *order.Trade
 	counterSwap *asset.AuditInfo
 	// cancelRedemptionSearch should be set when taker starts searching for
-	// maker's redemption. Required to cancel a find redemption attempt if
-	// taker successfully executes a refund.
+	// maker's redemption. Required to cancel a find redemption attempt once
+	// the taker's refund is confirmed.
 	cancelRedemptionSearch context.CancelFunc
+	// firstSearch and lastSearch are when the first and the last search for the
+	// maker's redemption were started, since core was.
+	firstSearch, lastSearch time.Time
 
 	// confirmRedemptionNumTries is just used for logging.
 	confirmRedemptionNumTries int
@@ -1986,7 +1989,7 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 	defer t.tickLock.Unlock()
 	tLock = time.Since(tStart)
 
-	var swaps, redeems, refunds, revokes, searches, redemptionConfirms,
+	var swaps, redeems, refunds, revokes, searches, confirmedRefunds, unseenRefunds, redemptionConfirms,
 		dynamicSwapFeeConfirms, dynamicRedemptionFeeConfirms []*matchTracker
 	var sent, quoteSent, received, quoteReceived uint64
 
@@ -2000,6 +2003,19 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 		}
 		if !t.matchIsActive(match) {
 			return nil // either refunded or revoked requiring no action on this side of the match
+		}
+		if match.MetaData.Proof.RefundUnconfirmed { // nothing else to do for it
+			ctx, cancel := context.WithTimeout(c.ctx, 40*time.Second)
+			defer cancel()
+			switch t.watchRefund(ctx, match) {
+			case refundConfirmed:
+				confirmedRefunds = append(confirmedRefunds, match)
+			case refundNotSeen:
+				unseenRefunds = append(unseenRefunds, match)
+			case refundSearchDue:
+				searches = append(searches, match)
+			}
+			return ctx.Err()
 		}
 
 		// Inform shouldBeginFindRedemption without modifying the MatchProof.
@@ -2055,7 +2071,7 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 		// Check refundability before checking if to start finding redemption.
 		// Ensures that redemption search is not started if locktime has expired.
 		// If we've already started redemption search for this match, the search
-		// will be aborted if/when auto-refund succeeds.
+		// goes on until the refund is confirmed, see watchRefund.
 		if match.awaitingRefundRate {
 			return nil // refundAtServerRate refunds it
 		}
@@ -2142,7 +2158,7 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 		return assets, err
 	}
 
-	if len(swaps) > 0 || len(refunds) > 0 {
+	if len(swaps) > 0 || len(refunds) > 0 || len(confirmedRefunds) > 0 {
 		assets.count(t.wallets.fromWallet.AssetID)
 	}
 	if len(redeems) > 0 {
@@ -2152,6 +2168,7 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 
 	if !rmCancel && len(swaps) == 0 && len(refunds) == 0 && len(redeems) == 0 &&
 		len(revokes) == 0 && len(searches) == 0 && len(redemptionConfirms) == 0 &&
+		len(confirmedRefunds) == 0 && len(unseenRefunds) == 0 &&
 		len(dynamicSwapFeeConfirms) == 0 && len(dynamicRedemptionFeeConfirms) == 0 {
 		return assets, nil // nothing to do, don't acquire the write-lock
 	}
@@ -2237,6 +2254,13 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 		} else if err := c.sendRefunds(t, refunds, feeRate); err != nil {
 			errs.addErr(err)
 		}
+	}
+
+	for _, match := range confirmedRefunds {
+		t.endRefundWatch(match, true)
+	}
+	for _, match := range unseenRefunds {
+		t.endRefundWatch(match, false)
 	}
 
 	if len(searches) > 0 {
@@ -3272,17 +3296,21 @@ func (t *trackedTrade) findMakersRedemption(ctx context.Context, match *matchTra
 		return
 	}
 
-	// NOTE: Use Core's ctx to auto-cancel this search when Core is shut down.
-	ctx, cancel := context.WithCancel(ctx)
-	match.cancelRedemptionSearch = cancel
-	swapCoinID := dex.Bytes(match.MetaData.Proof.TakerSwap)
-	swapContract := dex.Bytes(match.MetaData.Proof.ContractData)
-
 	wallet := t.wallets.fromWallet
 	if !wallet.connected() {
 		t.dc.log.Errorf("Cannot find redemption with wallet not connected")
 		return
 	}
+
+	// NOTE: Use Core's ctx to auto-cancel this search when Core is shut down.
+	ctx, cancel := context.WithCancel(ctx)
+	match.cancelRedemptionSearch = cancel
+	match.lastSearch = time.Now()
+	if match.firstSearch.IsZero() {
+		match.firstSearch = match.lastSearch
+	}
+	swapCoinID := dex.Bytes(match.MetaData.Proof.TakerSwap)
+	swapContract := dex.Bytes(match.MetaData.Proof.ContractData)
 
 	// Run redemption finder in goroutine.
 	go func() {
@@ -3298,11 +3326,13 @@ func (t *trackedTrade) findMakersRedemption(ctx context.Context, match *matchTra
 		match.cancelRedemptionSearch = nil
 		symbol, assetID := wallet.Symbol, wallet.AssetID
 
+		refunded := len(match.MetaData.Proof.RefundCoin) != 0
 		if err != nil {
-			// Ignore the error if we've refunded, the error would likely be context
-			// canceled or secret parse error (if redemption search encountered the
-			// refund before the search could be canceled).
-			if len(match.MetaData.Proof.RefundCoin) == 0 {
+			// An error is expected if we've refunded: context canceled, or a
+			// secret parse error if the search encountered the refund.
+			if refunded {
+				t.dc.log.Debugf("No redemption found after the refund of match %s: %v", match, err)
+			} else {
 				t.dc.log.Errorf("Error finding redemption of taker's %s contract %s (%s) for order %s, match %s: %v.",
 					symbol, coinIDString(assetID, swapCoinID), swapContract, t.ID(), match, err)
 			}
@@ -3316,13 +3346,21 @@ func (t *trackedTrade) findMakersRedemption(ctx context.Context, match *matchTra
 		}
 
 		proof := &match.MetaData.Proof
+		if refunded && !proof.RefundUnconfirmed {
+			t.dc.log.Errorf("Ignoring a redemption found after the refund of match %s was done", match)
+			return
+		}
 		if !t.wallets.toWallet.ValidateSecret(secret, proof.SecretHash) {
 			t.dc.log.Errorf("Found invalid redemption of taker's %s contract %s (%s) for order %s, match %s: invalid secret %s, hash %s.",
 				symbol, coinIDString(assetID, swapCoinID), swapContract, t.ID(), match, secret, proof.SecretHash)
 			return
 		}
 
-		if t.isMarketBuy() {
+		if refunded { // the reserves were unlocked when the refund was sent
+			t.dc.log.Warnf("The maker's redemption has beaten our refund %s of match %s",
+				coinIDString(assetID, proof.RefundCoin), match)
+			proof.RefundCoin, proof.RefundUnconfirmed = nil, false
+		} else if t.isMarketBuy() {
 			t.unlockRefundFraction(1, uint64(len(t.matches)))
 		} else {
 			t.unlockRefundFraction(match.Quantity, t.Trade().Quantity)
@@ -3359,6 +3397,93 @@ func (c *Core) refundFeeRate(t *trackedTrade) uint64 {
 		return t.metaData.MaxFeeRate
 	}
 	return c.feeSuggestionNoRequest(t.wallets.fromWallet.AssetID, c.dexConnections())
+}
+
+const (
+	// refundSearchInterval is the time between searches for the maker's
+	// redemption while our refund is not confirmed. A search that keeps running,
+	// as with an SPV wallet, sees every new block itself.
+	refundSearchInterval = 10 * time.Minute
+	// A refund that is never seen confirmed is watched until refundWatchTime after
+	// the maker's lock time, when the maker's swap can be refunded, and for
+	// refundSearchTime at least after a start.
+	refundWatchTime  = 24 * time.Hour
+	refundSearchTime = time.Hour
+)
+
+// refundState is what tick has to do for a refund that is not confirmed yet.
+type refundState uint8
+
+const (
+	refundPending refundState = iota
+	refundConfirmed
+	refundSearchDue
+	refundNotSeen // and not to be watched any more
+)
+
+// watchRefund checks on the taker's refund, which the maker's redemption may
+// still beat, until our wallet has its first confirmation.
+//
+// This method accesses match fields and MUST be called with the trackedTrade
+// mutex lock held for reads.
+func (t *trackedTrade) watchRefund(ctx context.Context, match *matchTracker) refundState {
+	wallet, proof := t.wallets.fromWallet, &match.MetaData.Proof
+	if !wallet.connected() {
+		return refundPending
+	}
+	confs, err := wallet.RegFeeConfirmations(ctx, dex.Bytes(proof.RefundCoin))
+	if err == nil && int32(confs) > 0 { // negative if it conflicts with a mined one
+		return refundConfirmed
+	}
+	if err != nil {
+		t.dc.log.Debugf("No confirmations of refund %s of match %s: %v",
+			coinIDString(wallet.AssetID, proof.RefundCoin), match, err)
+	}
+
+	// Ended searches count too: if the contract was spent by another refund of
+	// ours, each search ends with an error when it meets that one.
+	if time.Since(match.matchTime().Add(t.lockTimeMaker)) > refundWatchTime &&
+		!match.firstSearch.IsZero() && time.Since(match.firstSearch) > refundSearchTime &&
+		wallet.checkPeersAndSyncStatus() == nil {
+		confs, spent, err := wallet.swapConfirmations(ctx, proof.TakerSwap, proof.ContractData, match.MetaData.Stamp)
+		// An SPV wallet reports no error and no confirmations if it cannot find
+		// the contract.
+		if unspent := err == nil && !spent && confs > 0; !unspent && ctx.Err() == nil {
+			return refundNotSeen
+		}
+	}
+
+	if match.cancelRedemptionSearch == nil && time.Since(match.lastSearch) > refundSearchInterval {
+		return refundSearchDue
+	}
+	return refundPending
+}
+
+// endRefundWatch ends the watch of the taker's refund. The trackedTrade mutex
+// MUST be locked.
+func (t *trackedTrade) endRefundWatch(match *matchTracker, confirmed bool) {
+	proof := &match.MetaData.Proof
+	if !proof.RefundUnconfirmed {
+		return // the maker's redemption was found meanwhile
+	}
+	proof.RefundUnconfirmed = false
+	if match.cancelRedemptionSearch != nil {
+		match.cancelRedemptionSearch()
+	}
+	if err := t.db.UpdateMatch(&match.MetaMatch); err != nil {
+		t.dc.log.Errorf("error storing match info in database: %v", err)
+	}
+	wallet := t.wallets.fromWallet
+	refund := coinIDString(wallet.AssetID, proof.RefundCoin)
+	if confirmed {
+		t.dc.log.Infof("Refund %s of match %s is confirmed", refund, match)
+		t.notify(newMatchNote(TopicConfirms, "", "", db.Data, t, match))
+		return
+	}
+	t.dc.log.Errorf("Refund %s of match %s was never seen confirmed", refund, match)
+	ticker := strings.ToUpper(wallet.Symbol)
+	subject, details := t.formatDetails(TopicRefundNotConfirmed, ticker, refund, makeOrderToken(t.token()), ticker)
+	t.notify(newOrderNote(TopicRefundNotConfirmed, subject, details, db.ErrorLevel, t.coreOrderInternal()))
 }
 
 // refundAtServerRate refunds the matches once servers were asked for a fee rate,
@@ -3510,23 +3635,23 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 			t.unlockRefundFraction(match.Quantity, t.Trade().Quantity)
 		}
 
-		// Refund successful, cancel any previously started attempt to find
-		// counter-party's redemption.
-		if match.cancelRedemptionSearch != nil {
-			match.cancelRedemptionSearch()
-		}
 		if t.Trade().Sell {
 			refundedQty += match.Quantity
 		} else {
 			refundedQty += calc.BaseToQuote(match.Rate, match.Quantity)
 		}
 		match.MetaData.Proof.RefundCoin = []byte(refundCoin)
+		// The maker's redemption may still get on chain instead of a taker's
+		// refund. Nobody can redeem a maker's contract without the secret, which
+		// is only shown by redeeming.
+		match.MetaData.Proof.RefundUnconfirmed = match.Side == order.Taker
 		match.MetaData.Proof.SelfRevoked = true // Set match as revoked.
 		err = t.db.UpdateMatch(&match.MetaMatch)
 		if err != nil {
 			errs.add("error storing match info in database: %v", err)
 		}
 	}
+	t.maybeReturnCoins() // the trade is not retired while a refund is watched
 
 	return refundedQty, errs.ifAny()
 }
@@ -3829,7 +3954,11 @@ func (t *trackedTrade) processRedemption(msgID uint64, redemption *msgjson.Redem
 		// As taker, this step is important because we validate that the
 		// provided secret corresponds to the secret hash in our contract. If we
 		// have found the redemption on our own, the match has moved on already.
-		if match.Status == order.TakerSwapCast {
+		// If our refund was sent, only one of the two can be on chain, which the
+		// server does not decide: look for the redemption at the next tick.
+		if len(match.MetaData.Proof.RefundCoin) != 0 {
+			match.lastSearch = time.Time{}
+		} else if match.Status == order.TakerSwapCast {
 			err = t.processMakersRedemption(match, redemption.CoinID, redemption.Secret)
 			if err != nil {
 				errs.addErr(err)

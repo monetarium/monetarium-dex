@@ -205,6 +205,10 @@ var originLocale = map[Topic]*translation{
 		subject:  intl.Translation{T: "Match resolution error"},
 		template: intl.Translation{T: "%d matches reported by %s were not found for %s.", Notes: "args: [count, host, token]"},
 	},
+	TopicRefundNotConfirmed: {
+		subject:  intl.Translation{T: "Refund not confirmed"},
+		template: intl.Translation{T: "The %s refund %s for order %s was never seen confirmed and is not watched any more. Check your %s wallet.", Notes: "args: [ticker, coin ID, token, ticker]"},
+	},
 	TopicMatchRefused: {
 		subject:  intl.Translation{T: "Match refused"},
 		template: intl.Translation{T: "A match for order %s reported by %s was refused: %v", Notes: "args: [token, host, reason]"},

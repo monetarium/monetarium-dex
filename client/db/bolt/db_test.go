@@ -1887,3 +1887,51 @@ func TestOrderLotSizeKey(t *testing.T) {
 	}
 	check(0)
 }
+
+// TestRefundUnconfirmedKey checks that a match whose refund is not confirmed yet
+// is loaded as an active one, that it is archived once the refund is, and that
+// the match of an older version, stored without the key, needs nothing more.
+func TestRefundUnconfirmedKey(t *testing.T) {
+	boltdb, shutdown := newTestDB(t)
+	defer shutdown()
+	const host = "host"
+	oid, mid := ordertest.RandomOrderID(), ordertest.RandomMatchID()
+	m := &db.MetaMatch{
+		MetaData: &db.MatchMetaData{DEX: host, Base: 42, Proof: db.MatchProof{ContractData: randBytes(36), TakerSwap: randBytes(36),
+			RefundCoin: randBytes(36), SelfRevoked: true, RefundUnconfirmed: true}},
+		UserMatch: &order.UserMatch{OrderID: oid, MatchID: mid, Side: order.Taker, Status: order.TakerSwapCast,
+			Quantity: 1, Rate: 1, Address: ordertest.RandomAddress()},
+	}
+	check := func(when string, active, unconfirmed bool) {
+		t.Helper()
+		actives, err := boltdb.ActiveMatches()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (len(actives) == 1) != active {
+			t.Errorf("%s: %d active matches", when, len(actives))
+		}
+		all, err := boltdb.MatchesForOrder(oid, true)
+		if err != nil || len(all) != 1 {
+			t.Fatalf("%s: %d matches, error %v", when, len(all), err)
+		}
+		if all[0].MetaData.Proof.RefundUnconfirmed != unconfirmed || len(all[0].MetaData.Proof.RefundCoin) == 0 {
+			t.Errorf("%s: unconfirmed %t, refund %x", when, !unconfirmed, all[0].MetaData.Proof.RefundCoin)
+		}
+	}
+	if err := boltdb.UpdateMatch(m); err != nil {
+		t.Fatal(err)
+	}
+	check("sent", true, true)
+	m.MetaData.Proof.RefundUnconfirmed = false
+	if err := boltdb.UpdateMatch(m); err != nil {
+		t.Fatal(err)
+	}
+	check("confirmed", false, false)
+	if err := boltdb.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(archivedMatchesBucket).Bucket(m.MatchOrderUniqueID()).Delete([]byte("refundUnconfirmed"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check("without the key", false, false)
+}
