@@ -395,7 +395,7 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 			Hash:   blkHash.String(),
 			Height: block.height,
 			// Confirmations: block.Confirmations,
-			// Time:          block.Time,
+			Time: block.msgBlock.Header.Timestamp.Unix(),
 		})
 	case methodLockUnspent:
 		if c.lockUnspentErr != nil {
@@ -6219,7 +6219,7 @@ func TestConfirmRedemption(t *testing.T) {
 		redemption:           redemption,
 		getTransactionResult: new(GetTransactionResult),
 	}, {
-		name:       "ok spent by someone but not sure who",
+		name:       "ok redeemed, lock time ahead",
 		coinID:     coinID,
 		redemption: redemption,
 		wantConfs:  requiredRedeemConfirms,

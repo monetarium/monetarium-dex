@@ -1598,8 +1598,8 @@ func (w *zecWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Redemp
 	}
 
 	// Redemption transaction is missing from the point of view of our node!
-	// Unlikely, but possible it was redeemed by another transaction. Check
-	// if the contract is still an unspent output.
+	// Unlikely, but possible it was redeemed by another transaction, or
+	// refunded. Check if the contract is still an unspent output.
 
 	swapHash, vout, err := decodeCoinID(redemption.Spends.Coin.ID())
 	if err != nil {
@@ -1611,10 +1611,15 @@ func (w *zecWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Redemp
 		return nil, newError(errNoTx, "error finding unspent contract %s with swap hash %v vout %d: %w", redemption.Spends.Coin.ID(), swapHash, vout, err)
 	}
 	if utxo == nil {
-		// TODO: Spent, but by who. Find the spending tx.
-		w.log.Warnf("Contract coin %v with swap hash %v vout %d spent by someone but not sure who.", redemption.Spends.Coin.ID(), swapHash, vout)
-		// Incorrect, but we will be in a loop of erroring if we don't
-		// return something.
+		pkScript, err := w.scriptHashScript(redemption.Spends.Contract)
+		if err != nil {
+			return nil, fmt.Errorf("error creating contract script: %w", err)
+		}
+		err = w.rf.CheckRedeemed(w.ctx, btc.NewOutPoint(swapHash, vout), pkScript, redemption.Spends.Expiration, false)
+		if err != nil {
+			return nil, fmt.Errorf("redemption transaction %s not found: %w", txHash, err)
+		}
+		w.log.Warnf("Contract %v:%d was redeemed, but the wallet does not know redemption transaction %s.", swapHash, vout, txHash)
 		return &asset.ConfirmRedemptionStatus{
 			Confs:  requiredRedeemConfirms,
 			Req:    requiredRedeemConfirms,

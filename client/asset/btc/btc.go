@@ -6545,7 +6545,8 @@ func msgTxFromBytes(txB []byte) (*wire.MsgTx, error) {
 // this is very straightforward. However, with fluxuating fees, there's the
 // possibility that the tx is never mined and eventually purged from the
 // mempool. In that case we use the provided fee suggestion to create and send
-// a new redeem transaction, returning the new transactions hash.
+// a new redeem transaction, returning the new transactions hash. If the contract
+// was refunded instead, the error is asset.ErrSwapRefunded.
 func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Redemption, feeSuggestion uint64) (*asset.ConfirmRedemptionStatus, error) {
 	txHash, _, err := decodeCoinID(coinID)
 	if err != nil {
@@ -6575,8 +6576,8 @@ func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Red
 	}
 
 	// Redemption transaction is missing from the point of view of our node!
-	// Unlikely, but possible it was redeemed by another transaction. Check
-	// if the contract is still an unspent output.
+	// Unlikely, but possible it was redeemed by another transaction, or
+	// refunded. Check if the contract is still an unspent output.
 
 	pkScript, err := btc.scriptHashScript(redemption.Spends.Contract)
 	if err != nil {
@@ -6599,10 +6600,12 @@ func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Red
 		return nil, fmt.Errorf("error finding unspent contract %s with swap hash %v vout %d: %w", redemption.Spends.Coin.ID(), swapHash, vout, err)
 	}
 	if utxo == nil {
-		// TODO: Spent, but by who. Find the spending tx.
-		btc.log.Warnf("Contract coin %v with swap hash %v vout %d spent by someone but not sure who.", redemption.Spends.Coin.ID(), swapHash, vout)
-		// Incorrect, but we will be in a loop of erroring if we don't
-		// return something.
+		_, mined := btc.node.(*spvWallet) // it only knows spends in blocks
+		err = btc.rf.CheckRedeemed(btc.ctx, NewOutPoint(swapHash, vout), pkScript, redemption.Spends.Expiration, mined)
+		if err != nil {
+			return nil, fmt.Errorf("redemption transaction %s not found: %w", txHash, err)
+		}
+		btc.log.Warnf("Contract %v:%d was redeemed, but the wallet does not know redemption transaction %s.", swapHash, vout, txHash)
 		return &asset.ConfirmRedemptionStatus{
 			Confs:  requiredRedeemConfirms,
 			Req:    requiredRedeemConfirms,
