@@ -1785,6 +1785,10 @@ func TestUpdateOrderAndMatches(t *testing.T) {
 	if err := boltdb.UpdateOrderAndMatches(ordertest.RandomOrderID(), md, matches); err == nil {
 		t.Fatal("no error for an unknown order")
 	}
+	boltdb.stopping = true // as Run sets it
+	if err := boltdb.UpdateOrderAndMatches(ord.ID(), md, matches); !errors.Is(err, errStopping) {
+		t.Fatalf("error %v once the DB stops, want %v", err, errStopping)
+	}
 }
 
 // TestRestoreMatchStatus checks the status that a match set back by a repeated

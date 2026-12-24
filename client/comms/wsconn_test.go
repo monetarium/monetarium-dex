@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -484,5 +486,267 @@ func TestWsConn(t *testing.T) {
 		}
 	default:
 		t.Error("read source should have been closed")
+	}
+}
+
+// TestStopAbortsRequestsFirst checks that a stopping wsConn runs the expire func
+// of a pending request before its ConnectEventFunc, which may wait for a lock
+// that the requester holds until its request ends.
+func TestStopAbortsRequestsFirst(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		for { // reads requests and never answers
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	var requesterLock sync.Mutex
+	wsc, err := NewWsConn(&WsCfg{
+		URL:      "ws" + strings.TrimPrefix(srv.URL, "http"),
+		PingWait: time.Minute,
+		Logger:   tLogger,
+		ConnectEventFunc: func(status ConnectionStatus) {
+			if status == Disconnected {
+				requesterLock.Lock()
+				defer requesterLock.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWsConn error: %v", err)
+	}
+	cm := dex.NewConnectionMaster(wsc)
+	if err := cm.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect error: %v", err)
+	}
+
+	requesterLock.Lock()
+	expired := make(chan struct{})
+	req, _ := msgjson.NewRequest(wsc.NextID(), msgjson.InitRoute, &msgjson.Init{})
+	if err := wsc.RequestWithTimeout(req, func(*msgjson.Message) {}, time.Minute, func() { close(expired) }); err != nil {
+		t.Fatalf("RequestWithTimeout error: %v", err)
+	}
+	stopped := make(chan struct{})
+	go func() {
+		cm.Disconnect()
+		close(stopped)
+	}()
+	select {
+	case <-expired:
+	case <-time.After(5 * time.Second):
+		t.Error("the request is not aborted while the requester holds its lock")
+	}
+	if !wsc.IsDown() {
+		t.Error("the connection is not down after the abort")
+	}
+	requesterLock.Unlock()
+	<-stopped
+}
+
+// TestStopWhileReceiving stops a wsConn while messages still arrive.
+func TestStopWhileReceiving(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		ntfn, _ := msgjson.NewNotification(msgjson.NotifyRoute, "test")
+		for ws.WriteJSON(ntfn) == nil {
+		}
+	}))
+	defer srv.Close()
+
+	wsc, err := NewWsConn(&WsCfg{
+		URL:      "ws" + strings.TrimPrefix(srv.URL, "http"),
+		PingWait: time.Minute,
+		Logger:   tLogger,
+	})
+	if err != nil {
+		t.Fatalf("NewWsConn error: %v", err)
+	}
+	cm := dex.NewConnectionMaster(wsc)
+	if err := cm.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect error: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	stopped := make(chan struct{})
+	go func() {
+		cm.Disconnect()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection does not stop")
+	}
+	for range wsc.MessageSource() { // ends once the source is closed
+	}
+}
+
+// TestStopWaitsForReader stops a wsConn whose reader is busy: the message source
+// must close only after the reader has ended, and after the last event.
+func TestStopWaitsForReader(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ws, err := upgrader.Upgrade(w, r, nil); err == nil {
+			ws.Close()
+		}
+	}))
+	defer srv.Close()
+
+	busy, finish := make(chan struct{}), make(chan struct{})
+	wsc, err := NewWsConn(&WsCfg{
+		URL:                  "ws" + strings.TrimPrefix(srv.URL, "http"),
+		PingWait:             time.Minute,
+		Logger:               tLogger,
+		DisableAutoReconnect: true,
+		ConnectEventFunc: func(status ConnectionStatus) {
+			if status == Disconnected { // run by the reader
+				close(busy)
+				<-finish
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWsConn error: %v", err)
+	}
+	cm := dex.NewConnectionMaster(wsc)
+	if err := cm.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect error: %v", err)
+	}
+	<-busy
+	stopped := make(chan struct{})
+	go func() {
+		cm.Disconnect()
+		close(stopped)
+	}()
+	select {
+	case <-wsc.MessageSource():
+		t.Error("the message source is closed before the reader has ended")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(finish)
+	<-stopped
+	select {
+	case <-wsc.MessageSource():
+	default:
+		t.Error("the message source is open after the stop")
+	}
+}
+
+// tLateConn is a connection whose first read returns only once the stop goes on.
+type tLateConn struct {
+	net.Conn
+	stopping <-chan struct{}
+	reading  chan struct{} // closed when the first read has its data
+	read     atomic.Bool
+}
+
+func (c *tLateConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if !c.read.Load() {
+		close(c.reading)
+		<-c.stopping
+		time.Sleep(100 * time.Millisecond) // the stop goes on
+		c.read.Store(true)
+	}
+	return n, err
+}
+
+// Close does nothing before the first read returns, as if it came too late.
+func (c *tLateConn) Close() error {
+	if !c.read.Load() {
+		return nil
+	}
+	return c.Conn.Close()
+}
+
+// TestStopWhileReconnecting stops a wsConn during a reconnect: the stop must not
+// wait for the new connection, which must not come up.
+func TestStopWhileReconnecting(t *testing.T) {
+	for _, during := range []string{"dial", "handshake", "connected"} {
+		t.Run(during, func(t *testing.T) {
+			testStopWhileReconnecting(t, during)
+		})
+	}
+}
+
+func testStopWhileReconnecting(t *testing.T, during string) {
+	upgrader := websocket.Upgrader{}
+	reconnecting, finish := make(chan struct{}), make(chan struct{})
+	defer close(finish)
+	var conns, dials atomic.Uint32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		first := conns.Add(1) == 1
+		if !first && during == "handshake" {
+			close(reconnecting)
+			<-r.Context().Done() // until the client closes the connection
+			return
+		}
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		if !first { // the first is closed at once, so that the client reconnects
+			_, _, _ = ws.ReadMessage() // until the client closes the connection
+		}
+	}))
+	defer srv.Close()
+
+	wsc, err := NewWsConn(&WsCfg{
+		URL:      "ws" + strings.TrimPrefix(srv.URL, "http"),
+		PingWait: time.Minute,
+		Logger:   tLogger,
+		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			second := dials.Add(1) == 2
+			if second && during == "dial" {
+				close(reconnecting)
+				<-finish // whatever ctx does
+			}
+			netConn, err := net.Dial(network, addr)
+			if err == nil && second && during == "connected" {
+				netConn = &tLateConn{Conn: netConn, stopping: ctx.Done(), reading: reconnecting}
+			}
+			return netConn, err
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWsConn error: %v", err)
+	}
+	cm := dex.NewConnectionMaster(wsc)
+	if err := cm.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect error: %v", err)
+	}
+	select {
+	case <-reconnecting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reconnect")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		cm.Disconnect()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Error("the connection does not stop")
+		srv.CloseClientConnections()
+	}
+	if !wsc.IsDown() {
+		t.Error("the connection is up after the stop")
 	}
 }
