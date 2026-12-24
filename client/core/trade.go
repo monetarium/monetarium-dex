@@ -1144,8 +1144,9 @@ func (t *trackedTrade) counterPartyConfirms(ctx context.Context, match *matchTra
 		return 0, 0, false, false, false, err
 	}
 
-	// Counter-party's swap is the "to" asset.
-	needed = t.metaData.ToSwapConf
+	// Counter-party's swap is the "to" asset. The server sets how many
+	// confirmations it needs, but an unmined swap is never enough.
+	needed = max(t.metaData.ToSwapConf, 1)
 
 	// Check the confirmations on the counter-party's swap. If counterSwap is
 	// not set, we shouldn't be here, but catch this just in case.
