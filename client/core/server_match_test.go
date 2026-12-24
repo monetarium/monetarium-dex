@@ -340,6 +340,58 @@ func TestRefuseExcessCancelMatch(t *testing.T) {
 	}
 }
 
+// TestRefusePartialLotMatch checks that a match must be for whole lots, of the
+// size when the order was made, and for more than nothing.
+func TestRefusePartialLotMatch(t *testing.T) {
+	const lot = uint64(1e7) / 2 // the market's current lot size is twice that
+	for _, tt := range []struct {
+		lotSize, qty uint64
+		refused      bool
+	}{
+		{lot, lot, false}, {lot, 4 * lot, false}, {lot, 0, true}, {lot, 1, true}, {lot, lot - 1, true}, {lot, lot + 1, true},
+		{0, lot, false}, {0, 1, false}, {0, 0, true}, // an older order
+	} {
+		for _, onConnect := range []bool{false, true} {
+			a := newTAudit(t, order.Maker, order.MakerSwapCast)
+			a.tracker.metaData.LotSize = tt.lotSize
+			oid, mid := a.tracker.ID(), ordertest.RandomMatchID()
+			m := &msgjson.Match{OrderID: oid[:], MatchID: mid[:], Quantity: tt.qty, Rate: dcrBtcRateStep * 10,
+				Address: ordertest.RandomAddress(), Side: uint8(order.Taker), ServerTime: uint64(time.Now().UnixMilli())}
+			sign(tDexPriv, m)
+			err := takeMatches(a, onConnect, m)
+			if refused := err != nil; refused != tt.refused || refused == (a.tracker.matches[mid] != nil) {
+				t.Errorf("quantity %d with lot size %d, on connect %t: error %v, want one: %t", tt.qty, tt.lotSize, onConnect, err, tt.refused)
+			}
+		}
+	}
+
+	// A cancel match is for what is left of the order.
+	a := newTAudit(t, order.Maker, order.MakerSwapCast)
+	a.tracker.metaData.LotSize = lot
+	a.tracker.cancel = &trackedCancel{}
+	oid, mid := a.tracker.ID(), ordertest.RandomMatchID()
+	if err := a.tracker.checkNewMatch(&msgjson.Match{OrderID: oid[:], MatchID: mid[:], Quantity: lot + 1}, nil); err != nil {
+		t.Errorf("cancel match refused: %v", err)
+	}
+}
+
+// TestOrderLotSize checks that an order is stored with the market's lot size.
+func TestOrderLotSize(t *testing.T) {
+	r := newStopRig(t, false, false)
+	close(r.finish)
+	if _, err := r.core.Trade(tPW, tStopTradeForm); err != nil {
+		t.Fatal(err)
+	}
+	for _, trade := range r.dc.trackedTrades() {
+		if trade.metaData.LotSize != dcrBtcLotSize {
+			t.Errorf("lot size %d, want %d", trade.metaData.LotSize, dcrBtcLotSize)
+		}
+	}
+	if len(r.dc.trackedTrades()) != 1 {
+		t.Error("no order")
+	}
+}
+
 // TestRefuseMatchAfterCancel checks that nothing more is matched once a cancel
 // match has taken what was left of the order, but that a match made before it
 // may still arrive.

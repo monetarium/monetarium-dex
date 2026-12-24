@@ -1065,9 +1065,9 @@ func (t *trackedTrade) metaOrder() *db.MetaOrder {
 // may be locked at most. It leaves room for a clock that is slow.
 const maxMatchTimeAhead = time.Hour
 
-// checkNewMatch refuses a match that is not tracked yet if it is for more than what
-// is left of the order, its rate is worse than the order's limit or its time is too
-// far ahead, and tells the user. The accepted matches are the order's others from
+// checkNewMatch refuses a match that is not tracked yet if it is not for whole
+// lots or for more than what is left of the order, its rate is worse than the
+// order's limit or its time is too far ahead, and tells the user. The accepted matches are the order's others from
 // the same message. A tracked match is not refused, since our clock may have
 // changed after it was taken.
 func (t *trackedTrade) checkNewMatch(msgMatch *msgjson.Match, accepted []*msgjson.Match) error {
@@ -1125,8 +1125,12 @@ func (t *trackedTrade) checkNewMatch(msgMatch *msgjson.Match, accepted []*msgjso
 			worseRate = msgMatch.Rate > lo.Rate
 		}
 	}
+	lotSize := t.metaData.LotSize // zero for an older order
+	partialLot := msgMatch.Quantity == 0 || lotSize != 0 && msgMatch.Quantity%lotSize != 0
 	var err error
 	switch {
+	case !isCancel && partialLot:
+		err = errors.New("it is not for one or more whole lots")
 	case tooMuch:
 		err = errors.New("it is for more than what is left of the order")
 	case worseRate:

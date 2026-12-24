@@ -6304,6 +6304,7 @@ func (c *Core) createTradeRequest(wallets *walletSet, coins asset.Coins, redeemS
 		MetaData: &db.OrderMetaData{
 			Host:               dc.acct.host,
 			EpochDur:           mktConf.EpochLen, // epochIndex := result.ServerTime / mktConf.EpochLen
+			LotSize:            mktConf.LotSize,
 			FromSwapConf:       assetConfigs.fromAsset.SwapConf,
 			ToSwapConf:         assetConfigs.toAsset.SwapConf,
 			MaxFeeRate:         assetConfigs.fromAsset.MaxFeeRate,

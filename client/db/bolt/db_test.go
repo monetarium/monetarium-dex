@@ -1852,3 +1852,38 @@ func TestUpdateArchivedMatch(t *testing.T) {
 		}
 	}
 }
+
+// TestOrderLotSizeKey checks that an order keeps the lot size it was made with,
+// and that it is zero for an order stored without one.
+func TestOrderLotSizeKey(t *testing.T) {
+	boltdb, shutdown := newTestDB(t)
+	defer shutdown()
+	ord := randOrderForMarket(42, 0)
+	m := &db.MetaOrder{MetaData: &db.OrderMetaData{Status: order.OrderStatusBooked, Host: "host", LotSize: 1e8,
+		Proof: db.OrderProof{DEXSig: randBytes(73)}}, Order: ord}
+	check := func(want uint64) {
+		t.Helper()
+		stored, err := boltdb.Order(ord.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.MetaData.LotSize != want {
+			t.Errorf("lot size %d, want %d", stored.MetaData.LotSize, want)
+		}
+	}
+	if err := boltdb.UpdateOrder(m); err != nil {
+		t.Fatal(err)
+	}
+	check(1e8)
+	if err := boltdb.UpdateOrderStatus(ord.ID(), order.OrderStatusExecuted); err != nil { // archives it
+		t.Fatal(err)
+	}
+	check(1e8)
+	if err := boltdb.Update(func(tx *bbolt.Tx) error {
+		oid := ord.ID()
+		return tx.Bucket(archivedOrdersBucket).Bucket(oid[:]).Delete([]byte("lotSize"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+}

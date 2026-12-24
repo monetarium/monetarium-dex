@@ -113,6 +113,7 @@ var (
 	credsVersionKey       = []byte("credsVersion")
 	legacyKeyParamsKey    = []byte("keyParams")
 	epochDurKey           = []byte("epochDur")
+	lotSizeKey            = []byte("lotSize")
 	fromVersionKey        = []byte("fromVersion")
 	toVersionKey          = []byte("toVersion")
 	fromSwapConfKey       = []byte("fromSwapConf")
@@ -1044,6 +1045,7 @@ func (db *BoltDB) UpdateOrder(m *dexdb.MetaOrder) error {
 			put(typeKey, []byte{byte(ord.Type())}).
 			put(orderKey, order.EncodeOrder(ord)).
 			put(epochDurKey, uint64Bytes(md.EpochDur)).
+			put(lotSizeKey, uint64Bytes(md.LotSize)).
 			put(fromVersionKey, uint32Bytes(md.FromVersion)).
 			put(toVersionKey, uint32Bytes(md.ToVersion)).
 			put(fromSwapConfKey, uint32Bytes(md.FromSwapConf)).
@@ -1383,6 +1385,11 @@ func decodeOrderBucket(oid []byte, oBkt *bbolt.Bucket) (*dexdb.MetaOrder, error)
 		epochDur = intCoder.Uint64(epochDurB)
 	}
 
+	var lotSize uint64
+	if lotSizeB := oBkt.Get(lotSizeKey); len(lotSizeB) == 8 {
+		lotSize = intCoder.Uint64(lotSizeB)
+	}
+
 	optionsB := oBkt.Get(optionsKey)
 	options, err := config.Parse(optionsB)
 	if err != nil {
@@ -1415,6 +1422,7 @@ func decodeOrderBucket(oid []byte, oBkt *bbolt.Bucket) (*dexdb.MetaOrder, error)
 			LinkedOrder:        linkedID,
 			SwapFeesPaid:       intCoder.Uint64(oBkt.Get(swapFeesKey)),
 			EpochDur:           epochDur,
+			LotSize:            lotSize,
 			MaxFeeRate:         maxFeeRate,
 			RedeemMaxFeeRate:   redeemMaxFeeRate,
 			RedemptionFeesPaid: intCoder.Uint64(oBkt.Get(redemptionFeesKey)),
