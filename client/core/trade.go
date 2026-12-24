@@ -102,6 +102,10 @@ type matchTracker struct {
 	// and says that our contract is unspent. The refund may be made again then.
 	refundLost bool
 
+	// refusalNoted is true once the user was told that a contract of the
+	// counterparty did not pass the audit.
+	refusalNoted bool
+
 	// confirmRedemptionNumTries is just used for logging.
 	confirmRedemptionNumTries int
 	// redemptionConfs and redemptionConfsReq are updated while the redemption
@@ -3794,6 +3798,9 @@ func (t *trackedTrade) searchAuditInfo(match *matchTracker, coinID []byte, contr
 			ended, mayRedeem := state()
 			notFound := errors.Is(err, asset.CoinNotFoundError)
 			switch {
+			case errors.Is(err, asset.ErrInvalidTxData): // fails every time
+				errChan <- fmt.Errorf("%w: %w", errAuditRefused, err)
+				return wait.DontTryAgain
 			case notFound && ended && !mayRedeem:
 				errChan <- ExpirationErr(fmt.Sprintf("match revoked or confirmed while waiting to find counterparty contract coin %v (%s). "+
 					"Check your internet and wallet connections!", contractID, contractSymb))
@@ -3831,11 +3838,37 @@ func (t *trackedTrade) searchAuditInfo(match *matchTracker, coinID []byte, contr
 	return auditInfo, nil
 }
 
+// errAuditRefused marks the errors of auditContract for a contract that can never
+// pass, unlike one that our wallet has not found or could not look for.
+const errAuditRefused = dex.ErrorKind("invalid contract")
+
+// noteRefusedAudit tells the user, once for a match, that the contract it waits
+// for did not pass the audit.
+func (t *trackedTrade) noteRefusedAudit(match *matchTracker, err error) {
+	t.mtx.Lock()
+	defer t.mtx.Unlock()
+	waiting := order.NewlyMatched
+	if match.Side == order.Maker {
+		waiting = order.MakerSwapCast
+	}
+	if match.Status != waiting || match.refusalNoted {
+		return
+	}
+	match.refusalNoted = true
+	subject, details := t.formatDetails(TopicAuditRefused, makeOrderToken(t.token()), err)
+	t.notify(newOrderNote(TopicAuditRefused, subject, details, db.ErrorLevel, t.coreOrderInternal()))
+}
+
 // auditContract audits the contract for the match and relevant MatchProof
 // fields are set. This may block for a long period, and should be run in a
 // goroutine. The trackedTrade mtx must NOT be locked. The match is updated in
 // the DB if the audit succeeds.
-func (t *trackedTrade) auditContract(match *matchTracker, coinID, contract, txData []byte) error {
+func (t *trackedTrade) auditContract(match *matchTracker, coinID, contract, txData []byte) (err error) {
+	defer func() { // after the locks are released
+		if errors.Is(err, errAuditRefused) {
+			t.noteRefusedAudit(match, err)
+		}
+	}()
 	auditInfo, err := t.searchAuditInfo(match, coinID, contract, txData)
 	if err != nil {
 		return err
@@ -3849,8 +3882,8 @@ func (t *trackedTrade) auditContract(match *matchTracker, coinID, contract, txDa
 	// 2. Contract value
 	// 3. Secret hash: maker compares, taker records
 	if auditInfo.Recipient != t.Trade().Address {
-		return fmt.Errorf("swap recipient %s in contract coin %v (%s) is not the order address %s",
-			auditInfo.Recipient, contractID, contractSymb, t.Trade().Address)
+		return fmt.Errorf("%w: swap recipient %s in contract coin %v (%s) is not the order address %s",
+			errAuditRefused, auditInfo.Recipient, contractID, contractSymb, t.Trade().Address)
 	}
 
 	auditQty := match.Quantity
@@ -3858,8 +3891,8 @@ func (t *trackedTrade) auditContract(match *matchTracker, coinID, contract, txDa
 		auditQty = calc.BaseToQuote(match.Rate, auditQty)
 	}
 	if auditInfo.Coin.Value() < auditQty {
-		return fmt.Errorf("swap contract coin %v (%s) value %d was lower than expected %d",
-			contractID, contractSymb, auditInfo.Coin.Value(), auditQty)
+		return fmt.Errorf("%w: swap contract coin %v (%s) value %d was lower than expected %d",
+			errAuditRefused, contractID, contractSymb, auditInfo.Coin.Value(), auditQty)
 	}
 
 	// TODO: Consider having the server supply the contract txn's fee rate to
@@ -3877,7 +3910,7 @@ func (t *trackedTrade) auditContract(match *matchTracker, coinID, contract, txDa
 		reqLockTime = encode.DropMilliseconds(matchTime.Add(t.lockTimeTaker)) // counterparty == taker
 	}
 	if auditInfo.Expiration.Before(reqLockTime) {
-		return fmt.Errorf("lock time too early. Need %s, got %s", reqLockTime, auditInfo.Expiration)
+		return fmt.Errorf("%w: lock time too early. Need %s, got %s", errAuditRefused, reqLockTime, auditInfo.Expiration)
 	}
 
 	// Not during a tick, which may be about to swap against the contract that it
@@ -3908,8 +3941,8 @@ func (t *trackedTrade) auditContract(match *matchTracker, coinID, contract, txDa
 	if match.Side == order.Maker {
 		// Check that the secret hash is correct.
 		if !bytes.Equal(proof.SecretHash, auditInfo.SecretHash) {
-			return fmt.Errorf("secret hash mismatch for contract coin %v (%s), contract %v. expected %x, got %v",
-				auditInfo.Coin, contractSymb, contract, proof.SecretHash, auditInfo.SecretHash)
+			return fmt.Errorf("%w: secret hash mismatch for contract coin %v (%s), contract %v. expected %x, got %v",
+				errAuditRefused, auditInfo.Coin, contractSymb, contract, proof.SecretHash, auditInfo.SecretHash)
 		}
 		// Audit successful. Update status and other match data.
 		match.Status = order.TakerSwapCast

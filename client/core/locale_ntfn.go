@@ -209,6 +209,10 @@ var originLocale = map[Topic]*translation{
 		subject:  intl.Translation{T: "Refund not confirmed"},
 		template: intl.Translation{T: "The %s refund %s for order %s was never seen confirmed and is not watched any more. Check your %s wallet.", Notes: "args: [ticker, coin ID, token, ticker]"},
 	},
+	TopicAuditRefused: {
+		subject:  intl.Translation{T: "Counterparty's contract refused"},
+		template: intl.Translation{T: "The counterparty's swap contract for order %s did not pass the audit: %v. Nothing is sent in exchange for it. If your own swap is out already, it will be refunded after its lock time.", Notes: "args: [token, reason]"},
+	},
 	TopicMatchRefused: {
 		subject:  intl.Translation{T: "Match refused"},
 		template: intl.Translation{T: "A match for order %s reported by %s was refused: %v", Notes: "args: [token, host, reason]"},

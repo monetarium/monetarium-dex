@@ -195,7 +195,10 @@ func resolveMissedMakerAudit(dc *dexConnection, trade *trackedTrade, match *matc
 	go func() {
 		err := trade.auditContract(match, srvData.MakerSwap, srvData.MakerContract, srvData.MakerTxData)
 		if err != nil {
-			dc.log.Errorf("auditContract error during match status resolution (revoking match). %s: %v", logID, err)
+			dc.log.Errorf("auditContract error during match status resolution. %s: %v", logID, err)
+			if !errors.Is(err, errAuditRefused) {
+				return // not found, or no way to look: the next audit may pass
+			}
 			trade.mtx.Lock()
 			defer trade.mtx.Unlock()
 			if match.Status != order.NewlyMatched {
@@ -241,7 +244,10 @@ func resolveMissedTakerAudit(dc *dexConnection, trade *trackedTrade, match *matc
 	go func() {
 		err := trade.auditContract(match, srvData.TakerSwap, srvData.TakerContract, srvData.TakerTxData)
 		if err != nil {
-			dc.log.Errorf("auditContract error during match status resolution (revoking match). %s: %v", logID, err)
+			dc.log.Errorf("auditContract error during match status resolution. %s: %v", logID, err)
+			if !errors.Is(err, errAuditRefused) {
+				return // not found, or no way to look: the next audit may pass
+			}
 			trade.mtx.Lock()
 			defer trade.mtx.Unlock()
 			if match.Status != order.MakerSwapCast {
