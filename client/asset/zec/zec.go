@@ -1931,7 +1931,9 @@ func (w *zecWallet) recyclableAddress() (string, error) {
 	return transparentAddressString(w)
 }
 
-func (w *zecWallet) Refund(coinID, contract dex.Bytes, feeRate uint64) (dex.Bytes, error) {
+// Refund revokes a contract once its time lock has expired. The fee is ZIP-317's
+// for the transaction, whatever fee rate is provided.
+func (w *zecWallet) Refund(coinID, contract dex.Bytes, _ uint64) (dex.Bytes, error) {
 	txHash, vout, err := decodeCoinID(coinID)
 	if err != nil {
 		return nil, err
@@ -1952,7 +1954,8 @@ func (w *zecWallet) Refund(coinID, contract dex.Bytes, feeRate uint64) (dex.Byte
 	if utxo == nil {
 		return nil, asset.CoinNotFoundError // spent
 	}
-	msgTx, err := w.refundTx(txHash, vout, contract, uint64(utxo.Value), nil, feeRate)
+	fees := dexzec.TxFeesZIP317(dexbtc.TxInOverhead+dexbtc.RefundSigScriptSize+1, dexbtc.P2PKHOutputSize+1, 0, 0, 0, 0)
+	msgTx, err := w.refundTx(txHash, vout, contract, uint64(utxo.Value), nil, fees)
 	if err != nil {
 		return nil, fmt.Errorf("error creating refund tx: %w", err)
 	}
@@ -2020,6 +2023,9 @@ func (w *zecWallet) refundTx(txHash *chainhash.Hash, vout uint32, contract dex.B
 	pkScript, err := txscript.PayToAddrScript(refundAddr)
 	if err != nil {
 		return nil, fmt.Errorf("error creating change script: %w", err)
+	}
+	if fees > val {
+		return nil, fmt.Errorf("refund tx not worth the fees")
 	}
 	txOut := wire.NewTxOut(int64(val-fees), pkScript)
 	// One last check for dust.
