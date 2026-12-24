@@ -150,7 +150,12 @@ type BoltDB struct {
 	*bbolt.DB
 	opts Opts
 	log  dex.Logger
+
+	stopping bool // only used in a write transaction, of which there is one at a time
 }
+
+// errStopping is the error for a store after the DB has begun to stop.
+var errStopping = errors.New("database is stopping")
 
 // Check that BoltDB satisfies the db.DB interface.
 var _ dexdb.DB = (*BoltDB)(nil)
@@ -228,6 +233,18 @@ func NewDB(dbPath string, logger dex.Logger, opts ...Opts) (dexdb.DB, error) {
 	return bdb, nil
 }
 
+// Update runs f in a write transaction. Once the DB has begun to stop it
+// returns an error instead: a store after Run has copied the DB would be lost
+// with the file that the copy replaces.
+func (db *BoltDB) Update(f func(*bbolt.Tx) error) error {
+	return db.DB.Update(func(tx *bbolt.Tx) error {
+		if db.stopping {
+			return errStopping
+		}
+		return f(tx)
+	})
+}
+
 func (db *BoltDB) fileSize(path string) int64 {
 	stat, err := os.Stat(path)
 	if err != nil {
@@ -240,6 +257,13 @@ func (db *BoltDB) fileSize(path string) int64 {
 // Run waits for context cancellation and closes the database.
 func (db *BoltDB) Run(ctx context.Context) {
 	<-ctx.Done() // wait for shutdown to backup and compact
+
+	// Refuse stores from here on. This waits for one in progress. The error
+	// only spares an empty commit.
+	_ = db.DB.Update(func(*bbolt.Tx) error {
+		db.stopping = true
+		return errStopping
+	})
 
 	// Create a backup in the backups folder.
 	if db.opts.BackupOnShutdown {

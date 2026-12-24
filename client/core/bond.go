@@ -1666,6 +1666,12 @@ func (c *Core) calculateMergingLockTime(dc *dexConnection) (time.Time, error) {
 func (c *Core) makeAndPostBond(dc *dexConnection, acctExists bool, wallet *xcWallet, amt, feeRate uint64,
 	lockTime time.Time, bondAsset *msgjson.BondAsset, targetTier, maxBondedAmt uint64) ([]byte, error) {
 
+	release, err := c.holdStop()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	bondKey, keyIndex, err := c.nextBondKey(bondAsset.ID)
 	if err != nil {
 		return nil, fmt.Errorf("bond key derivation failed: %v", err)

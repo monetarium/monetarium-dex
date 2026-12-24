@@ -1855,6 +1855,13 @@ func shouldConfirmRedemption(match *matchTracker) bool {
 func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 	assets := make(assetMap) // callers expect non-nil map even on error :(
 
+	// Swaps, redeems and refunds are sent first and stored after.
+	release, stopErr := c.holdStop()
+	if stopErr != nil {
+		return assets, stopErr
+	}
+	defer release()
+
 	tStart := time.Now()
 	var tLock time.Duration
 	defer func() {
