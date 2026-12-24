@@ -542,7 +542,13 @@ func (conn *wsConn) Connect(ctx context.Context) (*sync.WaitGroup, error) {
 	go func() {
 		defer conn.wg.Done()
 		<-ctxInternal.Done()
-		conn.setConnectionStatus(Disconnected)
+		// The connection is down before the expire funcs run, so no request is
+		// added after them. ConnectEventFunc runs last, because it may need a
+		// lock that a caller holds until its request ends.
+		oldStatus := atomic.SwapUint32(&conn.connectionStatus, uint32(Disconnected))
+		if oldStatus != uint32(Disconnected) && conn.cfg.ConnectEventFunc != nil {
+			defer conn.cfg.ConnectEventFunc(Disconnected)
+		}
 		conn.wsMtx.Lock()
 		if conn.ws != nil {
 			conn.log.Debug("Sending close 1000 (normal) message.")

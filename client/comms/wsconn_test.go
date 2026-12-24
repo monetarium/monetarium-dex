@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -485,4 +487,66 @@ func TestWsConn(t *testing.T) {
 	default:
 		t.Error("read source should have been closed")
 	}
+}
+
+// TestStopAbortsRequestsFirst checks that a stopping wsConn runs the expire func
+// of a pending request before its ConnectEventFunc, which may wait for a lock
+// that the requester holds until its request ends.
+func TestStopAbortsRequestsFirst(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		for { // reads requests and never answers
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	var requesterLock sync.Mutex
+	wsc, err := NewWsConn(&WsCfg{
+		URL:      "ws" + strings.TrimPrefix(srv.URL, "http"),
+		PingWait: time.Minute,
+		Logger:   tLogger,
+		ConnectEventFunc: func(status ConnectionStatus) {
+			if status == Disconnected {
+				requesterLock.Lock()
+				defer requesterLock.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWsConn error: %v", err)
+	}
+	cm := dex.NewConnectionMaster(wsc)
+	if err := cm.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect error: %v", err)
+	}
+
+	requesterLock.Lock()
+	expired := make(chan struct{})
+	req, _ := msgjson.NewRequest(wsc.NextID(), msgjson.InitRoute, &msgjson.Init{})
+	if err := wsc.RequestWithTimeout(req, func(*msgjson.Message) {}, time.Minute, func() { close(expired) }); err != nil {
+		t.Fatalf("RequestWithTimeout error: %v", err)
+	}
+	stopped := make(chan struct{})
+	go func() {
+		cm.Disconnect()
+		close(stopped)
+	}()
+	select {
+	case <-expired:
+	case <-time.After(5 * time.Second):
+		t.Error("the request is not aborted while the requester holds its lock")
+	}
+	if !wsc.IsDown() {
+		t.Error("the connection is not down after the abort")
+	}
+	requesterLock.Unlock()
+	<-stopped
 }
