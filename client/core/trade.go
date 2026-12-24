@@ -3254,9 +3254,10 @@ func (c *Core) confirmRedemption(t *trackedTrade, match *matchTracker) (bool, er
 		return false, nil
 	default:
 		// Without counterSwap nothing was sent: once it is audited, a lost redeem
-		// has to go out at once.
+		// has to go out at once. Not a long wait, as the counterparty's lock time
+		// may be near.
 		if match.counterSwap != nil {
-			match.delayTicks(time.Minute * 15)
+			match.delayTicks(time.Minute * 5)
 		}
 		return false, fmt.Errorf("error confirming redemption for coin %v. already tried %d times, will retry later: %v",
 			redeemCoinID, match.confirmRedemptionNumTries, err)

@@ -593,15 +593,16 @@ func testMakerGhostingAfterTakerRedeem(s *simulationTest) error {
 	return s.simpleTradeTest(qty, rate, order.MatchConfirmed)
 }
 
-// quoteNode is the node, alpha or beta, that the client's quote wallet follows.
-func (client *simulationClient) quoteNode() (string, error) {
+// quoteNode is the node, alpha or beta, that the client's quote wallet follows,
+// empty if it is neither.
+func (client *simulationClient) quoteNode() string {
 	switch {
 	case client.QuoteWalletType == WTSPVNative, client.QuoteWalletType == WTCoreClone && client.QuoteNode == "gamma":
-		return "alpha", nil
+		return "alpha"
 	case client.QuoteWalletType == WTCoreClone && (client.QuoteNode == "beta" || client.QuoteNode == "delta"):
-		return "beta", nil
+		return "beta"
 	}
-	return "", fmt.Errorf("client %s: no known node for the quote wallet", client.name)
+	return ""
 }
 
 // testRefundRace has the taker's refund race the maker's redemption, which the
@@ -614,33 +615,28 @@ func (client *simulationClient) quoteNode() (string, error) {
 // the taker's match must end, and the maker refunds.
 //
 // It needs a BTC or LTC quote wallet on each node, the default RPC wallets or
-// --quote1type spv with --quote2node delta, and is skipped without. No other
-// miner may run on the quote chain (NOMINER=1 for its harness).
+// --quote1type spv with --quote2node delta. Without, the test that --all runs is
+// skipped and the others fail. No other miner may run on the quote chain
+// (NOMINER=1 for its harness).
 func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error) {
-	if s.quote.id != btc.BipID && s.quote.id != ltc.BipID {
-		s.log.Infof("SKIPPED: the refund race needs btc or ltc as the quote asset, not %s.", s.quote.symbol)
-		return nil
-	}
 	maker, taker := s.client1, s.client2
 	if !s.client1IsMaker {
 		maker, taker = taker, maker
 	}
-	makerNode, err := maker.quoteNode()
-	if err != nil {
-		return err
-	}
-	takerNode, err := taker.quoteNode()
-	if err != nil {
-		return err
-	}
-	if makerNode == takerNode {
-		s.log.Infof("SKIPPED: the refund race needs a quote wallet on each node, both follow %s.", makerNode)
+	makerNode, takerNode := maker.quoteNode(), taker.quoteNode()
+	if s.quote.id != btc.BipID && s.quote.id != ltc.BipID || makerNode == "" || takerNode == "" || makerNode == takerNode {
+		err := fmt.Errorf("the refund race needs a btc or ltc quote wallet on each node, not %s on %q and %q",
+			s.quote.symbol, makerNode, takerNode)
+		if redemptionWins {
+			return err
+		}
+		s.log.Infof("SKIPPED: %v", err)
 		return nil
 	}
 	maker.isSeller, taker.isSeller = true, false
 
 	quote, base := newHarnessCtrl(s.quote.id), newHarnessCtrl(s.base.id)
-	// The beta node's own mining address is client 1's.
+	// The beta node's own mining address is that of the default beta wallet, client 1's.
 	minerAddr, err := quote.output(s.ctx, "./alpha", "getnewaddress")
 	if err != nil {
 		return fmt.Errorf("no address to mine to: %w", err)

@@ -86,7 +86,7 @@ func TestLostRedeemAfterRestart(t *testing.T) {
 }
 
 // TestLostRedeemRefused checks that a redeem which the network refuses is not
-// sent again on every tick, but after a while.
+// sent again on every tick, but once the wait is over.
 func TestLostRedeemRefused(t *testing.T) {
 	for _, side := range []order.MatchSide{order.Maker, order.Taker} {
 		a, w, redeem := newTLostRedeem(t, side)
