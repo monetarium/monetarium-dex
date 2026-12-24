@@ -5375,7 +5375,7 @@ func TestRefunds(t *testing.T) {
 			t.Fatalf("%s's swap not refundable", match.Side)
 		}
 		// Check refund.
-		amtRefunded, err := rig.core.refundMatches(tracker, []*matchTracker{match})
+		amtRefunded, err := rig.core.refundMatches(tracker, []*matchTracker{match}, rig.core.refundFeeRate(tracker))
 		if err != nil {
 			t.Fatalf("unexpected refund error %v", err)
 		}
@@ -5388,7 +5388,7 @@ func TestRefunds(t *testing.T) {
 			t.Fatalf("%s's swap refundable after being refunded", match.Side)
 		}
 		// Expect refund re-attempt to not refund any coin.
-		amtRefunded, err = rig.core.refundMatches(tracker, []*matchTracker{match})
+		amtRefunded, err = rig.core.refundMatches(tracker, []*matchTracker{match}, rig.core.refundFeeRate(tracker))
 		if err != nil {
 			t.Fatalf("unexpected refund error %v", err)
 		}
