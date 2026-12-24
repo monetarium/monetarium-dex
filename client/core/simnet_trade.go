@@ -108,6 +108,9 @@ var testLookup = map[string]func(s *simulationTest) error{
 	"makerghost":    testMakerGhostingAfterTakerRedeem,
 	"orderstatus":   testOrderStatusReconciliation,
 	"resendpending": testResendPendingRequests,
+	"refundlost":    func(s *simulationTest) error { return s.testRefundRace(true, false) },
+	"refundlostoff": func(s *simulationTest) error { return s.testRefundRace(true, true) },
+	"refundwon":     func(s *simulationTest) error { return s.testRefundRace(false, false) },
 }
 
 func SimTests() []string {
@@ -121,6 +124,9 @@ func SimTests() []string {
 		"makerghost",
 		"orderstatus",
 		"resendpending",
+		"refundlost",
+		"refundlostoff",
+		"refundwon",
 	}
 }
 
@@ -293,12 +299,7 @@ func (s *simulationTest) startClients() error {
 		}
 		c.log.Infof("Setting up client %s with wallets %s and %s.", c.name, walletNames[0], walletNames[1])
 
-		c.wg.Add(1)
-		go func() {
-			defer c.wg.Done()
-			c.core.Run(s.ctx)
-		}()
-		<-c.core.Ready()
+		c.run(s.ctx)
 
 		// init app
 		_, err = c.core.InitializeClient(c.appPass, nil)
@@ -582,6 +583,276 @@ func testMakerGhostingAfterTakerRedeem(s *simulationTest) error {
 	defer s.client2.filteredConn.requestFilter.Store(func(string) error { return nil })
 
 	return s.simpleTradeTest(qty, rate, order.MatchConfirmed)
+}
+
+// quoteNode is the node, alpha or beta, that the client's quote wallet follows.
+func (client *simulationClient) quoteNode() (string, error) {
+	switch {
+	case client.QuoteWalletType == WTSPVNative, client.QuoteWalletType == WTCoreClone && client.QuoteNode == "gamma":
+		return "alpha", nil
+	case client.QuoteWalletType == WTCoreClone && (client.QuoteNode == "beta" || client.QuoteNode == "delta"):
+		return "beta", nil
+	}
+	return "", fmt.Errorf("client %s: no known node for the quote wallet", client.name)
+}
+
+// testRefundRace has the taker's refund race the maker's redemption, which the
+// server is not told of. The taker's swap is on the quote chain, whose two nodes
+// are cut apart once it is mined: the maker redeems it on one side, the taker
+// refunds it on the other, and the longer chain wins when they are joined again.
+//
+// If the redemption wins, the taker must find it and redeem the maker's swap, also
+// when its client was restarted before the nodes were joined. If the refund wins,
+// the taker's match must end, and the maker refunds.
+//
+// It needs a BTC or LTC quote wallet on each node: the default RPC wallets, or
+// --quote1type spv with --quote2node delta.
+func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error) {
+	if s.quote.id != btc.BipID && s.quote.id != ltc.BipID {
+		return fmt.Errorf("the refund race needs btc or ltc as the quote asset, not %s", s.quote.symbol)
+	}
+	maker, taker := s.client1, s.client2
+	if !s.client1IsMaker {
+		maker, taker = taker, maker
+	}
+	makerNode, err := maker.quoteNode()
+	if err != nil {
+		return err
+	}
+	takerNode, err := taker.quoteNode()
+	if err != nil {
+		return err
+	}
+	if makerNode == takerNode {
+		return fmt.Errorf("both quote wallets follow the %s node", makerNode)
+	}
+	maker.isSeller, taker.isSeller = true, false
+
+	quote, base := newHarnessCtrl(s.quote.id), newHarnessCtrl(s.base.id)
+	mine := func(node string, n int) error { return quote.run(s.ctx, "./mine-"+node, strconv.Itoa(n)) }
+	cfg, err := config.Parse(filepath.Join(dextestDir, s.quote.symbol, "alpha", "alpha.conf"))
+	if err != nil {
+		return err
+	}
+	join := func() error {
+		if err := quote.run(s.ctx, "./beta", "setnetworkactive", "true"); err != nil {
+			return err
+		}
+		if err := quote.run(s.ctx, "./beta", "addnode", "127.0.0.1:"+cfg["port"], "onetry"); err != nil {
+			return err
+		}
+		if !tryUntil(s.ctx, 90*time.Second, func() bool {
+			alpha, err1 := quote.output(s.ctx, "./alpha", "getbestblockhash")
+			beta, err2 := quote.output(s.ctx, "./beta", "getbestblockhash")
+			return err1 == nil && err2 == nil && alpha == beta
+		}) {
+			return errors.New("the nodes are not on one chain")
+		}
+		return nil
+	}
+
+	// The maker does nothing by itself once its swap is out.
+	maker.filteredConn.requestFilter.Store(func(route string) error {
+		if route == msgjson.InitRoute {
+			maker.disableWallets()
+		}
+		return nil
+	})
+	defer func() {
+		maker.filteredConn.requestFilter.Store(func(string) error { return nil })
+		maker.enableWallets()
+	}()
+
+	c1OrderID, c2OrderID, err := s.placeTestOrders(s.lotSize, 250*s.rateStep)
+	if err != nil {
+		return err
+	}
+	makerOrder, takerOrder := c1OrderID, c2OrderID
+	if !s.client1IsMaker {
+		makerOrder, takerOrder = takerOrder, makerOrder
+	}
+	monitor, ctx := errgroup.WithContext(s.ctx)
+	monitor.Go(func() error {
+		return s.monitorOrderMatchingAndTradeNeg(ctx, maker, makerOrder, order.TakerSwapCast)
+	})
+	monitor.Go(func() error {
+		return s.monitorOrderMatchingAndTradeNeg(ctx, taker, takerOrder, order.TakerSwapCast)
+	})
+	if err := monitor.Wait(); err != nil {
+		return err
+	}
+	s.waitALittleBit()
+	if !redemptionWins { // else the taker's balance is checked once, at the end
+		for _, client := range s.clients {
+			if err := s.assertBalanceChanges(client, false); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Mine the taker's swap for good, then cut the nodes apart.
+	if err := mine("alpha", 1); err != nil {
+		return err
+	}
+	if err := join(); err != nil {
+		return err
+	}
+	if err := quote.run(s.ctx, "./beta", "setnetworkactive", "false"); err != nil {
+		return err
+	}
+	joined := false
+	defer func() {
+		if !joined {
+			if joinErr := join(); joinErr != nil {
+				s.log.Errorf("Error joining the nodes again: %v", joinErr)
+			}
+		}
+	}()
+
+	oneMatch := func(client *simulationClient, orderID string) (*trackedTrade, *matchTracker, error) {
+		tracker, err := client.findOrder(orderID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if tracker == nil {
+			return nil, nil, fmt.Errorf("client %s does not know its order any more", client.name)
+		}
+		tracker.mtx.RLock()
+		defer tracker.mtx.RUnlock()
+		if len(tracker.matches) != 1 {
+			return nil, nil, fmt.Errorf("client %s has %d matches, want 1", client.name, len(tracker.matches))
+		}
+		for _, match := range tracker.matches {
+			return tracker, match, nil
+		}
+		return nil, nil, nil // unreachable
+	}
+	makerTracker, makerMatch, err := oneMatch(maker, makerOrder)
+	if err != nil {
+		return err
+	}
+	takerTracker, takerMatch, err := oneMatch(taker, takerOrder)
+	if err != nil {
+		return err
+	}
+
+	// The maker redeems on its side, past its core, which would refuse to so late.
+	makerTracker.mtx.RLock()
+	redemption := &asset.Redemption{Spends: makerMatch.counterSwap, Secret: makerMatch.MetaData.Proof.Secret}
+	makerTracker.mtx.RUnlock()
+	if redemption.Spends == nil {
+		return errors.New("the maker has not audited the taker's swap")
+	}
+	_, redeemCoin, _, err := makerTracker.wallets.toWallet.Redeem(&asset.RedeemForm{
+		Redemptions: []*asset.Redemption{redemption}, FeeSuggestion: 10})
+	if err != nil {
+		return fmt.Errorf("the maker's redemption: %w", err)
+	}
+	s.log.Infof("The maker has redeemed on the %s node: %s.", makerNode, redeemCoin)
+
+	// The taker refunds on its side. The new median time comes with these blocks,
+	// so the refund is in none of them.
+	takerTracker.mtx.Lock()
+	takerMatch.swapErr = nil // set by the monitor
+	lockTime := takerMatch.matchTime().Add(takerTracker.lockTimeTaker)
+	qty, rate := takerMatch.Quantity, takerMatch.Rate
+	takerTracker.mtx.Unlock()
+	select {
+	case <-time.After(time.Until(lockTime) + 2*time.Second):
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+	if err := mine(takerNode, 6); err != nil {
+		return err
+	}
+	proofCoins := func(tracker *trackedTrade, match *matchTracker) (refund, redeem order.CoinID) {
+		tracker.mtx.RLock()
+		defer tracker.mtx.RUnlock()
+		return match.MetaData.Proof.RefundCoin, match.MetaData.Proof.TakerRedeem
+	}
+	if !tryUntil(s.ctx, 90*time.Second, func() bool {
+		refund, _ := proofCoins(takerTracker, takerMatch)
+		return len(refund) != 0
+	}) {
+		return errors.New("the taker has not refunded")
+	}
+	s.log.Infof("The taker has refunded on the %s node.", takerNode)
+
+	if restart {
+		if err := taker.restart(s.ctx); err != nil {
+			return fmt.Errorf("restarting the taker: %w", err)
+		}
+		if takerTracker, takerMatch, err = oneMatch(taker, takerOrder); err != nil {
+			return err
+		}
+	}
+
+	winner, loser, blocks := makerNode, takerNode, 8 // to the 6 on the taker's side
+	if !redemptionWins {
+		winner, loser, blocks = takerNode, makerNode, 2
+	}
+	s.log.Infof("The %s node's chain wins over the %s node's.", winner, loser)
+	if !redemptionWins {
+		if err := mine(loser, 1); err != nil {
+			return err
+		}
+	}
+	if err := mine(winner, blocks); err != nil {
+		return err
+	}
+	if err := join(); err != nil {
+		return err
+	}
+	joined = true
+
+	// Blocks on both chains let the taker's transactions confirm.
+	ended := tryUntil(s.ctx, 3*time.Minute, func() bool {
+		if err := errors.Join(base.mineBlocks(s.ctx, 1), quote.mineBlocks(s.ctx, 1)); err != nil {
+			s.log.Errorf("Mine error: %v", err)
+		}
+		time.Sleep(2 * time.Second * sleepFactor)
+		_, redeem := proofCoins(takerTracker, takerMatch)
+		return !takerTracker.isActive() && (len(redeem) != 0 || !redemptionWins)
+	})
+	refund, redeem := proofCoins(takerTracker, takerMatch)
+	if !ended || redemptionWins != (len(redeem) != 0) || redemptionWins != (len(refund) == 0) {
+		return fmt.Errorf("the redemption won: %t, but the taker's match ended: %t, redeemed: %t, refund on record: %t",
+			redemptionWins, ended, len(redeem) != 0, len(refund) != 0)
+	}
+	s.waitALittleBit()
+
+	if !redemptionWins {
+		taker.expectBalanceDiffs = map[uint32]int64{s.base.id: 0, s.quote.id: int64(calc.BaseToQuote(rate, qty))}
+		if err := s.assertBalanceChanges(taker, true); err != nil {
+			return err
+		}
+		maker.enableWallets()
+		return s.checkAndWaitForRefunds(s.ctx, maker, makerOrder)
+	}
+	taker.expectBalanceDiffs[s.base.id] += int64(qty)
+	if err := s.assertBalanceChanges(taker, false); err != nil {
+		return err
+	}
+
+	// Tell the maker's core of the redemption, so that its match ends as well.
+	makerTracker.mtx.Lock()
+	makerMatch.swapErr = nil
+	makerMatch.Status = order.MakerRedeemed
+	makerMatch.MetaData.Proof.MakerRedeem = order.CoinID(redeemCoin.ID())
+	err = makerTracker.db.UpdateMatch(&makerMatch.MetaMatch)
+	makerTracker.mtx.Unlock()
+	if err != nil {
+		return err
+	}
+	maker.enableWallets()
+	if !tryUntil(s.ctx, 2*time.Minute, func() bool {
+		quote.mineBlocks(s.ctx, 1)
+		time.Sleep(2 * time.Second * sleepFactor)
+		return !makerTracker.isActive()
+	}) {
+		return errors.New("the maker's match does not end")
+	}
+	return nil
 }
 
 // TestOrderStatusReconciliation simulates a few conditions that could cause a
@@ -1566,6 +1837,13 @@ func (hc *harnessCtrl) run(ctx context.Context, cmd string, args ...string) erro
 	return nil
 }
 
+func (hc *harnessCtrl) output(ctx context.Context, cmd string, args ...string) (string, error) {
+	command := exec.CommandContext(ctx, cmd, args...)
+	command.Dir = hc.dir
+	r, err := command.Output()
+	return strings.TrimSpace(string(r)), err
+}
+
 func (hc *harnessCtrl) mineBlocks(ctx context.Context, n uint32) error {
 	return hc.run(ctx, "./mine-alpha", fmt.Sprintf("%d", n))
 }
@@ -1907,6 +2185,9 @@ type simulationClient struct {
 	core  *Core
 	notes *notificationReader
 
+	dbPath string
+	stop   context.CancelFunc
+
 	psMTX           sync.Mutex
 	processedStatus map[order.MatchID]order.MatchStatus
 
@@ -1925,10 +2206,15 @@ var clientCounter uint32
 
 func (client *simulationClient) init(ctx context.Context) error {
 	tmpDir, _ := os.MkdirTemp("", "")
+	client.dbPath = filepath.Join(tmpDir, "dex.db")
+	return client.newCore(ctx)
+}
+
+func (client *simulationClient) newCore(ctx context.Context) error {
 	cNum := atomic.AddUint32(&clientCounter, 1)
 	var err error
 	client.core, err = New(&Config{
-		DBPath: filepath.Join(tmpDir, "dex.db"),
+		DBPath: client.dbPath,
 		Net:    dex.Regtest,
 		Logger: dex.StdOutLogger("CORE:"+strconv.Itoa(int(cNum)), client.log.Level()),
 	})
@@ -1937,6 +2223,33 @@ func (client *simulationClient) init(ctx context.Context) error {
 	}
 
 	client.notes = client.startNotificationReader(ctx)
+	return nil
+}
+
+// run runs the client's core until ctx or client.stop is called.
+func (client *simulationClient) run(ctx context.Context) {
+	ctx, client.stop = context.WithCancel(ctx)
+	client.wg.Add(1)
+	go func() {
+		defer client.wg.Done()
+		client.core.Run(ctx)
+	}()
+	<-client.core.Ready()
+}
+
+// restart starts a new core on the client's database once the old one is down.
+func (client *simulationClient) restart(ctx context.Context) error {
+	client.log.Infof("Restarting client %s.", client.name)
+	client.stop()
+	client.wg.Wait()
+	if err := client.newCore(ctx); err != nil {
+		return err
+	}
+	client.run(ctx)
+	if err := client.core.Login(client.appPass); err != nil {
+		return err
+	}
+	client.replaceConns()
 	return nil
 }
 
