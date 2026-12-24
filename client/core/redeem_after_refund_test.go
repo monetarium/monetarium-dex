@@ -3,6 +3,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync/atomic"
@@ -26,6 +27,7 @@ type tRefundedWallet struct {
 	stays    bool  // a search waits for the redemption, as over SPV
 	spent    bool  // by a transaction of ours
 	confsErr error // for our contract
+	unseen   bool  // our contract, as an SPV wallet reports it
 }
 
 func (w *tRefundedWallet) redeem() { close(w.redeemed) }
@@ -40,6 +42,9 @@ func (w *tRefundedWallet) isRedeemed() bool {
 }
 
 func (w *tRefundedWallet) SwapConfirmations(ctx context.Context, coinID, contract dex.Bytes, matchTime time.Time) (uint32, bool, error) {
+	if w.unseen {
+		return 0, false, nil
+	}
 	return 10, w.spent || w.isRedeemed(), w.confsErr
 }
 
@@ -255,6 +260,58 @@ func TestRefundWatchEnds(t *testing.T) {
 			}
 			if ended := !a.match.MetaData.Proof.RefundUnconfirmed; ended != tt.ends || noted != tt.ends || a.tracker.isActive() == tt.ends {
 				t.Errorf("ended %t, noted %t, active %t, want the end: %t", ended, noted, a.tracker.isActive(), tt.ends)
+			}
+		})
+	}
+}
+
+// TestRefundAgain checks that a refund is made again if our wallet does not have
+// it any more and says that our contract is unspent, and only then.
+func TestRefundAgain(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		err    error // for the refund's confirmations
+		change func(a *tAudit, w *tRefundedWallet)
+		again  bool
+	}{
+		{"lost", asset.CoinNotFoundError, nil, true},
+		{"not mined yet", nil, nil, false},
+		{"another error", errors.New("test error"), nil, false},
+		{"contract spent", asset.CoinNotFoundError, func(a *tAudit, w *tRefundedWallet) { w.spent = true }, false},
+		{"error for the contract", asset.CoinNotFoundError, func(a *tAudit, w *tRefundedWallet) { w.confsErr = errors.New("test error") }, false},
+		{"contract not found", asset.CoinNotFoundError, func(a *tAudit, w *tRefundedWallet) { w.unseen = true }, false},
+		{"wallet not synced", asset.CoinNotFoundError, func(a *tAudit, w *tRefundedWallet) {
+			a.tracker.wallets.fromWallet.syncStatus = &asset.SyncStatus{}
+		}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a, w := newTRefund(t, true)
+			first := a.from.refundCoin
+			a.tickUntil(t, func() bool { return w.searches.Load() == 1 })
+			a.from.contractExpired = true
+			a.from.setConfs(first, 0, tt.err)
+			if tt.change != nil {
+				tt.change(a, w)
+			}
+			second := encode.RandomBytes(36)
+			a.from.refundCoin = second
+			a.from.setConfs(second, 0, nil)
+			for i := 0; i < 3; i++ {
+				a.tick(t)
+			}
+			proof, want := &a.match.MetaData.Proof, first
+			if tt.again {
+				want = second
+			}
+			if !bytes.Equal(proof.RefundCoin, want) || !proof.RefundUnconfirmed {
+				t.Errorf("refund %x on record, watched %t, want %x", proof.RefundCoin, proof.RefundUnconfirmed, want)
+			}
+			if tt.again {
+				a.from.setConfs(second, 1, nil)
+				a.tick(t)
+				if a.tracker.isActive() || !bytes.Equal(proof.RefundCoin, second) {
+					t.Errorf("second refund confirmed: active %t, refund %x", a.tracker.isActive(), proof.RefundCoin)
+				}
 			}
 		})
 	}

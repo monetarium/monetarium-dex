@@ -1989,7 +1989,7 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 	defer t.tickLock.Unlock()
 	tLock = time.Since(tStart)
 
-	var swaps, redeems, refunds, revokes, searches, confirmedRefunds, unseenRefunds, redemptionConfirms,
+	var swaps, redeems, refunds, revokes, searches, confirmedRefunds, unseenRefunds, lostRefunds, redemptionConfirms,
 		dynamicSwapFeeConfirms, dynamicRedemptionFeeConfirms []*matchTracker
 	var sent, quoteSent, received, quoteReceived uint64
 
@@ -2014,6 +2014,8 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 				unseenRefunds = append(unseenRefunds, match)
 			case refundSearchDue:
 				searches = append(searches, match)
+			case refundLost:
+				lostRefunds = append(lostRefunds, match)
 			}
 			return ctx.Err()
 		}
@@ -2168,7 +2170,7 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 
 	if !rmCancel && len(swaps) == 0 && len(refunds) == 0 && len(redeems) == 0 &&
 		len(revokes) == 0 && len(searches) == 0 && len(redemptionConfirms) == 0 &&
-		len(confirmedRefunds) == 0 && len(unseenRefunds) == 0 &&
+		len(confirmedRefunds) == 0 && len(unseenRefunds) == 0 && len(lostRefunds) == 0 &&
 		len(dynamicSwapFeeConfirms) == 0 && len(dynamicRedemptionFeeConfirms) == 0 {
 		return assets, nil // nothing to do, don't acquire the write-lock
 	}
@@ -2261,6 +2263,15 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 	}
 	for _, match := range unseenRefunds {
 		t.endRefundWatch(match, false)
+	}
+	for _, match := range lostRefunds {
+		// The next tick refunds it as if for the first time. Not stored: until
+		// then the record keeps the old refund, which a restart finds lost again.
+		if proof := &match.MetaData.Proof; proof.RefundUnconfirmed {
+			c.log.Warnf("Our %s wallet has lost refund %s of match %s. Refunding again.", t.wallets.fromWallet.Symbol,
+				coinIDString(t.wallets.fromWallet.AssetID, proof.RefundCoin), match)
+			proof.RefundCoin, proof.RefundUnconfirmed = nil, false
+		}
 	}
 
 	if len(searches) > 0 {
@@ -3419,6 +3430,7 @@ const (
 	refundConfirmed
 	refundSearchDue
 	refundNotSeen // and not to be watched any more
+	refundLost    // to be made again
 )
 
 // watchRefund checks on the taker's refund, which the maker's redemption may
@@ -3440,17 +3452,22 @@ func (t *trackedTrade) watchRefund(ctx context.Context, match *matchTracker) ref
 			coinIDString(wallet.AssetID, proof.RefundCoin), match, err)
 	}
 
+	unspent := func() bool {
+		confs, spent, err := wallet.swapConfirmations(ctx, proof.TakerSwap, proof.ContractData, match.MetaData.Stamp)
+		// An SPV wallet reports no error and no confirmations if it cannot find
+		// the contract.
+		return err == nil && !spent && confs > 0
+	}
+	if errors.Is(err, asset.CoinNotFoundError) && wallet.checkPeersAndSyncStatus() == nil && unspent() {
+		return refundLost
+	}
+
 	// Ended searches count too: if the contract was spent by another refund of
 	// ours, each search ends with an error when it meets that one.
 	if time.Since(match.matchTime().Add(t.lockTimeMaker)) > refundWatchTime &&
 		!match.firstSearch.IsZero() && time.Since(match.firstSearch) > refundSearchTime &&
-		wallet.checkPeersAndSyncStatus() == nil {
-		confs, spent, err := wallet.swapConfirmations(ctx, proof.TakerSwap, proof.ContractData, match.MetaData.Stamp)
-		// An SPV wallet reports no error and no confirmations if it cannot find
-		// the contract.
-		if unspent := err == nil && !spent && confs > 0; !unspent && ctx.Err() == nil {
-			return refundNotSeen
-		}
+		wallet.checkPeersAndSyncStatus() == nil && !unspent() && ctx.Err() == nil {
+		return refundNotSeen
 	}
 
 	if match.cancelRedemptionSearch == nil && time.Since(match.lastSearch) > refundSearchInterval {
