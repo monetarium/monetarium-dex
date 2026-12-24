@@ -5,9 +5,11 @@ package core
 import (
 	"fmt"
 	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"decred.org/dcrdex/client/asset"
 	"decred.org/dcrdex/dex/calc"
 	"decred.org/dcrdex/dex/encode"
 	"decred.org/dcrdex/dex/msgjson"
@@ -268,4 +270,49 @@ func TestKnownMatchNotRefused(t *testing.T) {
 	if err := a.tracker.negotiate([]*msgjson.Match{m}); err != nil {
 		t.Errorf("negotiate error: %v", err)
 	}
+}
+
+// TestRedeemAckAfterLostTx checks that the server's ack of a redemption that the
+// wallet has reported lost meanwhile does not finish the match: it is redeemed
+// again.
+func TestRedeemAckAfterLostTx(t *testing.T) {
+	a := newTAudit(t, order.Maker, order.MakerRedeemed)
+	a.tracker.wallets.toWallet.Wallet = a.to // their contract is not spent
+	asked, answer := make(chan struct{}, 2), make(chan struct{})
+	for range 2 {
+		a.rig.ws.queueResponse(msgjson.RedeemRoute, func(msg *msgjson.Message, f msgFunc) error {
+			asked <- struct{}{}
+			<-answer
+			redeem := new(msgjson.Redeem)
+			msg.Unmarshal(redeem)
+			resp, _ := msgjson.NewResponse(msg.ID, &msgjson.Acknowledgement{MatchID: redeem.MatchID,
+				Sig: signMsg(tDexPriv, redeem.Serialize())}, nil)
+			f(resp)
+			return nil
+		})
+	}
+	proof := &a.match.MetaData.Proof
+	proof.Auth.RedeemSig = nil
+	a.rig.core.sendRedeemAsync(a.tracker, a.match, proof.MakerRedeem, proof.Secret)
+	<-asked
+	a.to.confirmRedemptionErr = asset.ErrTxLost
+	a.tracker.mtx.Lock()
+	_, err := a.rig.core.confirmRedemption(a.tracker, a.match)
+	a.tracker.mtx.Unlock()
+	if err != nil || a.match.Status != order.TakerSwapCast {
+		t.Fatalf("status %v, error %v after the redemption is lost", a.match.Status, err)
+	}
+	a.to.confirmRedemptionErr = nil
+	answer <- struct{}{}
+	for end := time.Now().Add(5 * time.Second); atomic.LoadUint32(&a.match.sendingRedeemAsync) != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the ack is not handled")
+		}
+	}
+	a.rig.core.tick(a.tracker)
+	if a.to.redeemCounter != 1 {
+		t.Fatalf("%d more redemptions in %v, want 1", a.to.redeemCounter, a.match.Status)
+	}
+	<-asked
+	answer <- struct{}{}
 }

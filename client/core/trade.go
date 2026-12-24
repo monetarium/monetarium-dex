@@ -2997,7 +2997,7 @@ func (c *Core) sendRedeemAsync(t *trackedTrade, match *matchTracker, coinID, sec
 		auth := &match.MetaData.Proof.Auth
 		auth.RedeemSig = ack.Sig
 		auth.RedeemStamp = uint64(time.Now().UnixMilli())
-		if match.Side == order.Maker && match.Status < order.MatchComplete {
+		if match.Side == order.Maker && match.Status == order.MakerRedeemed { // the redeem tx may be lost meanwhile
 			// As maker, this is the end. However, this diverges from server,
 			// which still needs taker's redeem.
 			if conf := match.redemptionConfs; conf > 0 && conf >= match.redemptionConfsReq {
