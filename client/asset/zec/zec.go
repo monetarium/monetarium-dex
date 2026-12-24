@@ -1615,7 +1615,10 @@ func (w *zecWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Redemp
 		if err != nil {
 			return nil, fmt.Errorf("error creating contract script: %w", err)
 		}
-		err = w.rf.CheckRedeemed(w.ctx, btc.NewOutPoint(swapHash, vout), pkScript, redemption.Spends.Expiration, false)
+		err = btc.CheckSpentInBlock(w.ctx, w.node, swapHash, vout)
+		if err == nil {
+			err = w.rf.CheckRedeemed(w.ctx, btc.NewOutPoint(swapHash, vout), pkScript, redemption.Spends.Expiration)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("redemption transaction %s not found: %w", txHash, err)
 		}

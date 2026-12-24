@@ -61,9 +61,6 @@ type RedemptionFinder struct {
 	mtx         sync.RWMutex
 	log         dex.Logger
 	redemptions map[OutPoint]*FindRedemptionReq
-	// refundSearched is the last block CheckRedeemed searched for a contract, if
-	// it did not find the spender.
-	refundSearched map[OutPoint]chainhash.Hash
 
 	getWalletTransaction      func(txHash *chainhash.Hash) (*GetTransactionResult, error)
 	getBlockHeight            func(*chainhash.Hash) (int32, error)
@@ -103,7 +100,6 @@ func NewRedemptionFinder(
 		getBlockHash:              getBlockHash,
 		findRedemptionsInMempool:  findRedemptionsInMempool,
 		redemptions:               make(map[OutPoint]*FindRedemptionReq),
-		refundSearched:            make(map[OutPoint]chainhash.Hash),
 	}
 }
 
@@ -185,44 +181,30 @@ func (r *RedemptionFinder) FindRedemption(ctx context.Context, coinID dex.Bytes)
 	return nil, nil, err
 }
 
-// CheckRedeemed returns nil if the spent contract was redeemed, and
-// asset.ErrSwapRefunded if it was refunded. A refund can only be in a block
-// stamped after the lock time, so only those blocks are searched. If there are
-// none yet, it was redeemed, though to a full node perhaps only in the mempool.
-// If there are, and the spender is in none of them, it was redeemed before if
-// mined is true. Otherwise it is an error, as the spender may be a refund in the
-// mempool. A spender found in the last block is an error too, as a reorg could
-// still make the contract redeemable. If mined is true, that block is searched
-// whatever its stamp.
-func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pkScript []byte, lockTime time.Time, mined bool) error {
+// CheckRedeemed returns nil if a contract that is spent in a block was redeemed,
+// and asset.ErrSwapRefunded if it was refunded. A refund can only be in a block
+// stamped after the lock time, so only those blocks and the last one are
+// searched. A spender in none of them is a redeem. A spender in the last block is
+// an error, as a reorg could still make the contract redeemable.
+func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pkScript []byte, lockTime time.Time) error {
 	height, err := r.getBestBlockHeight()
 	if err != nil {
 		return fmt.Errorf("getBestBlockHeight error: %w", err)
 	}
-	r.mtx.RLock()
-	lastSearched, searched := r.refundSearched[outPt]
-	r.mtx.RUnlock()
 	// Blocks can be stamped out of order, so one block that is not after the lock
 	// time does not end the walk. Where lock times are compared with the median
 	// time, no refund is below medianTimeBlocks such blocks in a row.
 	var blocks []*chainhash.Hash // highest first
-	var tip *chainhash.Hash
 	for early := 0; height >= 0 && early < medianTimeBlocks; height-- {
 		blockHash, err := r.getBlockHash(int64(height))
 		if err != nil {
 			return fmt.Errorf("getBlockHash error for height %d: %w", height, err)
 		}
-		if tip == nil {
-			tip = blockHash
-		}
-		if searched && *blockHash == lastSearched {
-			break
-		}
 		hdr, _, err := r.getBlockHeader(blockHash)
 		if err != nil {
 			return fmt.Errorf("getBlockHeader error for block %s: %w", blockHash, err)
 		}
-		if hdr.Time <= lockTime.Unix() && !(mined && blockHash == tip) {
+		if len(blocks) > 0 && hdr.Time <= lockTime.Unix() {
 			early++
 			continue
 		}
@@ -252,7 +234,7 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 		if spend == nil {
 			continue
 		}
-		if blocks[i] == tip {
+		if i == 0 {
 			return fmt.Errorf("contract %s is spent in the last block, waiting for one more", outPt)
 		}
 		// The contract forces its lock time on a refund, and a redeem has none.
@@ -261,15 +243,7 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 		}
 		return nil
 	}
-	if mined || (len(blocks) == 0 && !searched) {
-		return nil
-	}
-	if len(blocks) > 0 {
-		r.mtx.Lock()
-		r.refundSearched[outPt] = *blocks[0]
-		r.mtx.Unlock()
-	}
-	return fmt.Errorf("contract %s is spent, but not in a block since its lock time", outPt)
+	return nil
 }
 
 func (r *RedemptionFinder) checkRedemptionBlockDetails(outPt OutPoint, blockHash *chainhash.Hash, pkScript []byte) (int32, error) {

@@ -111,6 +111,8 @@ type testData struct {
 	sendErr       error
 	sentRawTx     *wire.MsgTx
 	txOutRes      *btcjson.GetTxOutResult
+	txOutInBlocks *btcjson.GetTxOutResult // without the mempool
+	rawTxConfs    int64                   // of any transaction, as with an index
 	txOutErr      error
 	sigIncomplete bool
 	signFunc      func(*wire.MsgTx)
@@ -276,6 +278,9 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 		}
 		return json.Marshal(c.badSendHash.String())
 	case methodGetTxOut:
+		if string(params[2]) == "false" {
+			return encodeOrError(c.txOutInBlocks, c.txOutErr)
+		}
 		return encodeOrError(c.txOutRes, c.txOutErr)
 	case methodGetBestBlockHash:
 		c.blockchainMtx.RLock()
@@ -319,9 +324,15 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 		if err != nil {
 			return nil, err
 		}
+		if c.rawTxConfs > 0 {
+			return json.Marshal(map[string]int64{"confirmations": c.rawTxConfs})
+		}
 		msgTx := c.mempoolTxs[*txHash]
 		if msgTx == nil {
-			return nil, fmt.Errorf("transaction not found")
+			return nil, dcrjson.NewRPCError(dcrjson.RPCErrorCode(btcjson.ErrRPCNoTxInfo), "transaction not found")
+		}
+		if string(params[1]) == "1" { // no confirmations in the mempool
+			return json.Marshal(map[string]string{"txid": hashStr})
 		}
 		txB, _ := serializeMsgTx(msgTx)
 		return json.Marshal(hex.EncodeToString(txB))
@@ -6173,6 +6184,7 @@ func TestConfirmRedemption(t *testing.T) {
 	segwit := true
 	wallet, node, shutdown := tNewWallet(segwit, walletTypeRPC)
 	defer shutdown()
+	wallet.ctx = tCtx
 
 	swapVal := toSatoshi(5)
 

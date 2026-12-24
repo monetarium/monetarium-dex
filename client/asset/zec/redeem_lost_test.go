@@ -10,7 +10,9 @@ import (
 	"decred.org/dcrdex/dex/encode"
 	dexbtc "decred.org/dcrdex/dex/networks/btc"
 	dexzec "decred.org/dcrdex/dex/networks/zec"
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/decred/dcrd/dcrjson/v4"
 )
 
 // TestConfirmLostRedeemSpent checks that a redeem the wallet does not know is
@@ -47,10 +49,14 @@ func TestConfirmLostRedeemSpent(t *testing.T) {
 		},
 		Secret: secret,
 	}
+	notFound := dcrjson.NewRPCError(dcrjson.RPCErrorCode(btcjson.ErrRPCNoTxInfo), "no such mempool transaction")
+	var txOutInBlocks, contractTx any = nil, notFound
 	confirm := func(getBlock any) (*asset.ConfirmRedemptionStatus, error) {
-		cl.responses["getblock"] = nil
+		cl.responses = make(map[string][]any)
 		cl.queueResponse("gettransaction", tErr)
 		cl.queueResponse("gettxout", nil)
+		cl.queueResponse("gettxout", txOutInBlocks) // without the mempool
+		cl.queueResponse("getrawtransaction", contractTx)
 		cl.queueResponse("getblock", getBlock)
 		cl.queueResponse("getblock", blockHex(t, other)) // the last block
 		return w.ConfirmRedemption(btc.ToCoinID(tTxHash, 1), redemption, 0)
@@ -65,8 +71,19 @@ func TestConfirmLostRedeemSpent(t *testing.T) {
 	if st, err := confirm(tErr); !errors.Is(err, tErr) {
 		t.Errorf("block not read: error %v, status %+v", err, st)
 	}
-	// The spender may be a refund in the mempool.
-	if st, err := confirm(blockHex(t, other)); err == nil || errors.Is(err, asset.ErrSwapRefunded) {
-		t.Errorf("spender not found: error %v, status %+v", err, st)
+	if st, err := confirm(blockHex(t, other)); err != nil || st.Confs != st.Req {
+		t.Errorf("redeemed before the lock time: error %v, status %+v", err, st)
+	}
+	contractTx = struct{}{} // no confirmations
+	if st, err := confirm(blockHex(t, other)); err == nil {
+		t.Errorf("contract back in the mempool: status %+v", st)
+	}
+	txOutInBlocks, contractTx = &btcjson.GetTxOutResult{Confirmations: 6}, notFound
+	if st, err := confirm(blockHex(t, other)); err == nil {
+		t.Errorf("spent in the mempool: status %+v", st)
+	}
+	txOutInBlocks = tErr
+	if st, err := confirm(blockHex(t, other)); !errors.Is(err, tErr) {
+		t.Errorf("no answer without the mempool: error %v, status %+v", err, st)
 	}
 }

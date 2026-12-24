@@ -6600,8 +6600,12 @@ func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Red
 		return nil, fmt.Errorf("error finding unspent contract %s with swap hash %v vout %d: %w", redemption.Spends.Coin.ID(), swapHash, vout, err)
 	}
 	if utxo == nil {
-		_, mined := btc.node.(*spvWallet) // it only knows spends in blocks
-		err = btc.rf.CheckRedeemed(btc.ctx, NewOutPoint(swapHash, vout), pkScript, redemption.Spends.Expiration, mined)
+		if rpc, is := btc.node.(*rpcClient); is { // an SPV wallet only knows spends in blocks
+			err = CheckSpentInBlock(btc.ctx, rpc.requester(), swapHash, vout)
+		}
+		if err == nil {
+			err = btc.rf.CheckRedeemed(btc.ctx, NewOutPoint(swapHash, vout), pkScript, redemption.Spends.Expiration)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("redemption transaction %s not found: %w", txHash, err)
 		}

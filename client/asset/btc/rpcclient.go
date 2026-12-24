@@ -355,6 +355,35 @@ func (wc *rpcClient) getTxOutput(txHash *chainhash.Hash, index uint32) (*btcjson
 		&res)
 }
 
+// CheckSpentInBlock returns nil if a contract that gettxout reports as spent is
+// spent in a block, and an error if its spender or the contract itself is only
+// in the mempool.
+func CheckSpentInBlock(ctx context.Context, r RawRequester, txHash *chainhash.Hash, vout uint32) error {
+	var txOut *btcjson.GetTxOutResult
+	err := Call(ctx, r, methodGetTxOut, anylist{txHash.String(), vout, false}, &txOut) // without the mempool
+	if err != nil {
+		return err
+	}
+	if txOut != nil {
+		return fmt.Errorf("contract %s:%d is spent, but not in a block yet", txHash, vout)
+	}
+	// A contract that a reorg took out of its block gives no output either.
+	var tx struct {
+		Confirmations int64 `json:"confirmations"`
+	}
+	err = Call(ctx, r, methodGetRawTransaction, anylist{txHash.String(), 1}, &tx)
+	if IsTxNotFoundErr(err) { // in a block, if the node has no transaction index
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if tx.Confirmations < 1 {
+		return fmt.Errorf("contract %s:%d is not in a block", txHash, vout)
+	}
+	return nil
+}
+
 func (wc *rpcClient) callHashGetter(method string, args anylist) (*chainhash.Hash, error) {
 	var txid string
 	err := wc.call(method, args, &txid)

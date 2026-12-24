@@ -1397,6 +1397,7 @@ func TestConfirmRedemption(t *testing.T) {
 	w, cl, shutdown := tNewWallet()
 	defer shutdown()
 	defer cl.checkEmptiness(t)
+	w.ctx = tCtx
 
 	swapVal := toZats(5)
 
@@ -1438,6 +1439,9 @@ func TestConfirmRedemption(t *testing.T) {
 
 	cl.queueResponse("gettransaction", tErr)
 	cl.queueResponse("gettxout", nil)
+	cl.queueResponse("gettxout", nil) // without the mempool
+	cl.queueResponse("getrawtransaction", dcrjson.NewRPCError(dcrjson.RPCErrorCode(btcjson.ErrRPCNoTxInfo), "no such mempool transaction"))
+	cl.queueResponse("getblock", blockHex(t, dummyTx())) // the last block
 	st, err = w.ConfirmRedemption(coinID, redemption, 0)
 	if err != nil {
 		t.Fatalf("ConfirmRedemption error for spent redemption: %v", err)

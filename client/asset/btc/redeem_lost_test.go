@@ -40,8 +40,9 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 		lockTime       time.Duration // from now
 		spender        string        // "", "redeem", "refund", or one with the script of the other
 		spentHeight    int64
-		noBlock        bool  // the spender's block cannot be read
-		earlyHeight    int64 // this block is stamped before the lock time
+		mempool        string // "spender" or "contract": only in the mempool; "indexed", "no answer": the contract
+		noBlock        bool   // the spender's block cannot be read
+		earlyHeight    int64  // this block is stamped before the lock time
 		noAudit        bool
 		wantSent       bool
 		wantConfirmed  bool
@@ -73,12 +74,20 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 			spender: "redeem", spentHeight: 20, wantConfirmed: true},
 		{name: "redeemed, lock time ahead", contractHeight: 35, lockTime: time.Hour,
 			spender: "redeem", spentHeight: 37, wantConfirmed: true},
-		// A full node does not say whether the redeem is in a block.
 		{name: "redeemed in the last block, lock time ahead", contractHeight: 35, lockTime: time.Hour,
-			spender: "redeem", spentHeight: tipHeight, wantConfirmed: walletType == walletTypeRPC, wantErr: walletType == walletTypeSPV},
-		// To a full node, the spender could also be a refund in the mempool.
+			spender: "redeem", spentHeight: tipHeight, wantErr: true},
 		{name: "redeemed before the lock time", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
-			spender: "redeem", spentHeight: 12, wantConfirmed: walletType == walletTypeSPV, wantErr: walletType == walletTypeRPC},
+			spender: "redeem", spentHeight: 12, wantConfirmed: true},
+		// An SPV wallet does not know the mempool.
+		{name: "redeem in the mempool, lock time ahead", contractHeight: 35, lockTime: time.Hour, spender: "redeem", mempool: "spender",
+			wantErr: walletType == walletTypeRPC, wantSent: walletType == walletTypeSPV},
+		{name: "refund in the mempool", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10), spender: "refund", mempool: "spender",
+			wantErr: walletType == walletTypeRPC, wantSent: walletType == walletTypeSPV},
+		{name: "redeemed, node with an index", contractHeight: 35, lockTime: time.Hour,
+			spender: "redeem", spentHeight: 37, mempool: "indexed", wantConfirmed: true},
+		{name: "redeemed, contract not looked up", contractHeight: 35, lockTime: time.Hour, spender: "redeem", spentHeight: 37,
+			mempool: "no answer", wantErr: walletType == walletTypeRPC, wantConfirmed: walletType == walletTypeSPV},
+		{name: "contract back in the mempool, spent there", lockTime: time.Hour, spender: "redeem", mempool: "contract", wantErr: true},
 		{name: "no audit since a restart", contractHeight: 10, noAudit: true, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -90,6 +99,17 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 			contractTx := makeRawTx([]dex.Bytes{pkScript}, []*wire.TxIn{dummyInput()})
 			contractTx.TxOut[0].Value = 5e8
 			contractHash := contractTx.TxHash()
+			switch tt.mempool {
+			case "spender":
+				node.txOutRes, node.txOutInBlocks = nil, newTxOutResult(pkScript, 5e8, 6)
+			case "contract":
+				node.txOutRes = nil
+				node.mempoolTxs[contractHash] = contractTx
+			case "indexed":
+				node.rawTxConfs = 6
+			case "no answer":
+				node.rawVerboseErr = tErr
+			}
 			for h := int64(1); h <= tipHeight; h++ {
 				tx := dummyTx()
 				switch {
@@ -155,28 +175,16 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 				t.Fatalf("sent a transaction that spends %v, status %+v", node.sentRawTx.TxIn[0].PreviousOutPoint, st)
 			}
 			if tt.noBlock { // also if the block could be read a moment ago
-				if err := wallet.rf.CheckRedeemed(tCtx, NewOutPoint(&contractHash, 0), pkScript, lockTime, true); err == nil {
+				if err := wallet.rf.CheckRedeemed(tCtx, NewOutPoint(&contractHash, 0), pkScript, lockTime); err == nil {
 					t.Fatal("taken as redeemed with a block that was not read")
 				}
 			}
-			if tt.spentHeight == 12 && tt.wantErr { // "redeemed before the lock time": the searched blocks are not read again
-				node.noBlock = *node.mainchain[tt.contractHeight+10]
-				if _, err2 := wallet.ConfirmRedemption(lostID, redemption, 0); err2 == nil || err2.Error() != err.Error() {
-					t.Fatalf("second try: error %v, want %v", err2, err)
-				}
-				// New blocks are.
-				in := wire.NewTxIn(wire.NewOutPoint(&contractHash, 0), nil, nil)
-				tx := makeRawTx([]dex.Bytes{randBytes(22)}, []*wire.TxIn{in})
-				tx.LockTime = uint32(lockTime.Unix())
-				_, block := node.addRawTx(tipHeight+1, tx)
+			if tt.spentHeight == tipHeight { // final with one more block
+				_, block := node.addRawTx(tipHeight+1, dummyTx())
 				block.Header.Timestamp = time.Now()
-				if _, err = wallet.ConfirmRedemption(lostID, redemption, 0); err == nil || errors.Is(err, asset.ErrSwapRefunded) {
-					t.Fatalf("refund in the last block: error %v", err)
-				}
-				_, block = node.addRawTx(tipHeight+2, dummyTx())
-				block.Header.Timestamp = time.Now()
-				if _, err = wallet.ConfirmRedemption(lostID, redemption, 0); !errors.Is(err, asset.ErrSwapRefunded) {
-					t.Fatalf("refund in a new block: error %v", err)
+				st, err = wallet.ConfirmRedemption(lostID, redemption, 0)
+				if tt.spender == "refund" && !errors.Is(err, asset.ErrSwapRefunded) || tt.spender == "redeem" && (err != nil || st.Confs != st.Req) {
+					t.Fatalf("one block later: error %v, status %+v", err, st)
 				}
 			}
 			if tt.wantConfirmed && st.Confs != st.Req {
