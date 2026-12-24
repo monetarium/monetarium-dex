@@ -923,6 +923,8 @@ func (t *trackedTrade) negotiate(msgMatches []*msgjson.Match) error {
 		}
 		newFill += qty
 
+		// checkNewMatch refuses such a match, but before this lock was taken: a
+		// match message and the connect answer may both have passed it.
 		if trade.Filled()+newFill > trade.Quantity {
 			t.dc.log.Errorf("Match %s would put order %s fill over quantity. Revoking the match.",
 				match, t.ID())
@@ -1077,35 +1079,41 @@ func (t *trackedTrade) checkNewMatch(msgMatch *msgjson.Match, accepted []*msgjso
 		return nil
 	}
 
+	// A cancel match has neither a rate to compare nor a lock time.
+	isCancel := t.cancel != nil && msgMatch.Address == ""
+
 	// The server never takes a match off the filled amount, so revoked and
 	// refunded ones count too.
-	left := t.Trade().Quantity
-	fits := func(rate, qty uint64) bool {
+	left, tooMuch := t.Trade().Quantity, false
+	take := func(rate, qty uint64) {
 		if t.isMarketBuy() { // the order's quantity is in the quote asset
 			hi, lo := bits.Mul64(rate, qty)
-			if hi >= calc.RateEncodingFactor {
-				return false // more than 64 bits
+			if hi >= calc.RateEncodingFactor { // more than 64 bits, Div64 panics
+				tooMuch = true
+				return
 			}
 			qty, _ = bits.Div64(hi, lo, calc.RateEncodingFactor)
 		}
 		if qty > left {
-			return false
+			tooMuch = true
+			return
 		}
 		left -= qty
-		return true
 	}
-	tooMuch := false
 	for _, match := range t.matches {
-		tooMuch = !fits(match.Rate, match.Quantity) || tooMuch
+		take(match.Rate, match.Quantity)
+	}
+	if !isCancel && t.cancel != nil && t.cancel.matches.maker != nil {
+		take(0, t.cancel.matches.maker.Quantity)
 	}
 	for _, m := range accepted {
 		copy(mid[:], m.MatchID)
-		tooMuch = t.matches[mid] == nil && !fits(m.Rate, m.Quantity) || tooMuch
+		if t.matches[mid] == nil {
+			take(m.Rate, m.Quantity)
+		}
 	}
-	tooMuch = !fits(msgMatch.Rate, msgMatch.Quantity) || tooMuch
+	take(msgMatch.Rate, msgMatch.Quantity)
 
-	// A cancel match has neither a rate to compare nor a lock time.
-	isCancel := t.cancel != nil && msgMatch.Address == ""
 	worseRate := false
 	if lo, is := t.Order.(*order.LimitOrder); is && !isCancel {
 		if lo.Sell {
@@ -1429,7 +1437,8 @@ func (t *trackedTrade) unspentContractAmounts() (amount uint64) {
 // In certain situations, the match should be revoked and the return will
 // indicate this. In particular, the situations are when the match is in
 // MakerSwapCast on the taker side and the maker's swap is found to be either
-// spent or expired, or if our future contract would have an expiry in the past.
+// spent or expired, or if, on either side, our future contract would have an
+// expiry in the past.
 // Such matches are also not swappable.
 //
 // This method accesses match fields and MUST be called with the trackedTrade

@@ -261,11 +261,11 @@ func TestRefuseExcessMatch(t *testing.T) {
 		{"a lot too much", false, 3 * lot, [][]m{{{3 * lot, limitRate}}}, true},
 		{"a lot too much in one message", false, 3 * lot, [][]m{{{lot, limitRate}, {2 * lot, limitRate}}}, true},
 		{"a lot too much in two messages", false, 3 * lot, [][]m{{{2 * lot, limitRate}}, {{lot, limitRate}}}, true},
-		{"a sum that overflows", false, 3 * lot, [][]m{{{math.MaxUint64 - 100*lot + 1, limitRate}, {100 * lot, limitRate}}}, true},
+		{"a sum that overflows to nothing", false, 3 * lot, [][]m{{{math.MaxUint64 - lot + 1, limitRate}}}, true},
 		{"market buy, the last lot", true, 2 * lotValue, [][]m{{{lot, buyRate}}}, false},
 		{"market buy, two in one message", true, 3 * lotValue, [][]m{{{lot, buyRate}, {lot, buyRate}}}, false},
 		{"market buy, an atom too much", true, 3*lotValue - 1, [][]m{{{lot, buyRate}, {lot, buyRate}}}, true},
-		{"market buy, a value that overflows", true, 3 * lotValue, [][]m{{{lot, math.MaxUint64}}}, true},
+		{"market buy, a value of more than 64 bits", true, 3 * lotValue, [][]m{{{100 * lot, math.MaxUint64}}}, true},
 	} {
 		for _, onConnect := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/on connect=%t", tt.name, onConnect), func(t *testing.T) {
@@ -336,6 +336,65 @@ func TestRefuseExcessCancelMatch(t *testing.T) {
 		matches, _, err := a.rig.dc.parseMatches([]*msgjson.Match{m}, false)
 		if refused := err != nil; refused != tt.refused || refused == (matches[oid] != nil) {
 			t.Errorf("quantity %d: error %v, want one: %t", tt.qty, err, tt.refused)
+		}
+	}
+}
+
+// TestRefuseMatchAfterCancel checks that nothing more is matched once a cancel
+// match has taken what was left of the order, but that a match made before it
+// may still arrive.
+func TestRefuseMatchAfterCancel(t *testing.T) {
+	for _, tt := range []struct {
+		canceled, qty uint64
+		refused       bool
+	}{{2 * dcrBtcLotSize, dcrBtcLotSize, true}, {dcrBtcLotSize, dcrBtcLotSize, false}} {
+		a := newTAudit(t, order.Maker, order.MakerSwapCast) // one lot of three
+		oid := a.tracker.ID()
+		a.tracker.cancel = &trackedCancel{CancelOrder: order.CancelOrder{P: order.Prefix{ServerTime: time.Now()}}}
+		newMatch := func(qty uint64, addr string) *msgjson.Match {
+			mid := ordertest.RandomMatchID()
+			return &msgjson.Match{OrderID: oid[:], MatchID: mid[:], Quantity: qty, Rate: dcrBtcRateStep * 10,
+				Address: addr, Side: uint8(order.Maker), ServerTime: uint64(time.Now().UnixMilli())}
+		}
+		cancelMatch := newMatch(tt.canceled, "")
+		if err := takeMatches(a, true, cancelMatch); err != nil {
+			t.Fatalf("cancel match refused: %v", err)
+		}
+		if err := takeMatches(a, true, cancelMatch); err != nil {
+			t.Errorf("cancel match refused when it is repeated: %v", err)
+		}
+		if err := takeMatches(a, true, newMatch(tt.qty, ordertest.RandomAddress())); (err != nil) != tt.refused {
+			t.Errorf("%d after a cancel match for %d: error %v, want one: %t", tt.qty, tt.canceled, err, tt.refused)
+		}
+	}
+}
+
+// TestExcessMatchTwoMessages checks that of two matches that fit the order only
+// one at a time, the second is revoked, if both were checked before either was
+// taken, as when one comes on connect and one in a match message.
+func TestExcessMatchTwoMessages(t *testing.T) {
+	a := newTAudit(t, order.Maker, order.MakerSwapCast) // one lot of three
+	oid := a.tracker.ID()
+	var ids []order.MatchID
+	var parsed [][]*msgjson.Match
+	for range 2 {
+		mid := ordertest.RandomMatchID()
+		matches, _, err := a.rig.dc.parseMatches([]*msgjson.Match{{OrderID: oid[:], MatchID: mid[:], Quantity: 2 * dcrBtcLotSize,
+			Rate: dcrBtcRateStep * 10, Address: ordertest.RandomAddress(), Side: uint8(order.Maker),
+			ServerTime: uint64(time.Now().UnixMilli())}}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids, parsed = append(ids, mid), append(parsed, matches[oid].msgMatches)
+	}
+	a.tracker.mtx.Lock()
+	defer a.tracker.mtx.Unlock()
+	for i, msgMatches := range parsed {
+		if err := a.tracker.negotiate(msgMatches); err != nil {
+			t.Fatal(err)
+		}
+		if revoked := a.tracker.matches[ids[i]].MetaData.Proof.SelfRevoked; revoked != (i == 1) {
+			t.Errorf("match %d revoked: %t", i, revoked)
 		}
 	}
 }
