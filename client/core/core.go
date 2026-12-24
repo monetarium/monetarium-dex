@@ -1513,6 +1513,8 @@ type Core struct {
 	credMtx     sync.RWMutex
 	credentials *db.PrimaryCredentials
 
+	bondOptsMtx sync.Mutex // UpdateBondOptions calls apply in order
+
 	loginMtx  sync.Mutex
 	loggedIn  bool
 	bondXPriv *hdkeychain.ExtendedKey // derived from creds.EncSeed on login
@@ -5340,21 +5342,9 @@ func (c *Core) removeWaiter(id string) {
 // for a cached fee rate obtained with an epoch_report message, and falls back
 // to directly requesting a rate from servers with a fee_rate request.
 func (c *Core) feeSuggestionAny(assetID uint32, preferredConns ...*dexConnection) uint64 {
-	// See if the wallet supports fee rates.
-	w, found := c.wallet(assetID)
-	if found && w.connected() {
-		if r := w.feeRate(); r != 0 {
-			return r
-		}
-	}
-
-	// Look for cached rates from epoch_report messages.
 	conns := append(preferredConns, c.dexConnections()...)
-	for _, dc := range conns {
-		feeSuggestion := dc.bestBookFeeSuggestion(assetID)
-		if feeSuggestion > 0 {
-			return feeSuggestion
-		}
+	if r := c.feeSuggestionNoRequest(assetID, conns); r != 0 {
+		return r
 	}
 
 	// Helper function to determine if a server has an active market that pairs
@@ -5386,6 +5376,27 @@ func (c *Core) feeSuggestionAny(assetID uint32, preferredConns ...*dexConnection
 		}
 
 		feeSuggestion := dc.fetchFeeRate(assetID)
+		if feeSuggestion > 0 {
+			return feeSuggestion
+		}
+	}
+	return 0
+}
+
+// feeSuggestionNoRequest is the part of feeSuggestionAny that sends no request
+// to a server: the wallet's rate, then one cached from a synced order book.
+func (c *Core) feeSuggestionNoRequest(assetID uint32, conns []*dexConnection) uint64 {
+	// See if the wallet supports fee rates.
+	w, found := c.wallet(assetID)
+	if found && w.connected() {
+		if r := w.feeRate(); r != 0 {
+			return r
+		}
+	}
+
+	// Look for cached rates from epoch_report messages.
+	for _, dc := range conns {
+		feeSuggestion := dc.bestBookFeeSuggestion(assetID)
 		if feeSuggestion > 0 {
 			return feeSuggestion
 		}

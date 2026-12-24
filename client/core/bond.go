@@ -1158,10 +1158,37 @@ func (c *Core) bondWallet(assetID uint32) (*xcWallet, asset.Bonder, error) {
 	return wallet, bonder, nil
 }
 
+// noFeeRateError is updateBondOptions' error when it needs the fee rate of the
+// asset with this ID and was not given it.
+type noFeeRateError uint32
+
+func (e noFeeRateError) Error() string {
+	return fmt.Sprintf("no fee rate for %s", unbip(uint32(e)))
+}
+
 // UpdateBondOptions sets the bond rotation options for a DEX host, including
 // the target trading tier, the preferred asset to use for bonds, and the
 // maximum amount allowable to be locked in bonds.
 func (c *Core) UpdateBondOptions(form *BondOptionsForm) error {
+	// A fee rate request to a server that does not answer takes a minute to time
+	// out, so the rate is looked up without the account lock and the update then
+	// starts over. A later call waits, or this one would undo it.
+	c.bondOptsMtx.Lock()
+	defer c.bondOptsMtx.Unlock()
+	feeRates := make(map[uint32]uint64)
+	for {
+		err := c.updateBondOptions(form, feeRates)
+		var noRate noFeeRateError
+		if !errors.As(err, &noRate) {
+			return err
+		}
+		feeRates[uint32(noRate)] = c.feeSuggestionAny(uint32(noRate))
+	}
+}
+
+// updateBondOptions is UpdateBondOptions with the fee rates looked up so far, by
+// asset ID. The options are unchanged when it returns a noFeeRateError.
+func (c *Core) updateBondOptions(form *BondOptionsForm, feeRates map[uint32]uint64) error {
 	dc, _, err := c.dex(form.Host)
 	if err != nil {
 		return err
@@ -1337,7 +1364,17 @@ func (c *Core) UpdateBondOptions(form *BondOptionsForm) error {
 
 		var feeReserves uint64
 		if n > 0 {
-			feeBuffer := bonder.BondsFeeBuffer(c.feeSuggestionAny(bondAssetID))
+			feeRate, found := feeRates[bondAssetID]
+			if !found {
+				if targetTier > 0 || assetChanged {
+					return noFeeRateError(bondAssetID)
+				}
+				// Turning renewal off checks no funds, so it does not wait for a
+				// server. With no rate the wallet uses its fallback, until
+				// rotateBonds updates the reserves.
+				feeRate = c.feeSuggestionNoRequest(bondAssetID, c.dexConnections())
+			}
+			feeBuffer := bonder.BondsFeeBuffer(feeRate)
 			feeReserves = n * feeBuffer
 			req := nominalReserves + feeReserves
 			c.log.Infof("%d DEX server(s) using %s for bonding a total of %d tiers. %d required includes %d in fee reserves. Current balance = %d",
