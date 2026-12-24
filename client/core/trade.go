@@ -1066,10 +1066,11 @@ func (t *trackedTrade) metaOrder() *db.MetaOrder {
 const maxMatchTimeAhead = time.Hour
 
 // checkNewMatch refuses a match that is not tracked yet if it is not for whole
-// lots or for more than what is left of the order, its rate is worse than the
-// order's limit or its time is too far ahead, and tells the user. The accepted matches are the order's others from
-// the same message. A tracked match is not refused, since our clock may have
-// changed after it was taken.
+// lots or for more than what is left of the order, makes a market order the
+// maker, its rate is worse than the order's limit or its time is too far ahead,
+// and tells the user. The accepted matches are the order's others from the same
+// message. A tracked match is not refused, since our clock may have changed after
+// it was taken.
 func (t *trackedTrade) checkNewMatch(msgMatch *msgjson.Match, accepted []*msgjson.Match) error {
 	t.mtx.RLock()
 	defer t.mtx.RUnlock()
@@ -1133,6 +1134,8 @@ func (t *trackedTrade) checkNewMatch(msgMatch *msgjson.Match, accepted []*msgjso
 		err = errors.New("it is not for one or more whole lots")
 	case tooMuch:
 		err = errors.New("it is for more than what is left of the order")
+	case !isCancel && t.Type() == order.MarketOrderType && order.MatchSide(msgMatch.Side) != order.Taker:
+		err = errors.New("it makes a market order the maker")
 	case worseRate:
 		err = errors.New("its rate is worse than the limit of the order")
 	case !isCancel && msgMatch.ServerTime > uint64(time.Now().Add(maxMatchTimeAhead).UnixMilli()):

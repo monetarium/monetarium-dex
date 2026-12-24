@@ -376,6 +376,34 @@ func TestRefusePartialLotMatch(t *testing.T) {
 	}
 }
 
+// TestMarketOrderMatch checks that a market order's matches are taken as the taker
+// only, and that the lots of a market buy are counted in the base asset.
+func TestMarketOrderMatch(t *testing.T) {
+	lot, rate := dcrBtcLotSize, dcrBtcRateStep*10
+	for _, sell := range []bool{false, true} {
+		for _, tt := range []struct {
+			side    order.MatchSide
+			qty     uint64
+			refused bool
+		}{{order.Taker, 2 * lot, false}, {order.Taker, 2*lot - 1, true}, {order.Maker, 2 * lot, true}} {
+			a := newTAudit(t, order.Taker, order.MakerSwapCast)
+			lo := a.tracker.Order.(*order.LimitOrder)
+			lo.OrderType, lo.Sell = order.MarketOrderType, sell
+			if !sell {
+				lo.Quantity = calc.BaseToQuote(rate, 3*lot) + 7
+			}
+			a.tracker.Order = &order.MarketOrder{P: lo.P, T: *lo.T.Copy()}
+			a.tracker.metaData.LotSize = lot
+			oid, mid := a.tracker.ID(), ordertest.RandomMatchID()
+			err := a.tracker.checkNewMatch(&msgjson.Match{OrderID: oid[:], MatchID: mid[:], Quantity: tt.qty, Rate: rate,
+				Address: ordertest.RandomAddress(), Side: uint8(tt.side), ServerTime: uint64(time.Now().UnixMilli())}, nil)
+			if refused := err != nil; refused != tt.refused {
+				t.Errorf("sell %t, %d as the %v: error %v, want one: %t", sell, tt.qty, tt.side, err, tt.refused)
+			}
+		}
+	}
+}
+
 // TestOrderLotSize checks that an order is stored with the market's lot size.
 func TestOrderLotSize(t *testing.T) {
 	r := newStopRig(t, false, false)
