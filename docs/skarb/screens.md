@@ -333,13 +333,12 @@ Over DCRDEX's native SPV wallets in core (plan.md step 5). Each page has:
   on mainnet and simnet or bitcore.io on testnet for LTC
   ([`client/asset/ltc/ltc.go:264-280`][dex:client/asset/ltc/ltc.go:264-280]). Skarb never turns it
   off: off, a bond refund takes the fallback fee every time
-  ([`client/asset/btc/btc.go:5342`][dex:client/asset/btc/btc.go:5342]), and a refund and the split
-  funding transaction take it when neither the book nor the server gives a rate
-  ([`client/core/trade.go:3277-3281`][dex:client/core/trade.go:3277-3281],
-  [`client/core/core.go:5327-5378`][dex:client/core/core.go:5327-5378],
-  [`client/asset/btc/btc.go:4296-4297`][dex:client/asset/btc/btc.go:4296-4297],
-  [`:2519-2524`][dex:client/asset/btc/btc.go:2519-2524]). The fallback is 100 sat/vB for BTC and LTC
-  alike, since LTC's SPV wallet takes BTC's options and defaults
+  ([`client/asset/btc/btc.go:5342`][dex:client/asset/btc/btc.go:5342]), a refund takes it too, or a
+  part of it if the contract is too small to pay it, and the split funding
+  transaction takes it when neither the book nor the server gives a rate
+  ([`client/core/core.go:5327-5378`][dex:client/core/core.go:5327-5378],
+  [`client/asset/btc/btc.go:2519-2524`][dex:client/asset/btc/btc.go:2519-2524]). The fallback is 100
+  sat/vB for BTC and LTC alike, since LTC's SPV wallet takes BTC's options and defaults
   ([`:53`][dex:client/asset/btc/btc.go:53], [`:242`][dex:client/asset/btc/btc.go:242],
   [`:465-467`][dex:client/asset/btc/btc.go:465-467]).
 
@@ -684,7 +683,6 @@ fetched on 2026-11-29.
 [skarb:ui/page/send/page.go:633]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/send/page.go#L633
 [skarb:ui/page/wallet/single_wallet_main_page.go:366]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/wallet/single_wallet_main_page.go#L366
 [dex:client/asset/btc/btc.go:242]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L242
-[dex:client/asset/btc/btc.go:4296-4297]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L4296-L4297
 [dex:client/asset/btc/btc.go:465-467]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L465-L467
 [dex:client/asset/btc/btc.go:5342]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L5342
 [skarb:ui/page/components/coinformat.go:106-108]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/components/coinformat.go#L106-L108
@@ -698,6 +696,5 @@ fetched on 2026-11-29.
 [cp:libwallet/ext/rate_source.go:696-706]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L696-L706
 [dex:client/asset/btc/btc.go:2519-2524]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L2519-L2524
 [dex:client/core/core.go:5327-5378]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L5327-L5378
-[dex:client/core/trade.go:3277-3281]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/trade.go#L3277-L3281
 [cp:libwallet/ext/rate_source.go:406-418]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L406-L418
 [cp:libwallet/ext/rate_source.go:477-479]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L477-L479

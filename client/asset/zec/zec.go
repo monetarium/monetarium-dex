@@ -549,13 +549,12 @@ func (w *zecWallet) prepareRedemptionFinder() {
 		func() (int32, error) {
 			return getBestBlockHeight(w)
 		},
-		func(ctx context.Context, reqs map[btc.OutPoint]*btc.FindRedemptionReq, blockHash chainhash.Hash) (discovered map[btc.OutPoint]*btc.FindRedemptionResult) {
+		func(ctx context.Context, reqs map[btc.OutPoint]*btc.FindRedemptionReq, blockHash chainhash.Hash) (discovered map[btc.OutPoint]*btc.FindRedemptionResult, err error) {
 			blk, err := getBlock(w, blockHash)
 			if err != nil {
-				w.log.Errorf("RPC GetBlock error: %v", err)
-				return
+				return nil, fmt.Errorf("RPC GetBlock error: %w", err)
 			}
-			return btc.SearchBlockForRedemptions(ctx, reqs, &blk.MsgBlock, false, hashTx, w.btcParams)
+			return btc.SearchBlockForRedemptions(ctx, reqs, &blk.MsgBlock, false, hashTx, w.btcParams), nil
 		},
 		func(h int64) (*chainhash.Hash, error) {
 			return getBlockHash(w, h)
@@ -1510,10 +1509,13 @@ func (w *zecWallet) AuditContract(coinID, contract, txData dex.Bytes, rebroadcas
 	} else {
 		tx, err = dexzec.DeserializeTx(txData)
 		if err != nil {
-			return nil, fmt.Errorf("coin not found, and error encountered decoding tx data: %v", err)
+			return nil, fmt.Errorf("%w: decoding error: %v", asset.ErrInvalidTxData, err)
+		}
+		if checkHash := tx.TxHash(); checkHash != *txHash {
+			return nil, fmt.Errorf("%w: expected hash %s, got %s", asset.ErrInvalidTxData, txHash, checkHash)
 		}
 		if len(tx.TxOut) <= int(vout) {
-			return nil, fmt.Errorf("specified output %d not found in decoded tx %s", vout, txHash)
+			return nil, fmt.Errorf("%w: specified output %d not found in decoded tx %s", asset.ErrInvalidTxData, vout, txHash)
 		}
 		txOut = tx.TxOut[vout]
 	}
@@ -1928,7 +1930,9 @@ func (w *zecWallet) recyclableAddress() (string, error) {
 	return transparentAddressString(w)
 }
 
-func (w *zecWallet) Refund(coinID, contract dex.Bytes, feeRate uint64) (dex.Bytes, error) {
+// Refund revokes a contract once its time lock has expired. The fee is ZIP-317's
+// for the transaction, whatever fee rate is provided.
+func (w *zecWallet) Refund(coinID, contract dex.Bytes, _ uint64) (dex.Bytes, error) {
 	txHash, vout, err := decodeCoinID(coinID)
 	if err != nil {
 		return nil, err
@@ -1949,7 +1953,8 @@ func (w *zecWallet) Refund(coinID, contract dex.Bytes, feeRate uint64) (dex.Byte
 	if utxo == nil {
 		return nil, asset.CoinNotFoundError // spent
 	}
-	msgTx, err := w.refundTx(txHash, vout, contract, uint64(utxo.Value), nil, feeRate)
+	fees := dexzec.TxFeesZIP317(dexbtc.TxInOverhead+dexbtc.RefundSigScriptSize+1, dexbtc.P2PKHOutputSize+1, 0, 0, 0, 0)
+	msgTx, err := w.refundTx(txHash, vout, contract, uint64(utxo.Value), nil, fees)
 	if err != nil {
 		return nil, fmt.Errorf("error creating refund tx: %w", err)
 	}
@@ -2017,6 +2022,9 @@ func (w *zecWallet) refundTx(txHash *chainhash.Hash, vout uint32, contract dex.B
 	pkScript, err := txscript.PayToAddrScript(refundAddr)
 	if err != nil {
 		return nil, fmt.Errorf("error creating change script: %w", err)
+	}
+	if fees > val {
+		return nil, fmt.Errorf("refund tx not worth the fees")
 	}
 	txOut := wire.NewTxOut(int64(val-fees), pkScript)
 	// One last check for dust.

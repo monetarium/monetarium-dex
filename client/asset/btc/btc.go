@@ -4198,10 +4198,13 @@ func (btc *baseWallet) AuditContract(coinID, contract, txData dex.Bytes, rebroad
 	} else {
 		tx, err = btc.deserializeTx(txData)
 		if err != nil {
-			return nil, fmt.Errorf("coin not found, and error encountered decoding tx data: %v", err)
+			return nil, fmt.Errorf("%w: decoding error: %v", asset.ErrInvalidTxData, err)
+		}
+		if checkHash := btc.hashTx(tx); *checkHash != *txHash {
+			return nil, fmt.Errorf("%w: expected hash %s, got %s", asset.ErrInvalidTxData, txHash, checkHash)
 		}
 		if len(tx.TxOut) <= int(vout) {
-			return nil, fmt.Errorf("specified output %d not found in decoded tx %s", vout, txHash)
+			return nil, fmt.Errorf("%w: specified output %d not found in decoded tx %s", asset.ErrInvalidTxData, vout, txHash)
 		}
 		txOut = tx.TxOut[vout]
 	}
@@ -4311,7 +4314,9 @@ func (btc *intermediaryWallet) FindRedemption(ctx context.Context, coinID, _ dex
 // wallet does not store it, even though it was known when the init transaction
 // was created. The client should store this information for persistence across
 // sessions.
-func (btc *baseWallet) Refund(coinID, contract dex.Bytes, feeRate uint64) (dex.Bytes, error) {
+// The fee rate is the wallet's own estimate, whatever rate is provided. Without
+// an estimate it is the fallback, halved until the contract can pay it.
+func (btc *baseWallet) Refund(coinID, contract dex.Bytes, _ uint64) (dex.Bytes, error) {
 	txHash, vout, err := decodeCoinID(coinID)
 	if err != nil {
 		return nil, err
@@ -4322,8 +4327,10 @@ func (btc *baseWallet) Refund(coinID, contract dex.Bytes, feeRate uint64) (dex.B
 		return nil, fmt.Errorf("error parsing pubkey script: %w", err)
 	}
 
-	if feeRate == 0 {
-		feeRate = btc.targetFeeRateWithFallback(2, 0)
+	rate, err := btc.feeRate(2)
+	noEstimate := err != nil || rate == 0
+	if noEstimate {
+		rate = btc.fallbackFeeRate()
 	}
 
 	// TODO: I'd recommend not passing a pkScript without a limited startTime
@@ -4341,7 +4348,18 @@ func (btc *baseWallet) Refund(coinID, contract dex.Bytes, feeRate uint64) (dex.B
 	if utxo == nil {
 		return nil, asset.CoinNotFoundError // spent
 	}
-	msgTx, err := btc.refundTx(txHash, vout, contract, uint64(utxo.Value), nil, feeRate)
+	var refundAddr btcutil.Address // nil has refundTx request one
+	if noEstimate {                // one address for all tries
+		refundAddr, err = btc.node.ExternalAddress()
+		if err != nil {
+			return nil, fmt.Errorf("error getting new address from the wallet: %w", err)
+		}
+	}
+	msgTx, err := btc.refundTx(txHash, vout, contract, uint64(utxo.Value), refundAddr, rate)
+	for noEstimate && errors.Is(err, errRefundTooSmall) && rate > 1 {
+		rate /= 2
+		msgTx, err = btc.refundTx(txHash, vout, contract, uint64(utxo.Value), refundAddr, rate)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("error creating refund tx: %w", err)
 	}
@@ -4364,6 +4382,10 @@ func (btc *baseWallet) Refund(coinID, contract dex.Bytes, feeRate uint64) (dex.B
 
 	return ToCoinID(refundHash, 0), nil
 }
+
+// errRefundTooSmall is returned from refundTx when the contract is too small to
+// pay the fee rate.
+var errRefundTooSmall = errors.New("contract too small for the fee rate")
 
 // refundTx creates and signs a contract`s refund transaction. If refundAddr is
 // not supplied, one will be requested from the wallet.
@@ -4397,7 +4419,7 @@ func (btc *baseWallet) refundTx(txHash *chainhash.Hash, vout uint32, contract de
 
 	fee := feeRate * size // TODO: use btc.FeeRate in caller and fallback to nfo.MaxFeeRate
 	if fee > val {
-		return nil, fmt.Errorf("refund tx not worth the fees")
+		return nil, fmt.Errorf("%w: refund tx not worth the fees", errRefundTooSmall)
 	}
 	if refundAddr == nil {
 		refundAddr, err = btc.node.ExternalAddress()
@@ -4412,7 +4434,7 @@ func (btc *baseWallet) refundTx(txHash *chainhash.Hash, vout uint32, contract de
 	txOut := wire.NewTxOut(int64(val-fee), pkScript)
 	// One last check for dust.
 	if btc.IsDust(txOut, feeRate) {
-		return nil, fmt.Errorf("refund output is dust")
+		return nil, fmt.Errorf("%w: refund output is dust", errRefundTooSmall)
 	}
 	msgTx.AddTxOut(txOut)
 
@@ -5640,10 +5662,13 @@ out:
 // BondsFeeBuffer suggests how much extra may be required for the transaction
 // fees part of required bond reserves when bond rotation is enabled. The
 // provided fee rate may be zero, in which case the wallet will use it's own
-// estimate or fallback value.
+// estimate or fallback value. One at or over the wallet's limit gives the
+// fallback, as it does in MakeBondTx.
 func (btc *baseWallet) BondsFeeBuffer(feeRate uint64) uint64 {
 	if feeRate == 0 {
 		feeRate = btc.targetFeeRateWithFallback(1, 0)
+	} else {
+		feeRate = btc.feeRateWithFallback(feeRate)
 	}
 	feeRate *= 2 // double the current fee rate estimate so this fee buffer does not get stale too quickly
 	return bondsFeeBuffer(btc.segwit, feeRate)

@@ -158,6 +158,7 @@ type testData struct {
 	// spv
 	fetchInputInfoTx  *wire.MsgTx
 	getCFilterScripts map[chainhash.Hash][][]byte
+	noBlock           chainhash.Hash // its header is known
 	checkpoints       map[OutPoint]*ScanCheckpoint
 	confs             uint32
 	confsSpent        bool
@@ -366,7 +367,7 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 			return nil, err
 		}
 		blk, found := c.verboseBlocks[*blkHash]
-		if !found {
+		if !found || *blkHash == c.noBlock {
 			return nil, fmt.Errorf("block not found")
 		}
 		var buf bytes.Buffer

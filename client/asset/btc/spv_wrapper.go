@@ -1163,7 +1163,7 @@ func (w *spvWallet) MatchPkScript(blockHash *chainhash.Hash, scripts [][]byte) (
 // SearchBlockForRedemptions attempts to find spending info for the specified
 // contracts by searching every input of all txs in the provided block range.
 func (w *spvWallet) SearchBlockForRedemptions(ctx context.Context, reqs map[OutPoint]*FindRedemptionReq,
-	blockHash chainhash.Hash) (discovered map[OutPoint]*FindRedemptionResult) {
+	blockHash chainhash.Hash) (discovered map[OutPoint]*FindRedemptionResult, err error) {
 
 	// Just match all the scripts together.
 	scripts := make([][]byte, 0, len(reqs))
@@ -1175,8 +1175,7 @@ func (w *spvWallet) SearchBlockForRedemptions(ctx context.Context, reqs map[OutP
 
 	matchFound, err := w.MatchPkScript(&blockHash, scripts)
 	if err != nil {
-		w.log.Errorf("matchPkScript error: %v", err)
-		return
+		return nil, fmt.Errorf("matchPkScript error: %w", err)
 	}
 
 	if !matchFound {
@@ -1186,8 +1185,7 @@ func (w *spvWallet) SearchBlockForRedemptions(ctx context.Context, reqs map[OutP
 	// There is at least one match. Pull the block.
 	block, err := w.cl.GetBlock(blockHash)
 	if err != nil {
-		w.log.Errorf("neutrino GetBlock error: %v", err)
-		return
+		return nil, fmt.Errorf("neutrino GetBlock error: %w", err)
 	}
 
 	for _, msgTx := range block.MsgBlock().Transactions {
