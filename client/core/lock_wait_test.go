@@ -187,6 +187,106 @@ func tLockWaitTrade(rig *testRig, side order.MatchSide, status order.MatchStatus
 	return tracker, matches
 }
 
+// TestResumeTradeConnects checks that a trade is resumed when a wallet is
+// connected only then: the trade is locked while the wallet connects, and not
+// while the wallet's bond reserves wait for a server's fee rate.
+func TestResumeTradeConnects(t *testing.T) {
+	const oldAddr = "old"
+	for _, tt := range []struct {
+		name          string
+		replaced      bool // while it connects
+		wantConnected bool
+		wantAddr      string
+	}{
+		{"same wallet", false, true, ""}, // DepositAddress gives ""
+		{"replaced", true, false, oldAddr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rig := newTestRig()
+			defer rig.shutdown()
+			rig.dc.cfg.BondAssets = map[string]*msgjson.BondAsset{"dcr": dcrBondAsset}
+			rig.dc.acct.bondAsset, rig.dc.acct.targetTier = dcrBondAsset.ID, 1
+			rig.db.wallet.Address = oldAddr
+
+			var tracker *trackedTrade
+			wallet, tWallet := disconnectedWallet(rig, tUTXOAssetA.ID, func() {
+				if tracker.mtx.TryLock() {
+					tracker.mtx.Unlock()
+					t.Error("the trade is not locked while its wallet connects")
+				}
+				if tt.replaced {
+					other, _ := newTWallet(tUTXOAssetA.ID)
+					rig.core.updateWallet(tUTXOAssetA.ID, other)
+				}
+			})
+			defer wallet.Disconnect()
+			wallet.address, tWallet.ownsAddress = oldAddr, false
+			tracker, _ = tLockWaitTrade(rig, order.Maker, order.MakerSwapCast, 1)
+			tracker.readyToTick = false
+
+			reqs := queueFeeRateRequests(rig, 1)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				rig.core.resumeTrades(rig.crypter)
+			}()
+			if !tt.replaced {
+				select {
+				case req := <-reqs:
+					returnsInTime(t, "locking the trade", func() {
+						tracker.mtx.Lock()
+						defer tracker.mtx.Unlock()
+						if !tracker.readyToTick {
+							t.Error("the trade is not resumed while the server has not answered fee_rate")
+						}
+					})
+					req.answer(50)
+				case <-time.After(tLockWait):
+					t.Fatal("no fee_rate request")
+				}
+			}
+			returnsInTime(t, "resumeTrades", func() { <-done })
+			if !tracker.readyToTick || wallet.connected() != tt.wantConnected || rig.db.wallet.Address != tt.wantAddr {
+				t.Fatalf("ready to tick %t, wallet connected %t, stored address %q; want true, %t and %q",
+					tracker.readyToTick, wallet.connected(), rig.db.wallet.Address, tt.wantConnected, tt.wantAddr)
+			}
+		})
+	}
+}
+
+// registerLockWaitToken registers a token of tUTXOAssetA, once for repeated runs.
+var registerLockWaitToken = sync.OnceValue(func() uint32 {
+	const tokenID = 4242001
+	asset.RegisterToken(tokenID, &dex.Token{ParentID: tUTXOAssetA.ID, Name: "lock wait token"}, &asset.WalletDefinition{}, nil)
+	return tokenID
+})
+
+// TestResumeTradeConnectsParent checks that a token's parent wallet is
+// connected before the token's.
+func TestResumeTradeConnectsParent(t *testing.T) {
+	tokenID := registerLockWaitToken()
+	rig := newTestRig()
+	defer rig.shutdown()
+	parent, _ := disconnectedWallet(rig, tUTXOAssetA.ID, nil)
+	defer parent.Disconnect()
+	tracker, _ := tLockWaitTrade(rig, order.Maker, order.MakerSwapCast, 1)
+	token, _ := disconnectedWallet(rig, tokenID, func() {
+		if !parent.connected() {
+			t.Error("the token wallet connects before its parent")
+		}
+	})
+	defer token.Disconnect()
+	token.parent = parent
+	tracker.wallets.baseWallet, tracker.wallets.fromWallet = token, token
+	tracker.readyToTick = false
+
+	returnsInTime(t, "resumeTrades", func() { rig.core.resumeTrades(rig.crypter) })
+	if !tracker.readyToTick || !parent.connected() || !token.connected() {
+		t.Fatalf("ready to tick %t, parent connected %t, token connected %t; want all",
+			tracker.readyToTick, parent.connected(), token.connected())
+	}
+}
+
 // refundNotes counts the refund notifications and tells whether a balance
 // update of the DCR wallet follows the last one.
 func refundNotes(feed *NoteFeed) (refunded, failed int, balanceAfter bool) {

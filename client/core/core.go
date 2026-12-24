@@ -2117,15 +2117,22 @@ func (c *Core) connectAndUpdateWalletResumeTrades(w *xcWallet, resumeTrades bool
 	if err != nil {
 		return fmt.Errorf("connectWallet: %w", err) // core.Error with code connectWalletErr
 	}
+	return c.updateConnectedWallet(w, addr, newAddr)
+}
+
+// updateConnectedWallet stores a new deposit address and updates the balance of
+// a wallet that was just connected.
+func (c *Core) updateConnectedWallet(w *xcWallet, addr, newAddr string) error {
+	assetID := w.AssetID
 	if newAddr != addr {
 		c.log.Infof("New deposit address for %v wallet: %v", unbip(assetID), newAddr)
-		if err = c.storeDepositAddress(w.dbID, newAddr); err != nil {
+		if err := c.storeDepositAddress(w.dbID, newAddr); err != nil {
 			return fmt.Errorf("storeDepositAddress: %w", err)
 		}
 	}
 	// First update balances since it is included in WalletState. Ignore errors
 	// because some wallets may not reveal balance until unlocked.
-	_, err = c.updateWalletBalance(w)
+	_, err := c.updateWalletBalance(w)
 	if err != nil {
 		// Warn because the balances will be stale.
 		c.log.Warnf("Could not retrieve balances from %s wallet: %v", unbip(assetID), err)
@@ -2175,6 +2182,12 @@ func (c *Core) connectWalletResumeTrades(w *xcWallet, resumeTrades bool) (deposi
 		return "", newError(connectWalletErr, "failed to connect %s wallet: %w", w.Symbol, err)
 	}
 
+	return c.walletConnected(w, resumeTrades), nil
+}
+
+// walletConnected is the part of connectWalletResumeTrades that follows the
+// connection. It may wait for a server's fee rate.
+func (c *Core) walletConnected(w *xcWallet, resumeTrades bool) (depositAddr string) {
 	// This may be a wallet that does not require a password, so we can attempt
 	// to resume any active trades.
 	if resumeTrades {
@@ -2195,7 +2208,7 @@ func (c *Core) connectWalletResumeTrades(w *xcWallet, resumeTrades bool) (deposi
 		c.startWalletSyncMonitor(w)
 	}
 
-	return
+	return depositAddr
 }
 
 // connectWallet connects to the wallet and returns the deposit address
@@ -7920,6 +7933,48 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 		}
 	}
 
+	// A wallet connected here is updated once the trade's mutex is released: the
+	// balance may take that mutex, and the bond reserves may wait for a server. The
+	// mutex is held while connecting, so that nothing else, such as a new match,
+	// finds the order without its funding coins.
+	type connectedWallet struct {
+		*xcWallet
+		oldAddr string
+	}
+	var connected []connectedWallet
+	defer func() {
+		for _, w := range connected {
+			if current, _ := c.wallet(w.AssetID); current != w.xcWallet {
+				w.Disconnect() // removed or replaced
+				continue
+			}
+			newAddr := c.walletConnected(w.xcWallet, false)
+			if err := c.updateConnectedWallet(w.xcWallet, w.oldAddr, newAddr); err != nil {
+				c.log.Errorf("Error updating the connected %s wallet: %v", unbip(w.AssetID), err)
+			}
+		}
+	}()
+	var connectAndUnlock func(*xcWallet) error
+	connectAndUnlock = func(w *xcWallet) error {
+		if token := asset.TokenInfo(w.AssetID); token != nil && !w.connected() {
+			parent, found := c.wallet(token.ParentID)
+			if !found {
+				return fmt.Errorf("token %s wallet has no %s parent?", unbip(w.AssetID), unbip(token.ParentID))
+			}
+			if err := connectAndUnlock(parent); err != nil {
+				return err
+			}
+		}
+		if !w.connected() {
+			oldAddr := w.currentDepositAddress()
+			if err := w.Connect(); err != nil {
+				return err
+			}
+			connected = append(connected, connectedWallet{w, oldAddr})
+		}
+		return c.unlockWalletResumeTrades(crypter, w, false)
+	}
+
 	tracker.mtx.Lock()
 	defer tracker.mtx.Unlock()
 
@@ -7938,13 +7993,13 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 		return false
 	}
 
-	err := c.connectAndUnlockResumeTrades(crypter, tracker.wallets.baseWallet, false)
+	err := connectAndUnlock(tracker.wallets.baseWallet)
 	if err != nil {
 		failed[tracker.Base()] = true
 		return false
 	}
 
-	err = c.connectAndUnlockResumeTrades(crypter, tracker.wallets.quoteWallet, false)
+	err = connectAndUnlock(tracker.wallets.quoteWallet)
 	if err != nil {
 		failed[tracker.Quote()] = true
 		return false
