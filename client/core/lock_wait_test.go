@@ -254,6 +254,29 @@ func TestResumeTradeConnects(t *testing.T) {
 	}
 }
 
+// TestResumeTradeConnectsQuote checks that a buy order is resumed when its quote
+// wallet, which it sells from, is connected only then.
+func TestResumeTradeConnectsQuote(t *testing.T) {
+	rig := newTestRig()
+	defer rig.shutdown()
+	base, _ := newTWallet(tUTXOAssetA.ID)
+	rig.core.wallets[tUTXOAssetA.ID] = base
+	quote, _ := disconnectedWallet(rig, tUTXOAssetB.ID, nil)
+	defer quote.Disconnect()
+	walletSet, _, _, _ := rig.core.walletSet(rig.dc, tUTXOAssetA.ID, tUTXOAssetB.ID, false)
+	_, dbOrder, preImg, _ := makeLimitOrder(rig.dc, false, dcrBtcLotSize, dcrBtcRateStep)
+	dbOrder.MetaData.Status = order.OrderStatusExecuted
+	tracker := newTrackedTrade(dbOrder, preImg, rig.dc, rig.core.lockTimeTaker, rig.core.lockTimeMaker,
+		rig.db, rig.queue, walletSet, nil, rig.core.notify, rig.core.formatDetails)
+	rig.dc.trades[tracker.ID()] = tracker
+	tracker.readyToTick = false
+
+	returnsInTime(t, "resumeTrades", func() { rig.core.resumeTrades(rig.crypter) })
+	if !tracker.readyToTick || !quote.connected() {
+		t.Fatalf("ready to tick %t, quote wallet connected %t; want both", tracker.readyToTick, quote.connected())
+	}
+}
+
 // registerLockWaitToken registers a token of tUTXOAssetA, once for repeated runs.
 var registerLockWaitToken = sync.OnceValue(func() uint32 {
 	const tokenID = 4242001
