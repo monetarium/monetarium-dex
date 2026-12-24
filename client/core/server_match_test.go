@@ -5,6 +5,7 @@ package core
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"decred.org/dcrdex/dex/encode"
 	"decred.org/dcrdex/dex/msgjson"
@@ -53,6 +54,43 @@ func TestRedeemAfterStatusConflict(t *testing.T) {
 			a.rig.core.tick(a.tracker)
 			if a.to.redeemCounter != 1 {
 				t.Errorf("%d redemptions in %v, want 1", a.to.redeemCounter, a.match.Status)
+			}
+		})
+	}
+}
+
+// TestLateRedemptionMsg checks that the server's redemption message does not set
+// a match back that we have redeemed already, and is still acknowledged.
+func TestLateRedemptionMsg(t *testing.T) {
+	for _, status := range []order.MatchStatus{order.TakerSwapCast, order.MakerRedeemed, order.MatchComplete, order.MatchConfirmed} {
+		t.Run(status.String(), func(t *testing.T) {
+			a := newTAudit(t, order.Taker, status)
+			a.match.MetaData.Proof.Auth.RedemptionSig = nil // we found the redemption on our own
+			before := a.state()
+			oid := a.tracker.ID()
+			redemption := &msgjson.Redemption{Redeem: msgjson.Redeem{OrderID: oid[:], MatchID: a.match.MatchID[:],
+				CoinID: encode.RandomBytes(36), Secret: encode.RandomBytes(32)}, Time: uint64(time.Now().UnixMilli())}
+			sign(tDexPriv, redemption)
+			if err := a.tracker.processRedemption(1, redemption); err != nil {
+				t.Fatalf("redemption error: %v", err)
+			}
+			if len(a.match.MetaData.Proof.Auth.RedemptionSig) == 0 {
+				t.Error("the server's signature is not stored")
+			}
+			wantRedeems := 0
+			if status == order.TakerSwapCast {
+				if a.match.Status != order.MakerRedeemed {
+					t.Fatalf("status %v after the maker's redemption", a.match.Status)
+				}
+			} else if after := a.state(); after != before {
+				t.Errorf("the match changed\nfrom %s\nto   %s", before, after)
+			}
+			if status < order.MatchComplete {
+				wantRedeems = 1
+			}
+			a.rig.core.tick(a.tracker)
+			if a.to.redeemCounter != wantRedeems {
+				t.Errorf("%d redemptions sent, want %d", a.to.redeemCounter, wantRedeems)
 			}
 		})
 	}

@@ -3725,10 +3725,13 @@ func (t *trackedTrade) processRedemption(msgID uint64, redemption *msgjson.Redem
 
 	if match.Side == order.Taker {
 		// As taker, this step is important because we validate that the
-		// provided secret corresponds to the secret hash in our contract.
-		err = t.processMakersRedemption(match, redemption.CoinID, redemption.Secret)
-		if err != nil {
-			errs.addErr(err)
+		// provided secret corresponds to the secret hash in our contract. If we
+		// have found the redemption on our own, the match has moved on already.
+		if match.Status == order.TakerSwapCast {
+			err = t.processMakersRedemption(match, redemption.CoinID, redemption.Secret)
+			if err != nil {
+				errs.addErr(err)
+			}
 		}
 	} else {
 		// Historically, the server does not send a redemption request to the
