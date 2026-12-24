@@ -73,6 +73,9 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 			spender: "redeem", spentHeight: 20, wantConfirmed: true},
 		{name: "redeemed, lock time ahead", contractHeight: 35, lockTime: time.Hour,
 			spender: "redeem", spentHeight: 37, wantConfirmed: true},
+		// A full node does not say whether the redeem is in a block.
+		{name: "redeemed in the last block, lock time ahead", contractHeight: 35, lockTime: time.Hour,
+			spender: "redeem", spentHeight: tipHeight, wantConfirmed: walletType == walletTypeRPC, wantErr: walletType == walletTypeSPV},
 		// To a full node, the spender could also be a refund in the mempool.
 		{name: "redeemed before the lock time", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
 			spender: "redeem", spentHeight: 12, wantConfirmed: walletType == walletTypeSPV, wantErr: walletType == walletTypeRPC},
@@ -156,7 +159,7 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 					t.Fatal("taken as redeemed with a block that was not read")
 				}
 			}
-			if tt.spentHeight == 12 && tt.wantErr { // the searched blocks are not read again
+			if tt.spentHeight == 12 && tt.wantErr { // "redeemed before the lock time": the searched blocks are not read again
 				node.noBlock = *node.mainchain[tt.contractHeight+10]
 				if _, err2 := wallet.ConfirmRedemption(lostID, redemption, 0); err2 == nil || err2.Error() != err.Error() {
 					t.Fatalf("second try: error %v, want %v", err2, err)
@@ -167,6 +170,9 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 				tx.LockTime = uint32(lockTime.Unix())
 				_, block := node.addRawTx(tipHeight+1, tx)
 				block.Header.Timestamp = time.Now()
+				if _, err = wallet.ConfirmRedemption(lostID, redemption, 0); err == nil || errors.Is(err, asset.ErrSwapRefunded) {
+					t.Fatalf("refund in the last block: error %v", err)
+				}
 				_, block = node.addRawTx(tipHeight+2, dummyTx())
 				block.Header.Timestamp = time.Now()
 				if _, err = wallet.ConfirmRedemption(lostID, redemption, 0); !errors.Is(err, asset.ErrSwapRefunded) {

@@ -189,10 +189,11 @@ func (r *RedemptionFinder) FindRedemption(ctx context.Context, coinID dex.Bytes)
 // asset.ErrSwapRefunded if it was refunded. A refund can only be in a block
 // stamped after the lock time, so only those blocks are searched. If there are
 // none yet, it was redeemed, though to a full node perhaps only in the mempool.
-// If there are, and the spender is in none of them,
-// it was redeemed before if mined is true. Otherwise it is an error, as the
-// spender may be a refund in the mempool. A spender in the last block is an
-// error too, as a reorg could still make the contract redeemable.
+// If there are, and the spender is in none of them, it was redeemed before if
+// mined is true. Otherwise it is an error, as the spender may be a refund in the
+// mempool. A spender found in the last block is an error too, as a reorg could
+// still make the contract redeemable. If mined is true, that block is searched
+// whatever its stamp.
 func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pkScript []byte, lockTime time.Time, mined bool) error {
 	height, err := r.getBestBlockHeight()
 	if err != nil {
@@ -202,8 +203,8 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 	lastSearched, searched := r.refundSearched[outPt]
 	r.mtx.RUnlock()
 	// Blocks can be stamped out of order, so one block that is not after the lock
-	// time does not end the walk. If the chain compares lock times with the median
-	// time of the last blocks, no refund is below medianTimeBlocks of them.
+	// time does not end the walk. Where lock times are compared with the median
+	// time, no refund is below medianTimeBlocks such blocks in a row.
 	var blocks []*chainhash.Hash // highest first
 	var tip *chainhash.Hash
 	for early := 0; height >= 0 && early < medianTimeBlocks; height-- {
@@ -221,7 +222,7 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 		if err != nil {
 			return fmt.Errorf("getBlockHeader error for block %s: %w", blockHash, err)
 		}
-		if hdr.Time <= lockTime.Unix() {
+		if hdr.Time <= lockTime.Unix() && !(mined && blockHash == tip) {
 			early++
 			continue
 		}
