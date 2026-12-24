@@ -1152,13 +1152,12 @@ func FindRedemptionsInMempool(
 
 // SearchBlockForRedemptions attempts to find spending info for the specified
 // contracts by searching every input of all txs in the provided block range.
-func (wc *rpcClient) SearchBlockForRedemptions(ctx context.Context, reqs map[OutPoint]*FindRedemptionReq, blockHash chainhash.Hash) (discovered map[OutPoint]*FindRedemptionResult) {
+func (wc *rpcClient) SearchBlockForRedemptions(ctx context.Context, reqs map[OutPoint]*FindRedemptionReq, blockHash chainhash.Hash) (discovered map[OutPoint]*FindRedemptionResult, err error) {
 	msgBlock, err := wc.GetBlock(blockHash)
 	if err != nil {
-		wc.log.Errorf("RPC GetBlock error: %v", err)
-		return
+		return nil, fmt.Errorf("RPC GetBlock error: %w", err)
 	}
-	return SearchBlockForRedemptions(ctx, reqs, msgBlock, wc.segwit, wc.hashTx, wc.chainParams)
+	return SearchBlockForRedemptions(ctx, reqs, msgBlock, wc.segwit, wc.hashTx, wc.chainParams), nil
 }
 
 func SearchBlockForRedemptions(

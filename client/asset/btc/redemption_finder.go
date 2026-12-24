@@ -67,7 +67,7 @@ type RedemptionFinder struct {
 	hashTx                    func(*wire.MsgTx) *chainhash.Hash
 	deserializeTx             func([]byte) (*wire.MsgTx, error)
 	getBestBlockHeight        func() (int32, error)
-	searchBlockForRedemptions func(ctx context.Context, reqs map[OutPoint]*FindRedemptionReq, blockHash chainhash.Hash) (discovered map[OutPoint]*FindRedemptionResult)
+	searchBlockForRedemptions func(ctx context.Context, reqs map[OutPoint]*FindRedemptionReq, blockHash chainhash.Hash) (discovered map[OutPoint]*FindRedemptionResult, err error)
 	getBlockHash              func(blockHeight int64) (*chainhash.Hash, error)
 	findRedemptionsInMempool  func(ctx context.Context, reqs map[OutPoint]*FindRedemptionReq) (discovered map[OutPoint]*FindRedemptionResult)
 }
@@ -81,7 +81,7 @@ func NewRedemptionFinder(
 	hashTx func(*wire.MsgTx) *chainhash.Hash,
 	deserializeTx func([]byte) (*wire.MsgTx, error),
 	getBestBlockHeight func() (int32, error),
-	searchBlockForRedemptions func(ctx context.Context, reqs map[OutPoint]*FindRedemptionReq, blockHash chainhash.Hash) (discovered map[OutPoint]*FindRedemptionResult),
+	searchBlockForRedemptions func(ctx context.Context, reqs map[OutPoint]*FindRedemptionReq, blockHash chainhash.Hash) (discovered map[OutPoint]*FindRedemptionResult, err error),
 	getBlockHash func(blockHeight int64) (*chainhash.Hash, error),
 	findRedemptionsInMempool func(ctx context.Context, reqs map[OutPoint]*FindRedemptionReq) (discovered map[OutPoint]*FindRedemptionResult),
 ) *RedemptionFinder {
@@ -221,7 +221,9 @@ func (r *RedemptionFinder) queueFindRedemptionRequest(req *FindRedemptionReq) er
 }
 
 // tryRedemptionRequests searches all mainchain blocks with height >= startBlock
-// for redemptions.
+// for redemptions. No later call searches these blocks again, so a request whose
+// redemption is not found fails if a block could not be read. The caller of
+// FindRedemption may then start a new search.
 func (r *RedemptionFinder) tryRedemptionRequests(ctx context.Context, startBlock *chainhash.Hash, reqs []*FindRedemptionReq) {
 	undiscovered := make(map[OutPoint]*FindRedemptionReq, len(reqs))
 	mempoolReqs := make(map[OutPoint]*FindRedemptionReq)
@@ -248,8 +250,8 @@ func (r *RedemptionFinder) tryRedemptionRequests(ctx context.Context, startBlock
 	//     by the block monitoring loop.
 	//  2) A reorg happens, and this tip becomes orphaned. In this case, the
 	//     worst that can happen is that a shorter chain will replace a longer
-	//     one (extremely rare). Even in that case, we'll just log the error and
-	//     exit the block loop.
+	//     one (extremely rare). Even in that case, the heights without a block
+	//     just end the search with an error.
 	tipHeight, err := r.getBestBlockHeight()
 	if err != nil {
 		epicFail("tryRedemptionRequests getBestBlockHeight error: %v", err)
@@ -285,7 +287,8 @@ func (r *RedemptionFinder) tryRedemptionRequests(ctx context.Context, startBlock
 		return found
 	}
 
-	for iHeight <= tipHeight {
+	missedBlock := make(map[OutPoint]error)
+	for ; iHeight <= tipHeight; iHeight, iHash = iHeight+1, nil {
 		validReqs := make(map[OutPoint]*FindRedemptionReq, len(undiscovered))
 		r.mtx.RLock()
 		for outPt, req := range undiscovered {
@@ -296,12 +299,25 @@ func (r *RedemptionFinder) tryRedemptionRequests(ctx context.Context, startBlock
 		r.mtx.RUnlock()
 
 		if len(validReqs) == 0 {
-			iHeight++
 			continue
 		}
 
-		r.log.Debugf("tryRedemptionRequests - Checking block %v for redemptions...", iHash)
-		discovered := r.searchBlockForRedemptions(ctx, validReqs, *iHash)
+		var discovered map[OutPoint]*FindRedemptionResult
+		var err error
+		if iHash == nil { // only known for the first block
+			iHash, err = r.getBlockHash(int64(iHeight))
+		}
+		if err == nil {
+			r.log.Debugf("tryRedemptionRequests - Checking block %v for redemptions...", iHash)
+			discovered, err = r.searchBlockForRedemptions(ctx, validReqs, *iHash)
+		}
+		if err != nil {
+			// Go on, as the redemption may be in a later block.
+			r.log.Errorf("Error searching block %d for redemptions: %v", iHeight, err)
+			for outPt := range validReqs {
+				missedBlock[outPt] = fmt.Errorf("error searching block %d: %w", iHeight, err)
+			}
+		}
 		for outPt, res := range discovered {
 			req, found := undiscovered[outPt]
 			if !found {
@@ -316,17 +332,6 @@ func (r *RedemptionFinder) tryRedemptionRequests(ctx context.Context, startBlock
 
 		if len(undiscovered) == 0 {
 			break
-		}
-
-		iHeight++
-		if iHeight <= tipHeight {
-			if iHash, err = r.getBlockHash(int64(iHeight)); err != nil {
-				// This might be due to a reorg. Don't abandon yet, since
-				// tryRedemptionRequests will be tried again by the block
-				// monitor loop.
-				r.log.Warn("error getting block hash for height %d: %v", iHeight, err)
-				return
-			}
 		}
 	}
 
@@ -358,11 +363,17 @@ func (r *RedemptionFinder) tryRedemptionRequests(ctx context.Context, startBlock
 			r.log.Error("mempool search was cancelled")
 		}
 	}
+
+	for outPt, err := range missedBlock {
+		if req, found := undiscovered[outPt]; found { // no-op if found in mempool
+			req.fail("incomplete redemption search: %w", err)
+		}
+	}
 }
 
 // prepareRedemptionRequestsForBlockCheck prepares a copy of the currently
 // tracked redemptions, checking for missing block data along the way.
-func (r *RedemptionFinder) prepareRedemptionRequestsForBlockCheck() []*FindRedemptionReq {
+func (r *RedemptionFinder) prepareRedemptionRequestsForBlockCheck(ctx context.Context) []*FindRedemptionReq {
 	// Search for contract redemption in new blocks if there
 	// are contracts pending redemption.
 	r.mtx.Lock()
@@ -372,7 +383,7 @@ func (r *RedemptionFinder) prepareRedemptionRequestsForBlockCheck() []*FindRedem
 		// If the request doesn't have a block hash yet, check if we can get one
 		// now.
 		if req.blockHash == nil {
-			r.trySetRedemptionRequestBlock(req)
+			r.trySetRedemptionRequestBlock(ctx, req)
 		}
 		reqs = append(reqs, req)
 	}
@@ -383,7 +394,7 @@ func (r *RedemptionFinder) prepareRedemptionRequestsForBlockCheck() []*FindRedem
 // and a goroutine is started to check if any contracts in the
 // findRedemptionQueue are redeemed in the new blocks.
 func (r *RedemptionFinder) ReportNewTip(ctx context.Context, prevTip, newTip *BlockVector) {
-	reqs := r.prepareRedemptionRequestsForBlockCheck()
+	reqs := r.prepareRedemptionRequestsForBlockCheck(ctx)
 	// Redemption search would be compromised if the starting point cannot
 	// be determined, as searching just the new tip might result in blocks
 	// being omitted from the search operation. If that happens, cancel all
@@ -463,7 +474,9 @@ func (r *RedemptionFinder) ReportNewTip(ctx context.Context, prevTip, newTip *Bl
 }
 
 // trySetRedemptionRequestBlock should be called with findRedemptionMtx Lock'ed.
-func (r *RedemptionFinder) trySetRedemptionRequestBlock(req *FindRedemptionReq) {
+// Once the block is known, a search from there is started, as the tip may be
+// higher by now.
+func (r *RedemptionFinder) trySetRedemptionRequestBlock(ctx context.Context, req *FindRedemptionReq) {
 	tx, err := r.getWalletTransaction(&req.outPt.TxHash)
 	if err != nil {
 		r.log.Errorf("getWalletTransaction error for FindRedemption transaction: %v", err)
@@ -495,6 +508,7 @@ func (r *RedemptionFinder) trySetRedemptionRequestBlock(req *FindRedemptionReq) 
 		contractHash: req.contractHash,
 	}
 	r.redemptions[req.outPt] = req
+	go r.tryRedemptionRequests(ctx, nil, []*FindRedemptionReq{req})
 }
 
 func (r *RedemptionFinder) CancelRedemptionSearches() {

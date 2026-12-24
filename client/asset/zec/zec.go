@@ -549,13 +549,12 @@ func (w *zecWallet) prepareRedemptionFinder() {
 		func() (int32, error) {
 			return getBestBlockHeight(w)
 		},
-		func(ctx context.Context, reqs map[btc.OutPoint]*btc.FindRedemptionReq, blockHash chainhash.Hash) (discovered map[btc.OutPoint]*btc.FindRedemptionResult) {
+		func(ctx context.Context, reqs map[btc.OutPoint]*btc.FindRedemptionReq, blockHash chainhash.Hash) (discovered map[btc.OutPoint]*btc.FindRedemptionResult, err error) {
 			blk, err := getBlock(w, blockHash)
 			if err != nil {
-				w.log.Errorf("RPC GetBlock error: %v", err)
-				return
+				return nil, fmt.Errorf("RPC GetBlock error: %w", err)
 			}
-			return btc.SearchBlockForRedemptions(ctx, reqs, &blk.MsgBlock, false, hashTx, w.btcParams)
+			return btc.SearchBlockForRedemptions(ctx, reqs, &blk.MsgBlock, false, hashTx, w.btcParams), nil
 		},
 		func(h int64) (*chainhash.Hash, error) {
 			return getBlockHash(w, h)
