@@ -299,6 +299,88 @@ func TestLateRedemptionFound(t *testing.T) {
 	}
 }
 
+// TestOldFailedLookup checks that a failed lookup of our contract, made while the
+// wallet did not know the refund, does not count once it knows it again.
+func TestOldFailedLookup(t *testing.T) {
+	for _, connected := range []bool{true, false} {
+		a, w := newTRefund(t, true)
+		a.tickUntil(t, func() bool { return w.searches.Load() == 1 })
+		a.from.setConfs(a.from.refundCoin, 0, asset.CoinNotFoundError)
+		w.confsErr = errors.New("test error")
+		a.tick(t)
+		if a.match.notUnspentSince.IsZero() {
+			t.Fatal("the failed lookup is not noted")
+		}
+		if connected {
+			a.from.setConfs(a.from.refundCoin, 0, nil)
+		} else {
+			wallet := a.tracker.wallets.fromWallet
+			wallet.mtx.Lock()
+			wallet.hookedUp = false
+			wallet.mtx.Unlock()
+		}
+		a.tick(t)
+		if !a.match.notUnspentSince.IsZero() {
+			t.Errorf("the failed lookup still counts, wallet connected: %t", connected)
+		}
+	}
+}
+
+// TestAuditAfterRestart checks that we redeem after our refund and a restart even
+// if our wallet cannot find the maker's contract at first.
+func TestAuditAfterRestart(t *testing.T) {
+	for _, tt := range []struct {
+		err   error
+		tries int32 // that fail
+	}{{asset.CoinNotFoundError, 1}, {errors.New("test error"), 30}} {
+		a, w := newTRefund(t, true)
+		a.tickUntil(t, func() bool { return w.searches.Load() == 1 })
+		a.store(t)
+		toWallet := &tLateAuditWallet{TXCWallet: a.to, err: tt.err}
+		toWallet.left.Store(tt.tries + 1) // and the one before the search
+		a.tracker.wallets.toWallet.Wallet = toWallet
+		a.tracker = a.restart(t)
+		a.match = a.tracker.matches[a.match.MatchID]
+		a.match.counterSwap, a.tracker.readyToTick = nil, false
+		if !a.rig.core.resumeTrade(a.tracker, a.rig.crypter, make(map[uint32]bool), make(assetMap)) {
+			t.Fatal("not resumed")
+		}
+		w.redeem()
+		if !a.tickUntil(t, func() bool { return a.to.redeemCounter == 1 }) {
+			t.Errorf("%v: not redeemed, %d failures left, swapErr %v, %s", tt.err, toWallet.left.Load(), a.match.swapErr, a.state())
+		}
+	}
+}
+
+// tLateAuditWallet fails a number of audits.
+type tLateAuditWallet struct {
+	*TXCWallet
+	err  error
+	left atomic.Int32
+}
+
+func (w *tLateAuditWallet) AuditContract(coinID, contract, txData dex.Bytes, rebroadcast bool) (*asset.AuditInfo, error) {
+	if w.left.Add(-1) >= 0 {
+		return nil, w.err
+	}
+	return w.TXCWallet.AuditContract(coinID, contract, txData, rebroadcast)
+}
+
+// TestRetryRedeemSoon checks that a failed redeem is tried again soon if we have
+// found the maker's redemption without a message of the server.
+func TestRetryRedeemSoon(t *testing.T) {
+	a := newTAudit(t, order.Taker, order.MakerRedeemed)
+	a.to.redeemErr = errors.New("test error")
+	a.rig.core.tick(a.tracker) // returns the redeem's error
+	if a.match.redeemErrCount != 1 {
+		t.Fatalf("%d failed redeems, want 1", a.match.redeemErrCount)
+	}
+	a.to.redeemErr = nil
+	if !a.tickUntil(t, func() bool { return a.to.redeemCounter == 2 }) {
+		t.Error("not tried again")
+	}
+}
+
 // TestRefundAgain checks that a refund is made again if our wallet does not have
 // it any more and says that our contract is unspent, and only then.
 func TestRefundAgain(t *testing.T) {

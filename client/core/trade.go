@@ -1390,13 +1390,6 @@ func (t *trackedTrade) isActive() bool {
 	return false
 }
 
-// matchIsRevoked checks if the match is revoked, RLocking the trackedTrade.
-func (t *trackedTrade) matchIsRevoked(match *matchTracker) bool {
-	t.mtx.RLock()
-	defer t.mtx.RUnlock()
-	return match.MetaData.Proof.IsRevoked()
-}
-
 // Matches are inactive if: (1) status is confirmed, (2) it is refunded and the
 // refund is not watched, or (3) it is revoked and this side of the match requires
 // no further action.
@@ -2033,7 +2026,7 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 					refunds = append(refunds, match)
 				}
 			}
-			return ctx.Err()
+			return c.ctx.Err() // a slow check does not hold up the other matches
 		}
 
 		// Inform shouldBeginFindRedemption without modifying the MatchProof.
@@ -2929,7 +2922,7 @@ func (c *Core) redeemMatchGroup(t *trackedTrade, matches []*matchTracker, errs *
 			lastActionTime := time.UnixMilli(int64(lastActionStamp))
 			// Try to wait until about the next auto-tick to try again.
 			waitTime := tickInterval * 3 / 4
-			if time.Since(lastActionTime) > bTimeout ||
+			if lastActionStamp != 0 && time.Since(lastActionTime) > bTimeout ||
 				(lastActionStamp == 0 && match.redeemErrCount >= tickCheckDivisions) {
 				// If we already missed the broadcast timeout, we're not in as
 				// much of a hurry. but keep trying and sending errors, because
@@ -3445,6 +3438,7 @@ func (t *trackedTrade) watchRefund(ctx context.Context, match *matchTracker) ref
 	match.refundLost = false
 	wallet, proof := t.wallets.fromWallet, &match.MetaData.Proof
 	if !wallet.connected() {
+		match.notUnspentSince = time.Time{}
 		return refundPending
 	}
 	confs, err := wallet.RegFeeConfirmations(ctx, dex.Bytes(proof.RefundCoin))
@@ -3458,9 +3452,9 @@ func (t *trackedTrade) watchRefund(ctx context.Context, match *matchTracker) ref
 
 	lost := errors.Is(err, asset.CoinNotFoundError)
 	late := time.Since(match.matchTime().Add(t.lockTimeMaker)) > refundWatchTime
-	if wallet.checkPeersAndSyncStatus() != nil {
+	if wallet.checkPeersAndSyncStatus() != nil || !lost && !late {
 		match.notUnspentSince = time.Time{}
-	} else if lost || late {
+	} else {
 		confs, spent, err := wallet.swapConfirmations(ctx, proof.TakerSwap, proof.ContractData, match.MetaData.Stamp)
 		switch {
 		// An SPV wallet reports no error and no confirmations if it cannot find
@@ -3777,6 +3771,13 @@ func (t *trackedTrade) searchAuditInfo(match *matchTracker, coinID []byte, contr
 	}
 	contractID, contractSymb := coinIDString(toWallet.AssetID, coinID), toWallet.Symbol
 	tLastWarning := time.Now()
+	// With both swaps out, we may have to redeem the contract even if the match is
+	// revoked or our refund was sent.
+	state := func() (revoked, mayRedeem bool) {
+		t.mtx.RLock()
+		defer t.mtx.RUnlock()
+		return match.MetaData.Proof.IsRevoked(), match.Status >= order.TakerSwapCast && t.matchIsActive(match)
+	}
 	t.latencyQ.Wait(&wait.Waiter{
 		Expiration: time.Now().Add(24 * time.Hour), // effectively forever
 		TryFunc: func() wait.TryDirective {
@@ -3790,7 +3791,7 @@ func (t *trackedTrade) searchAuditInfo(match *matchTracker, coinID []byte, contr
 			if errors.Is(err, asset.CoinNotFoundError) {
 				// Didn't find it that time.
 				t.dc.log.Tracef("Still searching for counterparty's contract coin %v (%s) for match %s.", contractID, contractSymb, match)
-				if t.matchIsRevoked(match) {
+				if revoked, mayRedeem := state(); revoked && !mayRedeem {
 					errChan <- ExpirationErr(fmt.Sprintf("match revoked while waiting to find counterparty contract coin %v (%s). "+
 						"Check your internet and wallet connections!", contractID, contractSymb))
 					return wait.DontTryAgain
@@ -3808,6 +3809,10 @@ func (t *trackedTrade) searchAuditInfo(match *matchTracker, coinID []byte, contr
 			if tries < 24 {
 				t.dc.log.Errorf("Unexpected audit contract %v (%s) error (will try again): %v", contractID, contractSymb, err)
 				tries++
+				return wait.TryAgain
+			}
+			if _, mayRedeem := state(); mayRedeem {
+				t.dc.log.Tracef("Still an audit contract %v (%s) error: %v", contractID, contractSymb, err)
 				return wait.TryAgain
 			}
 			errChan <- err
