@@ -3796,10 +3796,8 @@ func (c *Core) ReconfigureWallet(appPW, newWalletPW []byte, form *WalletForm) er
 	}
 
 	reloadWallet := func(w *xcWallet, dbWallet *db.Wallet, checkSameness bool) error {
-		// Must connect to ensure settings are good. This comes before
-		// setWalletPassword since it would use connectAndUpdateWallet, which
-		// performs additional deposit address validation and balance updates that
-		// are redundant with the rest of this function.
+		// Must connect to ensure settings are good, and before
+		// setWalletPassword, which needs a connected wallet.
 		dbWallet.Address, err = c.connectWalletResumeTrades(w, false)
 		if err != nil {
 			return fmt.Errorf("connectWallet: %w", err)
@@ -3939,20 +3937,36 @@ func (c *Core) SetWalletPassword(appPW []byte, assetID uint32, newPW []byte) err
 	}
 	defer crypter.Close()
 
-	// Check that the specified wallet exists.
-	c.walletMtx.Lock()
-	defer c.walletMtx.Unlock()
-	wallet, found := c.wallets[assetID]
-	if !found {
-		return newError(missingWalletErr, "wallet for %s (%d) is not known", unbip(assetID), assetID)
+	setPW := func() (*xcWallet, error) {
+		// Check that the specified wallet exists.
+		c.walletMtx.Lock()
+		defer c.walletMtx.Unlock()
+		wallet, found := c.wallets[assetID]
+		if !found {
+			return nil, newError(missingWalletErr, "wallet for %s (%d) is not known", unbip(assetID), assetID)
+		}
+		return wallet, c.setWalletPassword(wallet, newPW, crypter)
+	}
+	wallet, err := setPW()
+	if !errors.Is(err, errWalletNotConnected) {
+		return err
 	}
 
-	// Set new password, connecting to it if necessary to verify. It is left
-	// connected since it is in the wallets map.
-	return c.setWalletPassword(wallet, newPW, crypter)
+	// Connect to verify the password, without walletMtx: connecting takes it
+	// too. The wallet is left connected if it is still in the wallets map.
+	err = c.connectAndUpdateWallet(wallet)
+	if w, _ := c.wallet(assetID); w != wallet {
+		wallet.Disconnect()
+	}
+	if err != nil {
+		return newError(connectionErr, "SetWalletPassword connection error: %w", err)
+	}
+	_, err = setPW()
+	return err
 }
 
-// setWalletPassword updates the (encrypted) password for the wallet.
+// setWalletPassword updates the (encrypted) password for the wallet, which must
+// be connected.
 func (c *Core) setWalletPassword(wallet *xcWallet, newPW []byte, crypter encrypt.Crypter) error {
 	authenticator, is := wallet.Wallet.(asset.Authenticator)
 	if !is { // password setting is not supported by wallet.
@@ -3967,12 +3981,8 @@ func (c *Core) setWalletPassword(wallet *xcWallet, newPW []byte, crypter encrypt
 		return newError(passwordErr, "cannot set a password on a seeded or token wallet")
 	}
 
-	// Connect if necessary.
-	wasConnected := wallet.connected()
-	if !wasConnected {
-		if err := c.connectAndUpdateWallet(wallet); err != nil {
-			return newError(connectionErr, "SetWalletPassword connection error: %w", err)
-		}
+	if !wallet.connected() {
+		return newError(connectionErr, "cannot verify the password: %w", errWalletNotConnected)
 	}
 
 	wasUnlocked := wallet.unlocked()
