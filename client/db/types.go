@@ -508,8 +508,9 @@ func IsCancelMatch(match *order.UserMatch, proof *MatchProof) bool {
 
 // MatchIsActive returns false (i.e. the match is inactive) if any: (1) status
 // is MatchConfirmed OR it is a cancel order match, which is never active, (2)
-// the match is refunded, or (3) it is revoked and this side of the match
-// requires no further action like refund or auto-redeem.
+// the match is refunded and the refund is not RefundUnconfirmed, or (3) it is
+// revoked and this side of the match requires no further action like refund or
+// auto-redeem.
 func MatchIsActive(match *order.UserMatch, proof *MatchProof) bool {
 	// MatchComplete only means inactive if: (a) cancel order match or (b) the
 	// redeem request was accepted for trade orders. A cancel order match starts

@@ -256,9 +256,10 @@ Moved here from the PoC file; the number is kept.
   changed in Skarb shows only when core next unlocks the locked wallet: to place an order, at each
   login by Skarb's unlock after it, or to run a swap, redeem or refund, which uses the cached copy
   until Skarb has core reopen the wallet (plan.md step 5).
-- **What Skarb does:** while any match of this account is active (neither complete nor refunded),
-  Skarb warns on quit, naming the swap and its deadline and asking to confirm, gives the same
-  warning when the user turns off the trading wallet's sync, which stops its network backend (SKARB
+- **What Skarb does:** while any match of this account is active (not complete, and for a taker's
+  refund, not yet confirmed), Skarb warns on quit, naming the swap and its deadline and asking to
+  confirm, gives the same warning when the user turns off the trading wallet's sync, which stops its
+  network backend (SKARB
   [`ui/page/root/home_page.go:259-265`][skarb:ui/page/root/home_page.go:259-265],
   [`libwallet/assets/dcr/sync.go:346`][skarb:libwallet/assets/dcr/sync.go:346]), and holds an
   idle-sleep inhibitor on macOS, Windows and Linux. Its user-facing text says to keep the computer

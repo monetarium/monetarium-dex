@@ -5622,3 +5622,35 @@ func TestRefreshPendingEvents(t *testing.T) {
 	expectedCEXAvailableBalance[42] -= 2e7
 	checkAvailableBalances()
 }
+
+// TestDroppedRefund checks that a refund which leaves the order, since the
+// counterparty's redemption has beaten it, is not pending for good.
+func TestDroppedRefund(t *testing.T) {
+	p := &pendingDEXOrder{
+		swaps: make(map[string]*asset.WalletTransaction), swapCoinIDToTxID: make(map[string]string),
+		redeems: make(map[string]*asset.WalletTransaction), redeemCoinIDToTxID: make(map[string]string),
+		refunds: make(map[string]*asset.WalletTransaction), refundCoinIDToTxID: make(map[string]string),
+	}
+	coin := func(assetID uint32, b byte) *core.Coin { return core.NewCoin(assetID, append(make([]byte, 35), b)) }
+	swap, refund, redeem := coin(42, 1), coin(42, 2), coin(0, 3)
+	txs := map[string]*asset.WalletTransaction{
+		swap.ID.String():   {ID: "swap", Amount: 100, Confirmed: true},
+		refund.ID.String(): {ID: "refund", Amount: 99},
+		redeem.ID.String(): {ID: "redeem", Amount: 50, Confirmed: true},
+	}
+	getTx := func(_ uint32, id string) (*asset.WalletTransaction, error) {
+		if tx := txs[id]; tx != nil {
+			return tx, nil
+		}
+		return nil, asset.CoinNotFoundError
+	}
+	match := &core.Match{Side: order.Taker, Status: order.TakerSwapCast, Swap: swap, Refund: refund, Qty: 100, Rate: 1e8}
+	o := &core.Order{BaseID: 42, Sell: true, Qty: 100, Status: order.OrderStatusExecuted, Matches: []*core.Match{match}}
+	for _, want := range []uint64{99, 0} {
+		p.updateState(o, getTx, 0, 0)
+		if pending := p.currentState().dexBalanceEffects.Pending[42]; pending != want {
+			t.Errorf("%d pending, want %d", pending, want)
+		}
+		match.Refund, match.Redeem, match.Status = nil, redeem, order.MatchConfirmed
+	}
+}

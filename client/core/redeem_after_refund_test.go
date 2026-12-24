@@ -104,11 +104,17 @@ func (a *tAudit) tickUntil(t *testing.T, cond func() bool) bool {
 	return false
 }
 
-// searchedAgo dates the searches for the maker's redemption back.
-func (a *tAudit) searchedAgo(first, last time.Duration) {
+// searchedAgo dates the last search for the maker's redemption back.
+func (a *tAudit) searchedAgo(last time.Duration) {
 	a.tracker.mtx.Lock()
-	a.match.firstSearch, a.match.lastSearch = time.Now().Add(-first), time.Now().Add(-last)
+	a.match.lastSearch = time.Now().Add(-last)
 	a.tracker.mtx.Unlock()
+}
+
+// pastMakersLockTime dates the match back to the time since the maker's lock time.
+func (a *tAudit) pastMakersLockTime(past time.Duration) {
+	stamp := uint64(time.Now().Add(-a.tracker.lockTimeMaker - past).UnixMilli())
+	a.match.MetaData.Proof.Auth.MatchStamp, a.match.MetaData.Stamp = stamp, stamp
 }
 
 // serverRedemption hands us the server's message on the maker's redemption.
@@ -153,10 +159,11 @@ func TestRedeemAfterRefund(t *testing.T) {
 			case tt.server:
 				a.serverRedemption(t, w.secret)
 			case tt.restart:
-				a.searchedAgo(0, 0)
-				a.match.firstSearch, a.match.lastSearch = time.Time{}, time.Time{}
+				a.store(t)
+				a.tracker = a.restart(t)
+				a.match = a.tracker.matches[a.match.MatchID]
 			case !tt.stays:
-				a.searchedAgo(11*time.Minute, 11*time.Minute)
+				a.searchedAgo(11 * time.Minute)
 			}
 			redeemed := func() bool { return a.to.redeemCounter != 0 }
 			if !a.tickUntil(t, redeemed) {
@@ -182,6 +189,9 @@ func TestRefundConfirmed(t *testing.T) {
 	proof := &a.match.MetaData.Proof
 	if a.tracker.changeLocked || len(a.from.returnedCoins) != 1 {
 		t.Error("the order's change coin is still locked")
+	}
+	if weight := a.tracker.settlingWeight(); weight != 0 {
+		t.Errorf("the refunded match counts against the trading limit: %d", weight)
 	}
 	if !a.tickUntil(t, func() bool { return w.searches.Load() == 1 }) {
 		t.Fatal("no search")
@@ -225,32 +235,37 @@ func TestRefundSearchInterval(t *testing.T) {
 // confirmation, and that the user is told.
 func TestRefundWatchEnds(t *testing.T) {
 	const day = 24 * time.Hour
+	spent := func(a *tAudit, w *tRefundedWallet) { w.spent = true }
 	for _, tt := range []struct {
-		name     string
-		past     time.Duration // since the maker's lock time
-		searched time.Duration // since the first search
-		change   func(a *tAudit, w *tRefundedWallet)
-		ends     bool
+		name string
+		past time.Duration // since the maker's lock time
+		// how long the wallet has not said that our contract is unspent
+		notUnspent time.Duration
+		change     func(a *tAudit, w *tRefundedWallet)
+		ends       bool
 	}{
-		{"spent by another refund of ours", day + time.Hour, 2 * time.Hour, nil, true},
-		{"the wallet cannot tell", day + time.Hour, 2 * time.Hour, func(a *tAudit, w *tRefundedWallet) { w.confsErr = errors.New("test error") }, true},
-		{"too early", day - time.Hour, 2 * time.Hour, nil, false},
-		{"not searched for long", day + time.Hour, 50 * time.Minute, nil, false},
-		{"contract unspent", day + time.Hour, 2 * time.Hour, func(a *tAudit, w *tRefundedWallet) { w.spent = false }, false},
-		{"wallet not synced", day + time.Hour, 2 * time.Hour, func(a *tAudit, w *tRefundedWallet) {
+		{"spent by another refund of ours", day + time.Hour, 21 * time.Minute, spent, true},
+		{"spent for a short time", day + time.Hour, 19 * time.Minute, spent, false},
+		{"spent, first answer", day + time.Hour, 0, spent, false},
+		{"spent, too early", day - time.Hour, 21 * time.Minute, spent, false},
+		{"the wallet cannot tell", day + time.Hour, 21 * time.Minute, func(a *tAudit, w *tRefundedWallet) { w.confsErr = errors.New("test error") }, true},
+		{"the wallet cannot tell once", day + time.Hour, 0, func(a *tAudit, w *tRefundedWallet) { w.confsErr = errors.New("test error") }, false},
+		{"contract unspent", day + time.Hour, 21 * time.Minute, nil, false},
+		{"wallet not synced", day + time.Hour, 21 * time.Minute, func(a *tAudit, w *tRefundedWallet) {
+			w.spent = true
 			a.tracker.wallets.fromWallet.syncStatus = &asset.SyncStatus{}
 		}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			a, w := newTRefund(t, false)
 			a.tickUntil(t, func() bool { return w.searches.Load() == 1 && a.match.cancelRedemptionSearch == nil })
-			w.spent = true
 			if tt.change != nil {
 				tt.change(a, w)
 			}
-			stamp := uint64(time.Now().Add(-a.tracker.lockTimeMaker - tt.past).UnixMilli())
-			a.match.MetaData.Proof.Auth.MatchStamp, a.match.MetaData.Stamp = stamp, stamp
-			a.searchedAgo(tt.searched, 0)
+			a.pastMakersLockTime(tt.past)
+			if tt.notUnspent != 0 {
+				a.match.notUnspentSince = time.Now().Add(-tt.notUnspent)
+			}
 			notes := a.rig.core.NotificationFeed()
 			defer notes.ReturnFeed()
 			a.tick(t)
@@ -261,7 +276,26 @@ func TestRefundWatchEnds(t *testing.T) {
 			if ended := !a.match.MetaData.Proof.RefundUnconfirmed; ended != tt.ends || noted != tt.ends || a.tracker.isActive() == tt.ends {
 				t.Errorf("ended %t, noted %t, active %t, want the end: %t", ended, noted, a.tracker.isActive(), tt.ends)
 			}
+			if !tt.ends && tt.change == nil && !a.match.notUnspentSince.IsZero() {
+				t.Error("the time does not start again after the contract was reported unspent")
+			}
 		})
+	}
+}
+
+// TestLateRedemptionFound checks that a tick which sees our contract spent, long
+// after the maker's lock time, leaves the search time to read the block.
+func TestLateRedemptionFound(t *testing.T) {
+	a, w := newTRefund(t, true)
+	a.tickUntil(t, func() bool { return w.searches.Load() == 1 })
+	a.pastMakersLockTime(48 * time.Hour)
+	a.tick(t)
+	w.spent = true // the search has not read the block yet
+	a.tick(t)
+	a.tick(t)
+	w.redeem()
+	if !a.tickUntil(t, func() bool { return a.to.redeemCounter == 1 }) {
+		t.Errorf("not redeemed, watched %t, %s", a.match.MetaData.Proof.RefundUnconfirmed, a.state())
 	}
 }
 
@@ -314,6 +348,33 @@ func TestRefundAgain(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestRefundAgainFails checks that the first refund stays on record and watched
+// when no other one can be made, since it may be mined after all.
+func TestRefundAgainFails(t *testing.T) {
+	for _, refundErr := range []error{asset.CoinNotFoundError, errors.New("test error")} {
+		a, w := newTRefund(t, false)
+		first := a.from.refundCoin
+		a.tickUntil(t, func() bool { return w.searches.Load() == 1 && a.match.cancelRedemptionSearch == nil })
+		a.from.contractExpired = true
+		a.from.setConfs(first, 0, asset.CoinNotFoundError)
+		a.from.refundErr = refundErr
+		a.rig.core.tick(a.tracker) // returns the refund's error
+		for i := 0; i < 3; i++ {
+			a.tick(t)
+			time.Sleep(10 * time.Millisecond)
+		}
+		proof := &a.match.MetaData.Proof
+		if !bytes.Equal(proof.RefundCoin, first) || !proof.RefundUnconfirmed || w.searches.Load() > 2 {
+			t.Errorf("%v: refund %x on record, watched %t, %d searches", refundErr, proof.RefundCoin, proof.RefundUnconfirmed, w.searches.Load())
+		}
+		a.from.setConfs(first, 1, nil)
+		a.tick(t)
+		if a.tracker.isActive() {
+			t.Errorf("%v: still active once the first refund is confirmed", refundErr)
+		}
 	}
 }
 
