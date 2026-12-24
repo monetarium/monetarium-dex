@@ -432,12 +432,16 @@ func (c *tRPCClient) GetBlockHeaderVerbose(_ context.Context, blockHash *chainha
 	if !found {
 		return nil, fmt.Errorf("no test block header found for %s", blockHash)
 	}
+	var nextHash string // empty string signals that it is tip
+	if next := c.blockchain.mainchain[int64(hdr.Height)+1]; next != nil {
+		nextHash = next.String()
+	}
 	return &chainjson.GetBlockHeaderVerboseResult{
 		Height:        hdr.Height,
 		Hash:          blockHash.String(),
 		PreviousHash:  hdr.PrevBlock.String(),
-		Confirmations: 1,  // just not -1, which indicates side chain
-		NextHash:      "", // empty string signals that it is tip
+		Confirmations: 1, // just not -1, which indicates side chain
+		NextHash:      nextHash,
 	}, nil
 }
 
@@ -4464,7 +4468,7 @@ func TestConfirmRedemption(t *testing.T) {
 		redemption: redemption,
 		wantConfs:  1, // one confirm because this tx is in the best block
 	}, {
-		name:   "ok and spent but we dont know who spent it",
+		name:   "ok and spent, audited secret hash not used",
 		coinID: coinID,
 		txRes:  txFn([]bool{true, false}),
 		redemption: func() *asset.Redemption {
@@ -4480,13 +4484,13 @@ func TestConfirmRedemption(t *testing.T) {
 				Secret: secret,
 			}
 		}(),
-		wantConfs: requiredRedeemConfirms,
+		wantConfs: 1,
 	}, {
-		name:       "get transaction error",
+		name:       "ok and spent, contract not in our wallet",
 		coinID:     coinID,
 		redemption: redemption,
 		txRes:      txFn([]bool{true, true}),
-		wantErr:    true,
+		wantConfs:  1,
 	}, {
 		name:       "decode coin error",
 		coinID:     nil,
