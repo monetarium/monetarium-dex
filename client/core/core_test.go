@@ -2437,6 +2437,7 @@ func TestLogin(t *testing.T) {
 		MatchID:    extraID[:],
 		Side:       uint8(order.Taker),
 		Status:     uint8(order.MakerSwapCast),
+		Quantity:   dcrBtcLotSize,
 		Rate:       dcrBtcRateStep * 10,
 		ServerTime: uint64(matchTime.UnixMilli()),
 	}
