@@ -4512,6 +4512,21 @@ func TestConfirmRedemption(t *testing.T) {
 			}
 		}(),
 		wantErr: true,
+	}, {
+		name:       "ok and found, contract not audited since a restart",
+		coinID:     coinID,
+		redemption: &asset.Redemption{Secret: secret},
+		txRes: func() (*walletjson.GetTransactionResult, error) {
+			b, err := spenderTx.Bytes()
+			return &walletjson.GetTransactionResult{Hex: hex.EncodeToString(b), Confirmations: 1}, err
+		},
+		wantConfs: 1,
+	}, {
+		name:       "not found, contract not audited since a restart",
+		coinID:     coinID,
+		redemption: &asset.Redemption{Secret: secret},
+		txRes:      txFn([]bool{true}),
+		wantErr:    true,
 	}}
 	for _, test := range tests {
 		node.walletTxFn = test.txRes
@@ -4536,6 +4551,9 @@ func TestConfirmRedemption(t *testing.T) {
 		}
 		if status.Confs != test.wantConfs {
 			t.Fatalf("%q: wanted %d confs but got %d", test.name, test.wantConfs, status.Confs)
+		}
+		if test.redemption.Spends == nil && len(wallet.mempoolRedeems) != 0 {
+			t.Fatalf("%q: redeem watched without its secret hash", test.name)
 		}
 	}
 }

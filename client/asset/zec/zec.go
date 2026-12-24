@@ -1593,6 +1593,9 @@ func (w *zecWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Redemp
 			CoinID: coinID,
 		}, nil
 	}
+	if redemption.Spends == nil { // core has not audited the contract since a restart
+		return nil, fmt.Errorf("error finding redemption transaction %s, and its contract is not audited: %w", txHash, err)
+	}
 
 	// Redemption transaction is missing from the point of view of our node!
 	// Unlikely, but possible it was redeemed by another transaction. Check

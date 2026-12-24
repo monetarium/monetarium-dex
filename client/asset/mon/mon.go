@@ -7221,7 +7221,8 @@ func (dcr *ExchangeWallet) TxHistory(n int, refID *string, past bool) ([]*asset.
 // up that this also handles. One is when the wallet can not find the redemption
 // transaction. This is most likely because the fee was set too low and the tx
 // was removed from the mempool. In the case where it is not found, this will
-// send a new tx using the provided fee suggestion. The second situation
+// send a new tx using the provided fee suggestion, or return an error if core
+// has not audited the contract since a restart. The second situation
 // this watches for is a transaction that we can find but has been sitting in
 // the mempool for a long time. This has been observed with the wallet in SPV
 // mode and the transaction inputs having been spent by another transaction. The
@@ -7233,6 +7234,18 @@ func (dcr *ExchangeWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset
 	txHash, _, err := decodeCoinID(coinID)
 	if err != nil {
 		return nil, err
+	}
+
+	if redemption.Spends == nil { // core has not audited the contract since a restart
+		tx, err := dcr.wallet.GetTransaction(dcr.ctx, txHash)
+		if err != nil {
+			return nil, fmt.Errorf("error finding redemption transaction %s, and its contract is not audited: %w", txHash, err)
+		}
+		return &asset.ConfirmRedemptionStatus{
+			Confs:  uint64(tx.Confirmations),
+			Req:    requiredRedeemConfirms,
+			CoinID: coinID,
+		}, nil
 	}
 
 	var secretHash [32]byte

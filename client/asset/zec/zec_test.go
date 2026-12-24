@@ -1446,6 +1446,21 @@ func TestConfirmRedemption(t *testing.T) {
 		t.Fatalf("wrong confs for spent redemption: %d != %d", st.Confs, requiredRedeemConfirms)
 	}
 
+	// The contract is not audited since a restart.
+	notAudited := &asset.Redemption{Secret: secret}
+	cl.queueResponse("gettransaction", walletTx)
+	st, err = w.ConfirmRedemption(coinID, notAudited, 0)
+	if err != nil {
+		t.Fatalf("ConfirmRedemption error without an audit: %v", err)
+	}
+	if st.Confs != walletTx.Confirmations {
+		t.Fatalf("wrong confs without an audit, %d != %d", st.Confs, walletTx.Confirmations)
+	}
+	cl.queueResponse("gettransaction", tErr)
+	if _, err = w.ConfirmRedemption(coinID, notAudited, 0); !errors.Is(err, tErr) {
+		t.Fatalf("wrong error without an audit and the redeem: %v", err)
+	}
+
 	// Re-submission path is tested by TestRedemption
 }
 
