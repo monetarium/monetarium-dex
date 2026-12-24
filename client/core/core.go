@@ -1515,6 +1515,9 @@ type Core struct {
 
 	bondOptsMtx sync.Mutex // UpdateBondOptions calls apply in order
 
+	stopMtx  sync.Mutex
+	stopping bool // set before Run waits for wg, see holdStop
+
 	loginMtx  sync.Mutex
 	loggedIn  bool
 	bondXPriv *hdkeychain.ExtendedKey // derived from creds.EncSeed on login
@@ -1804,6 +1807,12 @@ fetchers:
 		}
 	}()
 
+	// Refuse new holds before the wait, so that none is added during it.
+	<-ctx.Done()
+	c.stopMtx.Lock()
+	c.stopping = true
+	c.stopMtx.Unlock()
+
 	c.wg.Wait() // block here until all goroutines except DB complete
 
 	if err := c.db.SavePokes(c.pokes()); err != nil {
@@ -1866,6 +1875,20 @@ fetchers:
 	}
 
 	c.log.Infof("Bison Wallet core off")
+}
+
+// holdStop keeps Run from stopping the DB and the wallets until release is
+// called. It is for a call that sends an order or a transaction and stores its
+// record, and so must finish both. Once Run has begun to stop, holdStop returns
+// an error, and the caller must neither send nor store.
+func (c *Core) holdStop() (release func(), err error) {
+	c.stopMtx.Lock()
+	defer c.stopMtx.Unlock()
+	if c.stopping {
+		return nil, errors.New("core is stopping")
+	}
+	c.wg.Add(1)
+	return c.wg.Done, nil
 }
 
 // Ready returns a channel that is closed when Run completes its initialization
@@ -2117,15 +2140,22 @@ func (c *Core) connectAndUpdateWalletResumeTrades(w *xcWallet, resumeTrades bool
 	if err != nil {
 		return fmt.Errorf("connectWallet: %w", err) // core.Error with code connectWalletErr
 	}
+	return c.updateConnectedWallet(w, addr, newAddr)
+}
+
+// updateConnectedWallet stores a new deposit address and updates the balance of
+// a wallet that was just connected.
+func (c *Core) updateConnectedWallet(w *xcWallet, addr, newAddr string) error {
+	assetID := w.AssetID
 	if newAddr != addr {
 		c.log.Infof("New deposit address for %v wallet: %v", unbip(assetID), newAddr)
-		if err = c.storeDepositAddress(w.dbID, newAddr); err != nil {
+		if err := c.storeDepositAddress(w.dbID, newAddr); err != nil {
 			return fmt.Errorf("storeDepositAddress: %w", err)
 		}
 	}
 	// First update balances since it is included in WalletState. Ignore errors
 	// because some wallets may not reveal balance until unlocked.
-	_, err = c.updateWalletBalance(w)
+	_, err := c.updateWalletBalance(w)
 	if err != nil {
 		// Warn because the balances will be stale.
 		c.log.Warnf("Could not retrieve balances from %s wallet: %v", unbip(assetID), err)
@@ -2175,6 +2205,12 @@ func (c *Core) connectWalletResumeTrades(w *xcWallet, resumeTrades bool) (deposi
 		return "", newError(connectWalletErr, "failed to connect %s wallet: %w", w.Symbol, err)
 	}
 
+	return c.walletConnected(w, resumeTrades), nil
+}
+
+// walletConnected is the part of connectWalletResumeTrades that follows the
+// connection. It may wait for a server's fee rate.
+func (c *Core) walletConnected(w *xcWallet, resumeTrades bool) (depositAddr string) {
 	// This may be a wallet that does not require a password, so we can attempt
 	// to resume any active trades.
 	if resumeTrades {
@@ -2195,7 +2231,7 @@ func (c *Core) connectWalletResumeTrades(w *xcWallet, resumeTrades bool) (deposi
 		c.startWalletSyncMonitor(w)
 	}
 
-	return
+	return depositAddr
 }
 
 // connectWallet connects to the wallet and returns the deposit address
@@ -3796,10 +3832,8 @@ func (c *Core) ReconfigureWallet(appPW, newWalletPW []byte, form *WalletForm) er
 	}
 
 	reloadWallet := func(w *xcWallet, dbWallet *db.Wallet, checkSameness bool) error {
-		// Must connect to ensure settings are good. This comes before
-		// setWalletPassword since it would use connectAndUpdateWallet, which
-		// performs additional deposit address validation and balance updates that
-		// are redundant with the rest of this function.
+		// Must connect to ensure settings are good, and before
+		// setWalletPassword, which needs a connected wallet.
 		dbWallet.Address, err = c.connectWalletResumeTrades(w, false)
 		if err != nil {
 			return fmt.Errorf("connectWallet: %w", err)
@@ -3939,20 +3973,36 @@ func (c *Core) SetWalletPassword(appPW []byte, assetID uint32, newPW []byte) err
 	}
 	defer crypter.Close()
 
-	// Check that the specified wallet exists.
-	c.walletMtx.Lock()
-	defer c.walletMtx.Unlock()
-	wallet, found := c.wallets[assetID]
-	if !found {
-		return newError(missingWalletErr, "wallet for %s (%d) is not known", unbip(assetID), assetID)
+	setPW := func() (*xcWallet, error) {
+		// Check that the specified wallet exists.
+		c.walletMtx.Lock()
+		defer c.walletMtx.Unlock()
+		wallet, found := c.wallets[assetID]
+		if !found {
+			return nil, newError(missingWalletErr, "wallet for %s (%d) is not known", unbip(assetID), assetID)
+		}
+		return wallet, c.setWalletPassword(wallet, newPW, crypter)
+	}
+	wallet, err := setPW()
+	if !errors.Is(err, errWalletNotConnected) {
+		return err
 	}
 
-	// Set new password, connecting to it if necessary to verify. It is left
-	// connected since it is in the wallets map.
-	return c.setWalletPassword(wallet, newPW, crypter)
+	// Connect to verify the password, without walletMtx: connecting takes it
+	// too. The wallet is left connected if it is still in the wallets map.
+	err = c.connectAndUpdateWallet(wallet)
+	if w, _ := c.wallet(assetID); w != wallet {
+		wallet.Disconnect()
+	}
+	if err != nil {
+		return newError(connectionErr, "SetWalletPassword connection error: %w", err)
+	}
+	_, err = setPW()
+	return err
 }
 
-// setWalletPassword updates the (encrypted) password for the wallet.
+// setWalletPassword updates the (encrypted) password for the wallet, which must
+// be connected.
 func (c *Core) setWalletPassword(wallet *xcWallet, newPW []byte, crypter encrypt.Crypter) error {
 	authenticator, is := wallet.Wallet.(asset.Authenticator)
 	if !is { // password setting is not supported by wallet.
@@ -3967,12 +4017,8 @@ func (c *Core) setWalletPassword(wallet *xcWallet, newPW []byte, crypter encrypt
 		return newError(passwordErr, "cannot set a password on a seeded or token wallet")
 	}
 
-	// Connect if necessary.
-	wasConnected := wallet.connected()
-	if !wasConnected {
-		if err := c.connectAndUpdateWallet(wallet); err != nil {
-			return newError(connectionErr, "SetWalletPassword connection error: %w", err)
-		}
+	if !wallet.connected() {
+		return newError(connectionErr, "cannot verify the password: %w", errWalletNotConnected)
 	}
 
 	wasUnlocked := wallet.unlocked()
@@ -5862,7 +5908,12 @@ type MultiTradeResult struct {
 func (c *Core) MultiTrade(pw []byte, form *MultiTradeForm) []*MultiTradeResult {
 	results := make([]*MultiTradeResult, 0, len(form.Placements))
 
-	reqs, err := c.prepareMultiTradeRequests(pw, form)
+	var reqs []*tradeRequest
+	wallets, assetConfigs, dc, mktConf, release, err := c.prepareForTradeRequestPrep(pw, form.Base, form.Quote, form.Host, form.Sell)
+	if err == nil {
+		defer release()
+		reqs, err = c.prepareMultiTradeRequests(wallets, assetConfigs, dc, mktConf, form)
+	}
 	if err != nil {
 		for range form.Placements {
 			results = append(results, &MultiTradeResult{Error: err})
@@ -5917,7 +5968,13 @@ func (c *Core) WalletTransaction(assetID uint32, txID string) (*asset.WalletTran
 
 // Trade is used to place a market or limit order.
 func (c *Core) Trade(pw []byte, form *TradeForm) (*Order, error) {
-	req, err := c.prepareTradeRequest(pw, form)
+	wallets, assetConfigs, dc, mktConf, release, err := c.prepareForTradeRequestPrep(pw, form.Base, form.Quote, form.Host, form.Sell)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	req, err := c.prepareTradeRequest(wallets, assetConfigs, dc, mktConf, form)
 	if err != nil {
 		return nil, err
 	}
@@ -5934,7 +5991,13 @@ func (c *Core) Trade(pw []byte, form *TradeForm) (*Order, error) {
 // server validation. This helps handle some issues related to UI/UX where
 // server response might take a fairly long time (15 - 20s).
 func (c *Core) TradeAsync(pw []byte, form *TradeForm) (*InFlightOrder, error) {
-	req, err := c.prepareTradeRequest(pw, form)
+	wallets, assetConfigs, dc, mktConf, release, err := c.prepareForTradeRequestPrep(pw, form.Base, form.Quote, form.Host, form.Sell)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	req, err := c.prepareTradeRequest(wallets, assetConfigs, dc, mktConf, form)
 	if err != nil {
 		return nil, err
 	}
@@ -5997,9 +6060,13 @@ type tradeRequest struct {
 	commitSig    chan struct{}
 }
 
-func (c *Core) prepareForTradeRequestPrep(pw []byte, base, quote uint32, host string, sell bool) (wallets *walletSet, assetConfig *assetSet, dc *dexConnection, mktConf *msgjson.Market, err error) {
-	fail := func(err error) (*walletSet, *assetSet, *dexConnection, *msgjson.Market, error) {
-		return nil, nil, nil, nil, err
+// prepareForTradeRequestPrep checks that an order can be placed and connects its
+// wallets. The returned release ends a hold of the stop, see holdStop, which
+// the caller keeps until the order is stored or its coins are returned. The hold
+// starts after the wallets are connected, as a stop does not end a connect.
+func (c *Core) prepareForTradeRequestPrep(pw []byte, base, quote uint32, host string, sell bool) (wallets *walletSet, assetConfig *assetSet, dc *dexConnection, mktConf *msgjson.Market, release func(), err error) {
+	fail := func(err error) (*walletSet, *assetSet, *dexConnection, *msgjson.Market, func(), error) {
+		return nil, nil, nil, nil, nil, err
 	}
 
 	// Check the user password. A Trade can be attempted with an empty password,
@@ -6075,7 +6142,12 @@ func (c *Core) prepareForTradeRequestPrep(pw []byte, base, quote uint32, host st
 		return fail(err)
 	}
 
-	return wallets, assetConfigs, dc, mktConf, nil
+	release, err = c.holdStop()
+	if err != nil {
+		return fail(err)
+	}
+
+	return wallets, assetConfigs, dc, mktConf, release, nil
 }
 
 func (c *Core) createTradeRequest(wallets *walletSet, coins asset.Coins, redeemScripts []dex.Bytes, dc *dexConnection, redeemAddr string,
@@ -6254,12 +6326,7 @@ func (c *Core) createTradeRequest(wallets *walletSet, coins asset.Coins, redeemS
 }
 
 // prepareTradeRequest prepares a trade request.
-func (c *Core) prepareTradeRequest(pw []byte, form *TradeForm) (*tradeRequest, error) {
-	wallets, assetConfigs, dc, mktConf, err := c.prepareForTradeRequestPrep(pw, form.Base, form.Quote, form.Host, form.Sell)
-	if err != nil {
-		return nil, err
-	}
-
+func (c *Core) prepareTradeRequest(wallets *walletSet, assetConfigs *assetSet, dc *dexConnection, mktConf *msgjson.Market, form *TradeForm) (*tradeRequest, error) {
 	fromWallet, toWallet := wallets.fromWallet, wallets.toWallet
 	mktID := marketName(form.Base, form.Quote)
 
@@ -6379,11 +6446,7 @@ func (c *Core) prepareTradeRequest(pw []byte, form *TradeForm) (*tradeRequest, e
 	return tradeRequest, nil
 }
 
-func (c *Core) prepareMultiTradeRequests(pw []byte, form *MultiTradeForm) ([]*tradeRequest, error) {
-	wallets, assetConfigs, dc, mktConf, err := c.prepareForTradeRequestPrep(pw, form.Base, form.Quote, form.Host, form.Sell)
-	if err != nil {
-		return nil, err
-	}
+func (c *Core) prepareMultiTradeRequests(wallets *walletSet, assetConfigs *assetSet, dc *dexConnection, mktConf *msgjson.Market, form *MultiTradeForm) ([]*tradeRequest, error) {
 	fromWallet, toWallet := wallets.fromWallet, wallets.toWallet
 
 	for _, trade := range form.Placements {
@@ -7910,6 +7973,48 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 		}
 	}
 
+	// A wallet connected here is updated once the trade's mutex is released: the
+	// balance may take that mutex, and the bond reserves may wait for a server. The
+	// mutex is held while connecting, so that nothing else, such as a new match,
+	// finds the order without its funding coins.
+	type connectedWallet struct {
+		*xcWallet
+		oldAddr string
+	}
+	var connected []connectedWallet
+	defer func() {
+		for _, w := range connected {
+			if current, _ := c.wallet(w.AssetID); current != w.xcWallet {
+				w.Disconnect() // removed or replaced
+				continue
+			}
+			newAddr := c.walletConnected(w.xcWallet, false)
+			if err := c.updateConnectedWallet(w.xcWallet, w.oldAddr, newAddr); err != nil {
+				c.log.Errorf("Error updating the connected %s wallet: %v", unbip(w.AssetID), err)
+			}
+		}
+	}()
+	var connectAndUnlock func(*xcWallet) error
+	connectAndUnlock = func(w *xcWallet) error {
+		if token := asset.TokenInfo(w.AssetID); token != nil && !w.connected() {
+			parent, found := c.wallet(token.ParentID)
+			if !found {
+				return fmt.Errorf("token %s wallet has no %s parent?", unbip(w.AssetID), unbip(token.ParentID))
+			}
+			if err := connectAndUnlock(parent); err != nil {
+				return err
+			}
+		}
+		if !w.connected() {
+			oldAddr := w.currentDepositAddress()
+			if err := w.Connect(); err != nil {
+				return err
+			}
+			connected = append(connected, connectedWallet{w, oldAddr})
+		}
+		return c.unlockWalletResumeTrades(crypter, w, false)
+	}
+
 	tracker.mtx.Lock()
 	defer tracker.mtx.Unlock()
 
@@ -7928,13 +8033,13 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 		return false
 	}
 
-	err := c.connectAndUnlockResumeTrades(crypter, tracker.wallets.baseWallet, false)
+	err := connectAndUnlock(tracker.wallets.baseWallet)
 	if err != nil {
 		failed[tracker.Base()] = true
 		return false
 	}
 
-	err = c.connectAndUnlockResumeTrades(crypter, tracker.wallets.quoteWallet, false)
+	err = connectAndUnlock(tracker.wallets.quoteWallet)
 	if err != nil {
 		failed[tracker.Quote()] = true
 		return false
@@ -10367,6 +10472,13 @@ func (c *Core) AccelerateOrder(pw []byte, oidB dex.Bytes, newFeeRate uint64) (st
 	if !tracker.wallets.fromWallet.traits.IsAccelerator() {
 		return "", fmt.Errorf("the %s wallet is not an accelerator", tracker.wallets.fromWallet.Symbol)
 	}
+
+	// The transaction is sent first and the order's new change coin stored after.
+	release, err := c.holdStop()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 
 	tracker.mtx.Lock()
 	defer tracker.mtx.Unlock()

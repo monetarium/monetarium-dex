@@ -164,8 +164,9 @@ type wsConn struct {
 	readCh chan *msgjson.Message
 	urlV   atomic.Value // string
 
-	wsMtx sync.Mutex
-	ws    *websocket.Conn
+	wsMtx   sync.Mutex
+	ws      *websocket.Conn
+	readers sync.WaitGroup // Add with wsMtx locked, before the context is done
 
 	connectionStatus uint32 // atomic
 
@@ -234,10 +235,18 @@ func (conn *wsConn) IsDown() bool {
 // setConnectionStatus updates the connection's status and runs the
 // ConnectEventFunc in case of a change.
 func (conn *wsConn) setConnectionStatus(status ConnectionStatus) {
+	conn.swapConnectionStatus(status)()
+}
+
+// swapConnectionStatus updates the connection's status. The returned func runs
+// the ConnectEventFunc in case of a change.
+func (conn *wsConn) swapConnectionStatus(status ConnectionStatus) (event func()) {
 	oldStatus := atomic.SwapUint32(&conn.connectionStatus, uint32(status))
 	statusChange := oldStatus != uint32(status)
-	if statusChange && conn.cfg.ConnectEventFunc != nil {
-		conn.cfg.ConnectEventFunc(status)
+	return func() {
+		if statusChange && conn.cfg.ConnectEventFunc != nil {
+			conn.cfg.ConnectEventFunc(status)
+		}
 	}
 }
 
@@ -247,10 +256,39 @@ func (conn *wsConn) connect(ctx context.Context) error {
 		HandshakeTimeout: DefaultResponseTimeout,
 		TLSClientConfig:  conn.tlsCfg,
 	}
-	if conn.cfg.NetDialContext != nil {
-		dialer.NetDialContext = conn.cfg.NetDialContext
-	} else {
+	netDial := conn.cfg.NetDialContext
+	if netDial == nil {
+		netDial = new(net.Dialer).DialContext
 		dialer.Proxy = http.ProxyFromEnvironment
+	}
+	// Neither a proxy's part of the dial nor the websocket handshake ends with
+	// ctx, so do not wait for the first, and close the connection of the second.
+	unwatch := func() bool { return true }
+	defer func() { unwatch() }()
+	dialer.NetDialContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+		type result struct {
+			netConn net.Conn
+			err     error
+		}
+		dialed := make(chan result, 1)
+		go func() {
+			netConn, err := netDial(dialCtx, network, addr)
+			dialed <- result{netConn, err}
+		}()
+		select {
+		case res := <-dialed:
+			if res.err == nil {
+				unwatch = context.AfterFunc(ctx, func() { res.netConn.Close() })
+			}
+			return res.netConn, res.err
+		case <-ctx.Done():
+			go func() {
+				if res := <-dialed; res.err == nil {
+					res.netConn.Close()
+				}
+			}()
+			return nil, ctx.Err()
+		}
 	}
 
 	ws, _, err := dialer.DialContext(ctx, conn.url(), conn.cfg.ConnectHeaders)
@@ -303,18 +341,28 @@ func (conn *wsConn) connect(ctx context.Context) error {
 	})
 
 	conn.wsMtx.Lock()
+	// The stop, see Connect, closes the connection and waits for its reader
+	// once it has had wsMtx, so it must find both or neither.
+	if ctx.Err() != nil {
+		conn.wsMtx.Unlock()
+		ws.Close()
+		return ctx.Err()
+	}
 	// If keepAlive called connect, the wsConn's current websocket.Conn may need
 	// to be closed depending on the error that triggered the reconnect.
 	if conn.ws != nil {
 		conn.close()
 	}
 	conn.ws = ws
+	conn.readers.Add(1)
+	connectEvent := conn.swapConnectionStatus(Connected)
 	conn.wsMtx.Unlock()
 
-	conn.setConnectionStatus(Connected)
+	connectEvent()
 	conn.wg.Add(1)
 	go func() {
 		defer conn.wg.Done()
+		defer conn.readers.Done()
 		if conn.cfg.RawHandler != nil {
 			conn.readRaw(ctx)
 		} else {
@@ -453,7 +501,11 @@ func (conn *wsConn) read(ctx context.Context) {
 			}()
 			continue
 		}
-		conn.readCh <- msg
+		select {
+		case conn.readCh <- msg:
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
@@ -542,8 +594,12 @@ func (conn *wsConn) Connect(ctx context.Context) (*sync.WaitGroup, error) {
 	go func() {
 		defer conn.wg.Done()
 		<-ctxInternal.Done()
-		conn.setConnectionStatus(Disconnected)
+		// The connection is down before the expire funcs run, so no request is
+		// added after them. ConnectEventFunc runs after them, because it may
+		// need a lock that a caller holds until its request ends, and after the
+		// last reader, so that no event of a reader follows it.
 		conn.wsMtx.Lock()
+		disconnectEvent := conn.swapConnectionStatus(Disconnected)
 		if conn.ws != nil {
 			conn.log.Debug("Sending close 1000 (normal) message.")
 			conn.close()
@@ -552,7 +608,6 @@ func (conn *wsConn) Connect(ctx context.Context) (*sync.WaitGroup, error) {
 
 		// Run the expire funcs so request callers don't hang.
 		conn.reqMtx.Lock()
-		defer conn.reqMtx.Unlock()
 		for id, h := range conn.respHandlers {
 			delete(conn.respHandlers, id)
 			// Since we are holding reqMtx and deleting the handler, no need to
@@ -560,7 +615,11 @@ func (conn *wsConn) Connect(ctx context.Context) (*sync.WaitGroup, error) {
 			h.expiration.Stop()
 			h.abort()
 		}
+		conn.reqMtx.Unlock()
 
+		// A reader may still be to run its own ConnectEventFunc, or send a message.
+		conn.readers.Wait()
+		disconnectEvent()
 		close(conn.readCh) // signal to MessageSource receivers that the wsConn is dead
 	}()
 
