@@ -429,18 +429,15 @@ search:
 			if res.BlockHash != nil || tx.TxHash() != txHash {
 				continue nextTx
 			}
-			for _, txOut := range tx.TxOut {
-				if bytes.Equal(txOut.PkScript, pkScript) {
-					res.BlockHash = blockHash
-					res.BlockHeight = uint32(height)
-					res.TxOut = txOut
-					s.log.Tracef("Found txn %v in block %v (%d)", txHash, res.BlockHash, height)
-					if res.Spend != nil {
-						break search
-					}
-					// Keep looking for the spending transaction.
-					continue nextTx
+			if vout < uint32(len(tx.TxOut)) && bytes.Equal(tx.TxOut[vout].PkScript, pkScript) {
+				res.BlockHash = blockHash
+				res.BlockHeight = uint32(height)
+				res.TxOut = tx.TxOut[vout]
+				s.log.Tracef("Found txn %v in block %v (%d)", txHash, res.BlockHash, height)
+				if res.Spend != nil {
+					break search
 				}
+				// Keep looking for the spending transaction.
 			}
 		}
 	}
