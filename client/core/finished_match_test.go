@@ -217,12 +217,19 @@ func TestSwapStoredWithoutOrder(t *testing.T) {
 			a := newTAudit(t, side, status)
 			a.store(t)
 			_, contract := a.allowSwap()
+			a.from.changeCoin = &tCoin{id: encode.RandomBytes(36), val: dcrBtcLotSize}
 			a.tracker.metaData.Status = order.OrderStatusUnknown
-			a.rig.core.tick(a.tracker)
+			if _, err := a.rig.core.tick(a.tracker); err != nil {
+				t.Errorf("the user is told that the swap failed: %v", err)
+			}
 			if a.from.swapCounter != 1 {
 				t.Fatalf("%d swaps, want 1", a.from.swapCounter)
 			}
-			match := a.restart(t).matches[a.match.MatchID]
+			tracker := a.restart(t)
+			if bytes.Equal(tracker.metaData.ChangeCoin, a.from.changeCoin.ID()) {
+				t.Error("the order is stored, so the test shows nothing")
+			}
+			match := tracker.matches[a.match.MatchID]
 			if !bytes.Equal(match.MetaData.Proof.ContractData, contract) {
 				t.Fatalf("the swap is not on record: status %v", match.Status)
 			}

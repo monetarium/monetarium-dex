@@ -2556,11 +2556,12 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 	// Store the change coin and the swaps together: with the change coin alone,
 	// a restart would find the coins for a second swap and no first one.
 	if err := t.db.UpdateOrderAndMatches(t.ID(), t.metaData, swapped); err != nil {
-		errs.add("error storing the change coin and swap details in database for order %s: %v", t.ID(), err)
+		c.log.Errorf("Error storing order %s with its swaps, storing the swaps alone: %v", t.ID(), err)
 		// The swaps are sent and must be on record, whatever is wrong with the order.
-		for _, m := range swapped {
+		for i, m := range swapped {
 			if err := t.db.UpdateMatch(m); err != nil {
-				errs.add("error storing swap details in database for match %s: %v", m.MatchID, err)
+				errs.add("error storing swap details in database for match %s, coin %s: %v",
+					m.MatchID, coinIDString(fromWallet.AssetID, receipts[i].Coin().ID()), err)
 			}
 		}
 	}
