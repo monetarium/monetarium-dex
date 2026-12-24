@@ -71,6 +71,9 @@ func run() error {
 		for _, s := range core.SimTests() {
 			fmt.Println(s)
 		}
+		for _, s := range core.SlowSimTests() {
+			fmt.Println(s, "(not in --all)")
+		}
 		return nil
 	}
 
@@ -99,7 +102,7 @@ func run() error {
 	tests = append(tests, flag.Args()...)
 
 	// Check that all test names are valid.
-	allTests := core.SimTests()
+	allTests := append(core.SimTests(), core.SlowSimTests()...)
 	var containsAll bool
 	if len(tests) == 0 {
 		tests = []string{"success"}
@@ -144,7 +147,7 @@ func run() error {
 	}
 
 	if all || containsAll {
-		tests = allTests
+		tests = core.SimTests()
 		if len(except) > 0 {
 			for i := len(tests) - 1; i >= 0; i-- {
 				for _, ex := range except {

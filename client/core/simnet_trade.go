@@ -124,9 +124,17 @@ func SimTests() []string {
 		"makerghost",
 		"orderstatus",
 		"resendpending",
+		"refundwon",
+	}
+}
+
+// SlowSimTests are the tests that --all leaves out. They take 2 to 13 minutes for
+// each role, as the client may wait ten minutes for its next search. Run them by
+// name on varbtc and varltc before a wallet takes a new version of this repository.
+func SlowSimTests() []string {
+	return []string{
 		"refundlost",
 		"refundlostoff",
-		"refundwon",
 	}
 }
 
@@ -605,11 +613,13 @@ func (client *simulationClient) quoteNode() (string, error) {
 // when its client was restarted before the nodes were joined. If the refund wins,
 // the taker's match must end, and the maker refunds.
 //
-// It needs a BTC or LTC quote wallet on each node: the default RPC wallets, or
-// --quote1type spv with --quote2node delta.
+// It needs a BTC or LTC quote wallet on each node, the default RPC wallets or
+// --quote1type spv with --quote2node delta, and is skipped without. No other
+// miner may run on the quote chain (NOMINER=1 for its harness).
 func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error) {
 	if s.quote.id != btc.BipID && s.quote.id != ltc.BipID {
-		return fmt.Errorf("the refund race needs btc or ltc as the quote asset, not %s", s.quote.symbol)
+		s.log.Infof("SKIPPED: the refund race needs btc or ltc as the quote asset, not %s.", s.quote.symbol)
+		return nil
 	}
 	maker, taker := s.client1, s.client2
 	if !s.client1IsMaker {
@@ -624,12 +634,20 @@ func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error
 		return err
 	}
 	if makerNode == takerNode {
-		return fmt.Errorf("both quote wallets follow the %s node", makerNode)
+		s.log.Infof("SKIPPED: the refund race needs a quote wallet on each node, both follow %s.", makerNode)
+		return nil
 	}
 	maker.isSeller, taker.isSeller = true, false
 
 	quote, base := newHarnessCtrl(s.quote.id), newHarnessCtrl(s.base.id)
-	mine := func(node string, n int) error { return quote.run(s.ctx, "./mine-"+node, strconv.Itoa(n)) }
+	// The beta node's own mining address is client 1's.
+	minerAddr, err := quote.output(s.ctx, "./alpha", "getnewaddress")
+	if err != nil {
+		return fmt.Errorf("no address to mine to: %w", err)
+	}
+	mine := func(node string, n int) error {
+		return quote.run(s.ctx, "./"+node, "generatetoaddress", strconv.Itoa(n), minerAddr)
+	}
 	cfg, err := config.Parse(filepath.Join(dextestDir, s.quote.symbol, "alpha", "alpha.conf"))
 	if err != nil {
 		return err
@@ -715,7 +733,7 @@ func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error
 			return nil, nil, err
 		}
 		if tracker == nil {
-			return nil, nil, fmt.Errorf("client %s does not know its order any more", client.name)
+			return nil, nil, fmt.Errorf("client %s has dropped its order as finished", client.name)
 		}
 		tracker.mtx.RLock()
 		defer tracker.mtx.RUnlock()
@@ -805,15 +823,17 @@ func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error
 	}
 	joined = true
 
-	// Blocks on both chains let the taker's transactions confirm.
-	ended := tryUntil(s.ctx, 3*time.Minute, func() bool {
+	// Blocks on both chains let the taker's transactions confirm. The taker's client
+	// may search for the redemption only every ten minutes.
+	joinedAt := time.Now()
+	ended := tryUntil(s.ctx, 13*time.Minute, func() bool {
 		if err := errors.Join(base.mineBlocks(s.ctx, 1), quote.mineBlocks(s.ctx, 1)); err != nil {
 			s.log.Errorf("Mine error: %v", err)
 		}
-		time.Sleep(2 * time.Second * sleepFactor)
-		_, redeem := proofCoins(takerTracker, takerMatch)
-		return !takerTracker.isActive() && (len(redeem) != 0 || !redemptionWins)
+		time.Sleep(5 * time.Second * sleepFactor)
+		return !takerTracker.isActive()
 	})
+	s.log.Infof("Waited %v for the taker's match to end.", time.Since(joinedAt).Round(time.Second))
 	refund, redeem := proofCoins(takerTracker, takerMatch)
 	if !ended || redemptionWins != (len(redeem) != 0) || redemptionWins != (len(refund) == 0) {
 		return fmt.Errorf("the redemption won: %t, but the taker's match ended: %t, redeemed: %t, refund on record: %t",
@@ -827,7 +847,13 @@ func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error
 			return err
 		}
 		maker.enableWallets()
-		return s.checkAndWaitForRefunds(s.ctx, maker, makerOrder)
+		if err := s.checkAndWaitForRefunds(s.ctx, maker, makerOrder); err != nil {
+			return err
+		}
+		if refund, _ := proofCoins(makerTracker, makerMatch); len(refund) == 0 {
+			return errors.New("the maker has not refunded")
+		}
+		return nil
 	}
 	taker.expectBalanceDiffs[s.base.id] += int64(qty)
 	if err := s.assertBalanceChanges(taker, false); err != nil {
@@ -2246,11 +2272,8 @@ func (client *simulationClient) restart(ctx context.Context) error {
 		return err
 	}
 	client.run(ctx)
-	if err := client.core.Login(client.appPass); err != nil {
-		return err
-	}
 	client.replaceConns()
-	return nil
+	return client.core.Login(client.appPass)
 }
 
 func (client *simulationClient) replaceConns() {

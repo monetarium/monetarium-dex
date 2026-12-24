@@ -3417,7 +3417,8 @@ func (c *Core) refundFeeRate(t *trackedTrade) uint64 {
 const (
 	// refundSearchInterval is the time between searches for the maker's
 	// redemption while our refund is not confirmed. A search that keeps running,
-	// as with an SPV wallet, sees every new block itself.
+	// as with an SPV wallet, sees every new block itself, but a reorganization
+	// can end it.
 	refundSearchInterval = 10 * time.Minute
 	// A refund that is never seen confirmed is watched until refundWatchTime after
 	// the maker's lock time, when the maker's swap can be refunded, and until our

@@ -526,6 +526,21 @@ run with client 1 as maker and then as taker (`orderstatus` runs once, as the to
 
 The refunds are the item 2 refund paths on a live market.
 
+**Added later: a refund against a redemption.** Three more tests cut the two BTC or LTC nodes
+apart. The maker redeems the taker's swap on one side, the taker refunds it on the other, and the
+longer chain wins when the nodes are joined:
+
+- `refundwon`: the refund wins, the taker's match ends, and the maker refunds. It is in `--all`.
+- `refundlost`: the redemption wins, and the taker finds it and redeems.
+- `refundlostoff`: the same, with the taker's client restarted before the nodes are joined.
+
+`--all` leaves the last two out: they take 2 to 13 minutes for each role, as the client may wait
+ten minutes for its next search. Run them by hand on `varbtc` and `varltc` before Skarb Wallet
+takes a new version of this repository:
+`./run varbtc -t refundlost -t refundlostoff`. The BTC and LTC harnesses need `NOMINER=1`, since a
+background miner would decide which chain is longer. VAR as the taker's coin is not covered: both
+VAR trading wallets use the alpha node, and one would have to move to beta.
+
 **Not backported: `notakerredeem`.** On upstream master it blocks only the taker's
 notification to the server. The taker still redeems on-chain, and the trade ends
 `MatchComplete`, so it exercises no refund. `notakerswap` and `nomakerredeem` are the refund
