@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -327,27 +328,86 @@ func TestOldFailedLookup(t *testing.T) {
 }
 
 // TestAuditAfterRestart checks that we redeem after our refund and a restart even
-// if our wallet cannot find the maker's contract at first.
+// if our wallet cannot find the maker's contract at first, that the user is told
+// when that lasts, and that nothing is reported once our refund is confirmed.
 func TestAuditAfterRestart(t *testing.T) {
 	for _, tt := range []struct {
+		name      string
+		err       error
+		tries     int32 // that fail
+		confirmed bool  // our refund, instead of the maker's redemption
+		warnings  int
+	}{
+		{"not found once", asset.CoinNotFoundError, 1, false, 0},
+		{"not found for long", asset.CoinNotFoundError, 30, false, 1},
+		{"other error for long", errors.New("test error"), 30, false, 1},
+		{"refund confirmed", asset.CoinNotFoundError, 1 << 30, true, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a, w := newTRefund(t, true)
+			a.tickUntil(t, func() bool { return w.searches.Load() == 1 })
+			a.store(t)
+			toWallet := &tLateAuditWallet{TXCWallet: a.to, err: tt.err}
+			toWallet.left.Store(tt.tries + 1) // and the one before the search
+			a.tracker.wallets.toWallet.Wallet = toWallet
+			a.tracker = a.restart(t)
+			a.match = a.tracker.matches[a.match.MatchID]
+			a.match.counterSwap, a.tracker.readyToTick = nil, false
+			notes := a.rig.core.NotificationFeed()
+			defer notes.ReturnFeed()
+			if !a.rig.core.resumeTrade(a.tracker, a.rig.crypter, make(map[uint32]bool), make(assetMap)) {
+				t.Fatal("not resumed")
+			}
+			if tt.confirmed {
+				a.from.setConfs(a.from.refundCoin, 1, nil)
+				a.tickUntil(t, func() bool { return !a.tracker.isActive() })
+				if !a.tickUntil(t, func() bool { return strings.HasPrefix(a.match.swapErr.Error(), "audit error") }) {
+					t.Error("still searching")
+				}
+			} else {
+				w.redeem()
+				if !a.tickUntil(t, func() bool { return a.to.redeemCounter == 1 }) {
+					t.Errorf("not redeemed, %d failures left, swapErr %v, %s", toWallet.left.Load(), a.match.swapErr, a.state())
+				}
+			}
+			var warnings int
+			for len(notes.C) > 0 {
+				switch topic := (<-notes.C).Topic(); topic {
+				case TopicAuditTrouble:
+					warnings++
+				case TopicMatchRecoveryError:
+					t.Errorf("note %s", topic)
+				}
+			}
+			if warnings != tt.warnings {
+				t.Errorf("%d warnings, want %d", warnings, tt.warnings)
+			}
+		})
+	}
+}
+
+// TestAuditOfAuditedMatch checks that an audit message for a match whose contract
+// is audited already does not start a search that goes on for long.
+func TestAuditOfAuditedMatch(t *testing.T) {
+	for _, tt := range []struct {
 		err   error
-		tries int32 // that fail
-	}{{asset.CoinNotFoundError, 1}, {errors.New("test error"), 30}} {
-		a, w := newTRefund(t, true)
-		a.tickUntil(t, func() bool { return w.searches.Load() == 1 })
-		a.store(t)
+		tries int32 // at most
+	}{{asset.CoinNotFoundError, 1}, {errors.New("test error"), 25}} {
+		a, _ := newTRefund(t, true)
 		toWallet := &tLateAuditWallet{TXCWallet: a.to, err: tt.err}
-		toWallet.left.Store(tt.tries + 1) // and the one before the search
+		toWallet.left.Store(1 << 30)
 		a.tracker.wallets.toWallet.Wallet = toWallet
-		a.tracker = a.restart(t)
-		a.match = a.tracker.matches[a.match.MatchID]
-		a.match.counterSwap, a.tracker.readyToTick = nil, false
-		if !a.rig.core.resumeTrade(a.tracker, a.rig.crypter, make(map[uint32]bool), make(assetMap)) {
-			t.Fatal("not resumed")
-		}
-		w.redeem()
-		if !a.tickUntil(t, func() bool { return a.to.redeemCounter == 1 }) {
-			t.Errorf("%v: not redeemed, %d failures left, swapErr %v, %s", tt.err, toWallet.left.Load(), a.match.swapErr, a.state())
+		done := make(chan error, 1)
+		go func() { done <- a.tracker.auditContract(a.match, encode.RandomBytes(36), encode.RandomBytes(75), nil) }()
+		select {
+		case <-done:
+			if tries := 1<<30 - toWallet.left.Load(); tries > tt.tries {
+				t.Errorf("%v: %d tries, want %d", tt.err, tries, tt.tries)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("%v: still searching", tt.err)
+			toWallet.left.Store(0)
+			<-done
 		}
 	}
 }

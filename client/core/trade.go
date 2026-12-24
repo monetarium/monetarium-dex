@@ -3771,12 +3771,15 @@ func (t *trackedTrade) searchAuditInfo(match *matchTracker, coinID []byte, contr
 	}
 	contractID, contractSymb := coinIDString(toWallet.AssetID, coinID), toWallet.Symbol
 	tLastWarning := time.Now()
+	// With a default recheckInterval of 5 seconds, this is 2 minutes.
+	const fewTries = 24
 	// With both swaps out, we may have to redeem the contract even if the match is
-	// revoked or our refund was sent.
+	// revoked or our refund was sent. With counterSwap set, it is audited already.
 	state := func() (revoked, mayRedeem bool) {
 		t.mtx.RLock()
 		defer t.mtx.RUnlock()
-		return match.MetaData.Proof.IsRevoked(), match.Status >= order.TakerSwapCast && t.matchIsActive(match)
+		return match.MetaData.Proof.IsRevoked(),
+			match.Status >= order.TakerSwapCast && match.counterSwap == nil && t.matchIsActive(match)
 	}
 	t.latencyQ.Wait(&wait.Waiter{
 		Expiration: time.Now().Add(24 * time.Hour), // effectively forever
@@ -3788,36 +3791,29 @@ func (t *trackedTrade) searchAuditInfo(match *matchTracker, coinID []byte, contr
 				errChan <- nil
 				return wait.DontTryAgain
 			}
-			if errors.Is(err, asset.CoinNotFoundError) {
-				// Didn't find it that time.
+			revoked, mayRedeem := state()
+			notFound := errors.Is(err, asset.CoinNotFoundError)
+			switch {
+			case notFound && revoked && !mayRedeem:
+				errChan <- ExpirationErr(fmt.Sprintf("match revoked while waiting to find counterparty contract coin %v (%s). "+
+					"Check your internet and wallet connections!", contractID, contractSymb))
+				return wait.DontTryAgain
+			case notFound:
 				t.dc.log.Tracef("Still searching for counterparty's contract coin %v (%s) for match %s.", contractID, contractSymb, match)
-				if revoked, mayRedeem := state(); revoked && !mayRedeem {
-					errChan <- ExpirationErr(fmt.Sprintf("match revoked while waiting to find counterparty contract coin %v (%s). "+
-						"Check your internet and wallet connections!", contractID, contractSymb))
-					return wait.DontTryAgain
-				}
-				if time.Since(tLastWarning) > 30*time.Minute {
-					tLastWarning = time.Now()
-					subject, detail := t.formatDetails(TopicAuditTrouble, contractID, contractSymb, match)
-					t.notify(newOrderNote(TopicAuditTrouble, subject, detail, db.WarningLevel, t.coreOrder()))
-				}
-				tries++
-				return wait.TryAgain
-			}
-			// Even retry for unrecognized errors, at least for a little while.
-			// With a default recheckInterval of 5 seconds, this is 2 minutes.
-			if tries < 24 {
+			case tries < fewTries:
+				// Even retry for unrecognized errors, at least for a little while.
 				t.dc.log.Errorf("Unexpected audit contract %v (%s) error (will try again): %v", contractID, contractSymb, err)
-				tries++
-				return wait.TryAgain
+			case !mayRedeem:
+				errChan <- err
+				return wait.DontTryAgain
 			}
-			if _, mayRedeem := state(); mayRedeem {
-				t.dc.log.Tracef("Still an audit contract %v (%s) error: %v", contractID, contractSymb, err)
-				return wait.TryAgain
+			if time.Since(tLastWarning) > 30*time.Minute || mayRedeem && tries == fewTries {
+				tLastWarning = time.Now()
+				subject, detail := t.formatDetails(TopicAuditTrouble, contractID, contractSymb, match)
+				t.notify(newOrderNote(TopicAuditTrouble, subject, detail, db.WarningLevel, t.coreOrder()))
 			}
-			errChan <- err
-			return wait.DontTryAgain
-
+			tries++
+			return wait.TryAgain
 		},
 		ExpireFunc: func() {
 			errChan <- ExpirationErr(fmt.Sprintf("failed to find counterparty contract coin %v (%s). "+
