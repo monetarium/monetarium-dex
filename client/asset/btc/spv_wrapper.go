@@ -1077,7 +1077,8 @@ func (w *spvWallet) Fingerprint() (string, error) {
 
 // GetTxOut finds an unspent transaction output and its number of confirmations.
 // To match the behavior of the RPC method, even if an output is found, if it's
-// known to be spent, no *wire.TxOut and no error will be returned.
+// known to be spent, no *wire.TxOut and no error will be returned. If the
+// scan finds neither the output nor a spend, the error is asset.CoinNotFoundError.
 func (w *spvWallet) GetTxOut(txHash *chainhash.Hash, vout uint32, pkScript []byte, startTime time.Time) (*wire.TxOut, uint32, error) {
 	// Check for a wallet transaction first
 	txDetails, err := w.wallet.WalletTransaction(txHash)
@@ -1124,7 +1125,10 @@ func (w *spvWallet) GetTxOut(txHash *chainhash.Hash, vout uint32, pkScript []byt
 		return nil, 0, err
 	}
 
-	if utxo == nil || utxo.Spend != nil || utxo.BlockHash == nil {
+	if utxo.Spend == nil && utxo.BlockHash == nil {
+		return nil, 0, asset.CoinNotFoundError // not known to be spent
+	}
+	if utxo.Spend != nil {
 		return nil, 0, nil
 	}
 

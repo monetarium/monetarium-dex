@@ -444,7 +444,7 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 			}
 		}
 		if txData == nil {
-			return nil, WalletTransactionNotFound
+			return nil, dcrjson.NewRPCError(dcrjson.RPCErrorCode(btcjson.ErrRPCNoTxInfo), "Invalid or non-wallet transaction id")
 		}
 		return json.Marshal(txData)
 	case methodGetBlockchainInfo:

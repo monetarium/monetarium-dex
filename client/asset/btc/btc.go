@@ -6566,8 +6566,12 @@ func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Red
 		}, nil
 	}
 
-	if !errors.Is(err, WalletTransactionNotFound) {
+	if !errors.Is(err, asset.CoinNotFoundError) {
 		return nil, fmt.Errorf("problem searching for redemption transaction %s: %w", txHash, err)
+	}
+
+	if redemption.Spends == nil { // core has not audited the contract since a restart
+		return nil, fmt.Errorf("error finding redemption transaction %s, and its contract is not audited: %w", txHash, err)
 	}
 
 	// Redemption transaction is missing from the point of view of our node!
@@ -6584,7 +6588,13 @@ func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Red
 		return nil, err
 	}
 
-	utxo, _, err := btc.node.GetTxOut(swapHash, vout, pkScript, time.Now().Add(-ContractSearchLimit))
+	// An SPV scan must start before the contract's block. Count back from the
+	// lock time, but not from a future one: the counterparty chose it.
+	searchFrom := time.Now()
+	if redemption.Spends.Expiration.Before(searchFrom) {
+		searchFrom = redemption.Spends.Expiration
+	}
+	utxo, _, err := btc.node.GetTxOut(swapHash, vout, pkScript, searchFrom.Add(-ContractSearchLimit))
 	if err != nil {
 		return nil, fmt.Errorf("error finding unspent contract %s with swap hash %v vout %d: %w", redemption.Spends.Coin.ID(), swapHash, vout, err)
 	}
