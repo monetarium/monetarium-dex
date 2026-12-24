@@ -2140,15 +2140,22 @@ func (c *Core) connectAndUpdateWalletResumeTrades(w *xcWallet, resumeTrades bool
 	if err != nil {
 		return fmt.Errorf("connectWallet: %w", err) // core.Error with code connectWalletErr
 	}
+	return c.updateConnectedWallet(w, addr, newAddr)
+}
+
+// updateConnectedWallet stores a new deposit address and updates the balance of
+// a wallet that was just connected.
+func (c *Core) updateConnectedWallet(w *xcWallet, addr, newAddr string) error {
+	assetID := w.AssetID
 	if newAddr != addr {
 		c.log.Infof("New deposit address for %v wallet: %v", unbip(assetID), newAddr)
-		if err = c.storeDepositAddress(w.dbID, newAddr); err != nil {
+		if err := c.storeDepositAddress(w.dbID, newAddr); err != nil {
 			return fmt.Errorf("storeDepositAddress: %w", err)
 		}
 	}
 	// First update balances since it is included in WalletState. Ignore errors
 	// because some wallets may not reveal balance until unlocked.
-	_, err = c.updateWalletBalance(w)
+	_, err := c.updateWalletBalance(w)
 	if err != nil {
 		// Warn because the balances will be stale.
 		c.log.Warnf("Could not retrieve balances from %s wallet: %v", unbip(assetID), err)
@@ -2198,6 +2205,12 @@ func (c *Core) connectWalletResumeTrades(w *xcWallet, resumeTrades bool) (deposi
 		return "", newError(connectWalletErr, "failed to connect %s wallet: %w", w.Symbol, err)
 	}
 
+	return c.walletConnected(w, resumeTrades), nil
+}
+
+// walletConnected is the part of connectWalletResumeTrades that follows the
+// connection. It may wait for a server's fee rate.
+func (c *Core) walletConnected(w *xcWallet, resumeTrades bool) (depositAddr string) {
 	// This may be a wallet that does not require a password, so we can attempt
 	// to resume any active trades.
 	if resumeTrades {
@@ -2218,7 +2231,7 @@ func (c *Core) connectWalletResumeTrades(w *xcWallet, resumeTrades bool) (deposi
 		c.startWalletSyncMonitor(w)
 	}
 
-	return
+	return depositAddr
 }
 
 // connectWallet connects to the wallet and returns the deposit address
@@ -3819,10 +3832,8 @@ func (c *Core) ReconfigureWallet(appPW, newWalletPW []byte, form *WalletForm) er
 	}
 
 	reloadWallet := func(w *xcWallet, dbWallet *db.Wallet, checkSameness bool) error {
-		// Must connect to ensure settings are good. This comes before
-		// setWalletPassword since it would use connectAndUpdateWallet, which
-		// performs additional deposit address validation and balance updates that
-		// are redundant with the rest of this function.
+		// Must connect to ensure settings are good, and before
+		// setWalletPassword, which needs a connected wallet.
 		dbWallet.Address, err = c.connectWalletResumeTrades(w, false)
 		if err != nil {
 			return fmt.Errorf("connectWallet: %w", err)
@@ -3962,20 +3973,36 @@ func (c *Core) SetWalletPassword(appPW []byte, assetID uint32, newPW []byte) err
 	}
 	defer crypter.Close()
 
-	// Check that the specified wallet exists.
-	c.walletMtx.Lock()
-	defer c.walletMtx.Unlock()
-	wallet, found := c.wallets[assetID]
-	if !found {
-		return newError(missingWalletErr, "wallet for %s (%d) is not known", unbip(assetID), assetID)
+	setPW := func() (*xcWallet, error) {
+		// Check that the specified wallet exists.
+		c.walletMtx.Lock()
+		defer c.walletMtx.Unlock()
+		wallet, found := c.wallets[assetID]
+		if !found {
+			return nil, newError(missingWalletErr, "wallet for %s (%d) is not known", unbip(assetID), assetID)
+		}
+		return wallet, c.setWalletPassword(wallet, newPW, crypter)
+	}
+	wallet, err := setPW()
+	if !errors.Is(err, errWalletNotConnected) {
+		return err
 	}
 
-	// Set new password, connecting to it if necessary to verify. It is left
-	// connected since it is in the wallets map.
-	return c.setWalletPassword(wallet, newPW, crypter)
+	// Connect to verify the password, without walletMtx: connecting takes it
+	// too. The wallet is left connected if it is still in the wallets map.
+	err = c.connectAndUpdateWallet(wallet)
+	if w, _ := c.wallet(assetID); w != wallet {
+		wallet.Disconnect()
+	}
+	if err != nil {
+		return newError(connectionErr, "SetWalletPassword connection error: %w", err)
+	}
+	_, err = setPW()
+	return err
 }
 
-// setWalletPassword updates the (encrypted) password for the wallet.
+// setWalletPassword updates the (encrypted) password for the wallet, which must
+// be connected.
 func (c *Core) setWalletPassword(wallet *xcWallet, newPW []byte, crypter encrypt.Crypter) error {
 	authenticator, is := wallet.Wallet.(asset.Authenticator)
 	if !is { // password setting is not supported by wallet.
@@ -3990,12 +4017,8 @@ func (c *Core) setWalletPassword(wallet *xcWallet, newPW []byte, crypter encrypt
 		return newError(passwordErr, "cannot set a password on a seeded or token wallet")
 	}
 
-	// Connect if necessary.
-	wasConnected := wallet.connected()
-	if !wasConnected {
-		if err := c.connectAndUpdateWallet(wallet); err != nil {
-			return newError(connectionErr, "SetWalletPassword connection error: %w", err)
-		}
+	if !wallet.connected() {
+		return newError(connectionErr, "cannot verify the password: %w", errWalletNotConnected)
 	}
 
 	wasUnlocked := wallet.unlocked()
@@ -7950,6 +7973,48 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 		}
 	}
 
+	// A wallet connected here is updated once the trade's mutex is released: the
+	// balance may take that mutex, and the bond reserves may wait for a server. The
+	// mutex is held while connecting, so that nothing else, such as a new match,
+	// finds the order without its funding coins.
+	type connectedWallet struct {
+		*xcWallet
+		oldAddr string
+	}
+	var connected []connectedWallet
+	defer func() {
+		for _, w := range connected {
+			if current, _ := c.wallet(w.AssetID); current != w.xcWallet {
+				w.Disconnect() // removed or replaced
+				continue
+			}
+			newAddr := c.walletConnected(w.xcWallet, false)
+			if err := c.updateConnectedWallet(w.xcWallet, w.oldAddr, newAddr); err != nil {
+				c.log.Errorf("Error updating the connected %s wallet: %v", unbip(w.AssetID), err)
+			}
+		}
+	}()
+	var connectAndUnlock func(*xcWallet) error
+	connectAndUnlock = func(w *xcWallet) error {
+		if token := asset.TokenInfo(w.AssetID); token != nil && !w.connected() {
+			parent, found := c.wallet(token.ParentID)
+			if !found {
+				return fmt.Errorf("token %s wallet has no %s parent?", unbip(w.AssetID), unbip(token.ParentID))
+			}
+			if err := connectAndUnlock(parent); err != nil {
+				return err
+			}
+		}
+		if !w.connected() {
+			oldAddr := w.currentDepositAddress()
+			if err := w.Connect(); err != nil {
+				return err
+			}
+			connected = append(connected, connectedWallet{w, oldAddr})
+		}
+		return c.unlockWalletResumeTrades(crypter, w, false)
+	}
+
 	tracker.mtx.Lock()
 	defer tracker.mtx.Unlock()
 
@@ -7968,13 +8033,13 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 		return false
 	}
 
-	err := c.connectAndUnlockResumeTrades(crypter, tracker.wallets.baseWallet, false)
+	err := connectAndUnlock(tracker.wallets.baseWallet)
 	if err != nil {
 		failed[tracker.Base()] = true
 		return false
 	}
 
-	err = c.connectAndUnlockResumeTrades(crypter, tracker.wallets.quoteWallet, false)
+	err = connectAndUnlock(tracker.wallets.quoteWallet)
 	if err != nil {
 		failed[tracker.Quote()] = true
 		return false
