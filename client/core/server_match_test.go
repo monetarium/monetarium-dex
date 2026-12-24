@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"testing"
 
+	"decred.org/dcrdex/dex/encode"
+	"decred.org/dcrdex/dex/msgjson"
 	"decred.org/dcrdex/dex/order"
 )
 
@@ -29,5 +31,29 @@ func TestMinConfirmations(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestRedeemAfterStatusConflict checks that a match status from the server that
+// makes no sense does not keep us from redeeming.
+func TestRedeemAfterStatusConflict(t *testing.T) {
+	for _, side := range []order.MatchSide{order.Taker, order.Maker} {
+		t.Run(side.String(), func(t *testing.T) {
+			a := newTAudit(t, side, order.TakerSwapCast)
+			a.tracker.mtx.Lock()
+			a.rig.core.resolveConflictWithServerData(a.rig.dc, a.tracker, a.match, &msgjson.MatchStatusResult{
+				MatchID: a.match.MatchID[:], Status: uint8(order.NewlyMatched), Active: true})
+			if side == order.Taker {
+				a.tracker.processMakersRedemption(a.match, encode.RandomBytes(36), encode.RandomBytes(32))
+			}
+			a.tracker.mtx.Unlock()
+			if !a.match.MetaData.Proof.SelfRevoked {
+				t.Error("the match is not revoked")
+			}
+			a.rig.core.tick(a.tracker)
+			if a.to.redeemCounter != 1 {
+				t.Errorf("%d redemptions in %v, want 1", a.to.redeemCounter, a.match.Status)
+			}
+		})
 	}
 }
