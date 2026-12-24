@@ -2437,6 +2437,7 @@ func TestLogin(t *testing.T) {
 		MatchID:    extraID[:],
 		Side:       uint8(order.Taker),
 		Status:     uint8(order.MakerSwapCast),
+		Rate:       dcrBtcRateStep * 10,
 		ServerTime: uint64(matchTime.UnixMilli()),
 	}
 
@@ -5422,7 +5423,7 @@ func TestRefunds(t *testing.T) {
 	matchSize := 4 * dcrBtcLotSize
 	qty := 3 * matchSize
 	rate := dcrBtcRateStep * 10
-	lo, dbOrder, preImgL, addr := makeLimitOrder(dc, false, qty, dcrBtcRateStep)
+	lo, dbOrder, preImgL, addr := makeLimitOrder(dc, false, qty, rate)
 	loid := lo.ID()
 	mid := ordertest.RandomMatchID()
 	walletSet, _, _, err := tCore.walletSet(dc, tUTXOAssetB.ID, tACCTAsset.ID, false)

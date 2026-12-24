@@ -843,6 +843,12 @@ func (dc *dexConnection) parseMatches(msgMatches []*msgjson.Match, checkSigs boo
 				return nil, nil, fmt.Errorf("parseMatches: match signature verification failed: %w", err)
 			}
 		}
+		if !isCancel {
+			if err := tracker.checkNewMatch(msgMatch); err != nil {
+				errs = append(errs, err.Error())
+				continue
+			}
+		}
 		sig, err := dc.acct.sign(sigMsg)
 		if err != nil {
 			errs = append(errs, err.Error())

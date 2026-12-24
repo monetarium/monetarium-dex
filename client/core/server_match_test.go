@@ -4,12 +4,15 @@ package core
 
 import (
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
+	"decred.org/dcrdex/dex/calc"
 	"decred.org/dcrdex/dex/encode"
 	"decred.org/dcrdex/dex/msgjson"
 	"decred.org/dcrdex/dex/order"
+	ordertest "decred.org/dcrdex/dex/order/test"
 )
 
 // TestMinConfirmations checks that the counterparty's contract needs at least
@@ -93,5 +96,176 @@ func TestLateRedemptionMsg(t *testing.T) {
 				t.Errorf("%d redemptions sent, want %d", a.to.redeemCounter, wantRedeems)
 			}
 		})
+	}
+}
+
+// TestRefuseMatch checks that a match at a rate worse than the order's limit, or
+// dated too far ahead of our clock, is refused with a note to the user before
+// anything is sent, whether it comes in a match message or on connect.
+func TestRefuseMatch(t *testing.T) {
+	limit := dcrBtcRateStep * 10
+	stamp := func(ahead time.Duration) uint64 { return uint64(time.Now().Add(ahead).UnixMilli()) }
+	for _, tt := range []struct {
+		name    string
+		sell    bool
+		rate    uint64
+		time    uint64
+		refused bool
+	}{
+		{"sell at the limit", true, limit, stamp(0), false},
+		{"sell above", true, limit + dcrBtcRateStep, stamp(0), false},
+		{"sell below", true, limit - dcrBtcRateStep, stamp(0), true},
+		{"sell at a rate that counts as negative", true, math.MaxUint64, stamp(0), true},
+		{"buy at the limit", false, limit, stamp(0), false},
+		{"buy below", false, limit - dcrBtcRateStep, stamp(0), false},
+		{"buy above", false, limit + dcrBtcRateStep, stamp(0), true},
+		{"dated back", true, limit, stamp(-30 * time.Hour), false},
+		{"59 minutes ahead", true, limit, stamp(59 * time.Minute), false},
+		{"61 minutes ahead", true, limit, stamp(61 * time.Minute), true},
+		{"years ahead", true, limit, stamp(100 * 365 * 24 * time.Hour), true},
+		{"negative as a signed number", true, limit, math.MaxUint64, true},
+		{"smallest negative", true, limit, 1 << 63, true},
+	} {
+		for _, onConnect := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/on connect=%t", tt.name, onConnect), func(t *testing.T) {
+				a := newTAudit(t, order.Maker, order.MakerSwapCast)
+				lo := a.tracker.Order.(*order.LimitOrder)
+				lo.Rate, lo.Sell = limit, tt.sell
+				oid, mid := lo.ID(), ordertest.RandomMatchID()
+				a.rig.dc.trades = map[order.OrderID]*trackedTrade{oid: a.tracker}
+				m := &msgjson.Match{OrderID: oid[:], MatchID: mid[:], Quantity: dcrBtcLotSize, Rate: tt.rate,
+					Address: ordertest.RandomAddress(), Side: uint8(order.Maker), ServerTime: tt.time}
+				sign(tDexPriv, m)
+				notes := a.rig.core.NotificationFeed()
+				defer notes.ReturnFeed()
+				acks := &tAckCounter{TWebsocket: a.rig.ws}
+				a.rig.dc.WsConn = acks
+
+				err := takeMatches(a, onConnect, m)
+				if refused := err != nil; refused != tt.refused {
+					t.Errorf("error %v, want one: %t", err, tt.refused)
+				}
+				if taken := a.tracker.matches[mid] != nil; taken == tt.refused {
+					t.Errorf("match taken: %t", taken)
+				}
+				if !onConnect && (acks.n == 0) != tt.refused {
+					t.Errorf("%d messages sent to the server", acks.n)
+				}
+				noted := false
+				for len(notes.C) > 0 {
+					noted = noted || (<-notes.C).Topic() == TopicMatchRefused
+				}
+				if noted != tt.refused {
+					t.Errorf("the user is told: %t", noted)
+				}
+			})
+		}
+	}
+}
+
+// TestRefuseOverflowingMatch checks that a sell order's match is refused if its
+// value is too large for the audit, which would ask for the rest only.
+func TestRefuseOverflowingMatch(t *testing.T) {
+	a := newTAudit(t, order.Maker, order.MakerSwapCast)
+	const qty = 100e8
+	const rate = math.MaxUint64/100 + 1 // 100 coins at this rate are 2^64 and a bit
+	if value := calc.BaseToQuote(rate, qty); value > 100 {
+		t.Fatalf("value %d does not overflow", value)
+	}
+	mid := ordertest.RandomMatchID()
+	if err := a.tracker.checkNewMatch(&msgjson.Match{MatchID: mid[:], Quantity: qty, Rate: rate}); err == nil {
+		t.Error("the match is not refused")
+	}
+}
+
+// takeMatches handles matches as from a match message, or as the new ones in the
+// connect answer. It returns the error of refused ones.
+func takeMatches(a *tAudit, onConnect bool, msgMatches ...*msgjson.Match) error {
+	if !onConnect {
+		msg, _ := msgjson.NewRequest(1, msgjson.MatchRoute, msgMatches)
+		return handleMatchRoute(a.rig.core, a.rig.dc, msg)
+	}
+	matches, _, err := a.rig.dc.parseMatches(msgMatches, false)
+	a.tracker.mtx.Lock()
+	defer a.tracker.mtx.Unlock()
+	if sm := matches[a.tracker.ID()]; sm != nil {
+		if err := a.tracker.negotiate(sm.msgMatches); err != nil {
+			return err
+		}
+	}
+	return err
+}
+
+// TestRefuseOneOfTwoMatches checks that a refused match takes the others of a
+// match message with it, whose answer must cover them all, but not the others of
+// the connect answer.
+func TestRefuseOneOfTwoMatches(t *testing.T) {
+	for _, onConnect := range []bool{false, true} {
+		for _, badFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("on connect=%t/bad first=%t", onConnect, badFirst), func(t *testing.T) {
+				a := newTAudit(t, order.Maker, order.MakerSwapCast)
+				oid := a.tracker.ID()
+				newMatch := func(rate uint64) (*msgjson.Match, order.MatchID) {
+					mid := ordertest.RandomMatchID()
+					m := &msgjson.Match{OrderID: oid[:], MatchID: mid[:], Quantity: dcrBtcLotSize, Rate: rate,
+						Address: ordertest.RandomAddress(), Side: uint8(order.Maker), ServerTime: uint64(time.Now().UnixMilli())}
+					sign(tDexPriv, m)
+					return m, mid
+				}
+				good, goodID := newMatch(dcrBtcRateStep * 10)
+				bad, badID := newMatch(dcrBtcRateStep * 9)
+				msgMatches := []*msgjson.Match{good, bad}
+				if badFirst {
+					msgMatches = []*msgjson.Match{bad, good}
+				}
+				acks := &tAckCounter{TWebsocket: a.rig.ws}
+				a.rig.dc.WsConn = acks
+				if err := takeMatches(a, onConnect, msgMatches...); err == nil {
+					t.Error("no error")
+				}
+				if a.tracker.matches[badID] != nil {
+					t.Error("the bad match is taken")
+				}
+				if taken := a.tracker.matches[goodID] != nil; taken != onConnect {
+					t.Errorf("the good match is taken: %t", taken)
+				}
+				if acks.n != 0 {
+					t.Errorf("%d messages sent to the server", acks.n)
+				}
+			})
+		}
+	}
+}
+
+// tAckCounter counts the messages sent that are no requests.
+type tAckCounter struct {
+	*TWebsocket
+	n int
+}
+
+func (c *tAckCounter) Send(msg *msgjson.Message) error {
+	c.n++
+	return c.TWebsocket.Send(msg)
+}
+
+// TestKnownMatchNotRefused checks that a match we have taken is not refused when
+// the server lists it on connect while our clock is wrong.
+func TestKnownMatchNotRefused(t *testing.T) {
+	a := newTAudit(t, order.Taker, order.TakerSwapCast)
+	oid := a.tracker.ID()
+	m := &msgjson.Match{OrderID: oid[:], MatchID: a.match.MatchID[:], Quantity: a.match.Quantity, Rate: a.match.Rate,
+		Address: a.match.Address, Side: uint8(order.Taker), Status: uint8(order.TakerSwapCast),
+		ServerTime: uint64(time.Now().Add(20 * time.Hour).UnixMilli())}
+	matches, _, err := a.rig.dc.parseMatches([]*msgjson.Match{m}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exceptions, _ := a.rig.dc.compareServerMatches(matches); len(exceptions) != 0 {
+		t.Error("the match is taken for a missing one")
+	}
+	a.tracker.mtx.Lock()
+	defer a.tracker.mtx.Unlock()
+	if err := a.tracker.negotiate([]*msgjson.Match{m}); err != nil {
+		t.Errorf("negotiate error: %v", err)
 	}
 }

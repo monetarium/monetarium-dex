@@ -1057,6 +1057,48 @@ func (t *trackedTrade) metaOrder() *db.MetaOrder {
 	}
 }
 
+// maxMatchTimeAhead is how far ahead of our clock a match may be dated. Our
+// contract's lock time counts from the match time, so this much longer our funds
+// may be locked at most. It leaves room for a clock that is slow.
+const maxMatchTimeAhead = time.Hour
+
+// checkNewMatch refuses a match that is not tracked yet if its rate is worse than
+// the order's limit or its time is too far ahead, and tells the user. A tracked
+// match is not refused, since our clock may have changed after it was taken.
+func (t *trackedTrade) checkNewMatch(msgMatch *msgjson.Match) error {
+	t.mtx.RLock()
+	defer t.mtx.RUnlock()
+	var mid order.MatchID
+	copy(mid[:], msgMatch.MatchID)
+	if t.matches[mid] != nil || (t.cancel != nil && msgMatch.Address == "") {
+		return nil
+	}
+
+	worseRate := false
+	if lo, is := t.Order.(*order.LimitOrder); is {
+		if lo.Sell {
+			// Compare the values too: an absurdly high rate overflows to a small
+			// value, which is all that the audit then asks for.
+			worseRate = msgMatch.Rate < lo.Rate ||
+				calc.BaseToQuote(msgMatch.Rate, msgMatch.Quantity) < calc.BaseToQuote(lo.Rate, msgMatch.Quantity)
+		} else {
+			worseRate = msgMatch.Rate > lo.Rate
+		}
+	}
+	var err error
+	switch {
+	case worseRate:
+		err = errors.New("its rate is worse than the limit of the order")
+	case msgMatch.ServerTime > uint64(time.Now().Add(maxMatchTimeAhead).UnixMilli()):
+		err = errors.New("it is dated more than an hour ahead of this computer's clock. If the clock is wrong, correct it and restart")
+	default:
+		return nil
+	}
+	subject, details := t.formatDetails(TopicMatchRefused, makeOrderToken(t.token()), t.dc.acct.host, err)
+	t.notify(newOrderNote(TopicMatchRefused, subject, details, db.ErrorLevel, t.coreOrderInternal()))
+	return fmt.Errorf("match %v (rate %d, time %d) for order %s refused: %w", mid, msgMatch.Rate, msgMatch.ServerTime, t.ID(), err)
+}
+
 func (t *trackedTrade) makeMetaMatch(msgMatch *msgjson.Match) *db.MetaMatch {
 	// Contract txn asset: buy means quote, sell means base. NOTE: msgjson.Match
 	// could instead have just FeeRateSwap for the recipient, but the other fee
