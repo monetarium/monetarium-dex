@@ -9021,7 +9021,7 @@ func TestConfirmRedemption(t *testing.T) {
 			matchStatus:          order.MakerRedeemed,
 			matchSide:            order.Maker,
 			confirmRedemptionErr: asset.ErrSwapRefunded,
-			expectedStatus:       order.MatchConfirmed,
+			expectedStatus:       order.TakerSwapCast, // our swap is refunded later
 			expectedNotifications: []*note{
 				{
 					severity: db.ErrorLevel,

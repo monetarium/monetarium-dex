@@ -102,6 +102,12 @@ type matchTracker struct {
 	// and says that our contract is unspent. The refund may be made again then.
 	refundLost bool
 
+	// spentSince is since when our wallet, on every attempt to refund our swap as
+	// the maker, has said that it is spent. Guarded by the trade's tickLock.
+	spentSince time.Time
+	// spentNoted is true once the user was told so.
+	spentNoted bool
+
 	// refusalNoted is true once the user was told that a contract of the
 	// counterparty did not pass the audit.
 	refusalNoted bool
@@ -2090,7 +2096,14 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 		if match.awaitingRefundRate {
 			return nil // refundAtServerRate refunds it
 		}
-		if t.isRefundable(ctx, match) { // does not matter if revoked
+		refundable := t.isRefundable(ctx, match) // does not matter if revoked
+		if !refundable || t.wallets.fromWallet.checkPeersAndSyncStatus() != nil {
+			match.spentSince = time.Time{} // the wallet cannot tell
+		}
+		if refundable {
+			if delayed, _ := match.exceptions(); delayed && !match.spentSince.IsZero() {
+				return nil // spent, look again later
+			}
 			c.log.Debugf("Refundable match %s for order %v (%v)", match, t.ID(), side)
 			refunds = append(refunds, match)
 			return nil
@@ -3215,7 +3228,11 @@ func (c *Core) confirmRedemption(t *trackedTrade, match *matchTracker) (bool, er
 		subject, details := t.formatDetails(TopicSwapRefunded, match.token(), makeOrderToken(t.token()))
 		note := newMatchNote(TopicSwapRefunded, subject, details, db.ErrorLevel, t, match)
 		t.notify(note)
-		match.Status = order.MatchConfirmed
+		if match.Side == order.Maker {
+			t.dropBeatenRedemption(match)
+		} else {
+			match.Status = order.MatchConfirmed // the maker has redeemed our swap
+		}
 		err := t.db.UpdateMatch(&match.MetaMatch)
 		if err != nil {
 			t.dc.log.Errorf("Failed to update match in db %v", err)
@@ -3303,6 +3320,31 @@ func (c *Core) confirmRedemption(t *trackedTrade, match *matchTracker) (bool, er
 		t.notify(note)
 	}
 	return redemptionConfirmed, nil
+}
+
+// dropBeatenRedemption takes the maker's match back to where our own swap can be
+// refunded, as the taker's refund has beaten our redemption. The match is revoked
+// so that it is not redeemed again. The caller stores it.
+//
+// This method modifies match fields and MUST be called with the trackedTrade
+// mutex lock held for writes.
+func (t *trackedTrade) dropBeatenRedemption(match *matchTracker) {
+	proof := &match.MetaData.Proof
+	t.dc.log.Warnf("The taker's refund has beaten our redemption %s of match %s. Our swap will be refunded after its lock time.",
+		coinIDString(t.wallets.toWallet.AssetID, proof.MakerRedeem), match)
+	proof.MakerRedeem = nil
+	proof.SelfRevoked = true
+	match.Status = order.TakerSwapCast
+	match.redemptionConfs = 0
+	// The redemption has unlocked these. Our refund unlocks them again, and after
+	// a restart they are locked for a match with this status.
+	if t.isMarketBuy() {
+		t.lockRedemptionFraction(1, uint64(len(t.matches)))
+		t.lockRefundFraction(1, uint64(len(t.matches)))
+	} else {
+		t.lockRedemptionFraction(match.Quantity, t.Trade().Quantity)
+		t.lockRefundFraction(match.Quantity, t.Trade().Quantity)
+	}
 }
 
 // findMakersRedemption starts a goroutine to search for the redemption of
@@ -3585,6 +3627,9 @@ func (c *Core) sendRefunds(t *trackedTrade, refunds []*matchTracker, feeRate uin
 		t.notify(newOrderNote(TopicRefundFailure, subject, details, db.ErrorLevel, corder))
 		return err
 	}
+	if refunded == 0 {
+		return nil // our swaps are spent
+	}
 	subject, details := c.formatDetails(TopicMatchesRefunded,
 		ui.ConventionalString(refunded), ui.Conventional.Unit, makeOrderToken(t.token()))
 	t.notify(newOrderNote(TopicMatchesRefunded, subject, details, db.WarningLevel, corder))
@@ -3601,6 +3646,16 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 	refundWallet := t.wallets.fromWallet // refunding to our wallet
 	symbol, assetID := refundWallet.Symbol, refundWallet.AssetID
 	var refundedQty uint64
+
+	unlockReserves := func(match *matchTracker) {
+		if t.isMarketBuy() {
+			t.unlockRedemptionFraction(1, uint64(len(t.matches)))
+			t.unlockRefundFraction(1, uint64(len(t.matches)))
+		} else {
+			t.unlockRedemptionFraction(match.Quantity, t.Trade().Quantity)
+			t.unlockRefundFraction(match.Quantity, t.Trade().Quantity)
+		}
+	}
 
 	for _, match := range matches {
 		again := match.refundLost && match.MetaData.Proof.RefundUnconfirmed
@@ -3649,7 +3704,18 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 				c.log.Debugf("Failed to refund %s contract %s, already redeemed. Beginning find redemption.",
 					symbol, swapCoinString)
 				t.findMakersRedemption(c.ctx, match)
+			} else if errors.Is(err, asset.CoinNotFoundError) && t.makerSwapSpent(c.ctx, match, swapCoinID) {
+				if time.Since(match.spentSince) > refundWatchTime {
+					c.log.Errorf("Swap %s of match %s stays spent, and not by a refund on record. Giving up.", swapCoinString, match)
+					unlockReserves(match)
+					match.Status = order.MatchConfirmed
+					match.MetaData.Proof.SelfRevoked = true
+					if err := t.db.UpdateMatch(&match.MetaMatch); err != nil {
+						errs.add("error storing match info in database: %v", err)
+					}
+				}
 			} else {
+				match.spentSince = time.Time{}
 				match.delayTicks(time.Minute * 5)
 				errs.add("error sending refund tx for match %s, swap coin %s: %v",
 					match, swapCoinString, err)
@@ -3665,12 +3731,8 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 
 		if again {
 			match.refundLost = false // the reserves were unlocked the first time
-		} else if t.isMarketBuy() {
-			t.unlockRedemptionFraction(1, uint64(len(t.matches)))
-			t.unlockRefundFraction(1, uint64(len(t.matches)))
 		} else {
-			t.unlockRedemptionFraction(match.Quantity, t.Trade().Quantity)
-			t.unlockRefundFraction(match.Quantity, t.Trade().Quantity)
+			unlockReserves(match)
 		}
 
 		if t.Trade().Sell {
@@ -3680,8 +3742,8 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 		}
 		match.MetaData.Proof.RefundCoin = []byte(refundCoin)
 		// The maker's redemption may still get on chain instead of a taker's
-		// refund. Nobody can redeem a maker's contract without the secret, which
-		// is only shown by redeeming.
+		// refund. A maker's refund can only lose to a taker who has the secret from
+		// a beaten redemption of ours, and then nothing is left to redeem.
 		match.MetaData.Proof.RefundUnconfirmed = match.Side == order.Taker
 		match.MetaData.Proof.SelfRevoked = true // Set match as revoked.
 		err = t.db.UpdateMatch(&match.MetaMatch)
@@ -3692,6 +3754,36 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 	t.maybeReturnCoins() // the trade is not retired while a refund is watched
 
 	return refundedQty, errs.ifAny()
+}
+
+// makerSwapSpent is true if we are the maker and our wallet says that our swap is
+// spent, though we have no refund of it on record. It tells the user once and
+// delays the next attempt to refund it.
+//
+// This method modifies match fields and MUST be called with the trackedTrade
+// mutex lock held for writes, and with tickLock.
+func (t *trackedTrade) makerSwapSpent(ctx context.Context, match *matchTracker, swapCoinID dex.Bytes) bool {
+	if match.Side != order.Maker {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	wallet := t.wallets.fromWallet
+	_, spent, err := wallet.swapConfirmations(ctx, swapCoinID, match.MetaData.Proof.ContractData, match.MetaData.Stamp)
+	if err != nil || !spent {
+		return false // an SPV wallet may only have failed to find it
+	}
+	match.delayTicks(time.Minute * 5)
+	if match.spentSince.IsZero() {
+		match.spentSince = time.Now()
+	}
+	if !match.spentNoted {
+		match.spentNoted = true
+		ticker := strings.ToUpper(wallet.Symbol)
+		subject, details := t.formatDetails(TopicSwapSpent, ticker, makeOrderToken(t.token()), ticker)
+		t.notify(newOrderNote(TopicSwapSpent, subject, details, db.ErrorLevel, t.coreOrderInternal()))
+	}
+	return true
 }
 
 // processAuditMsg processes the audit request from the server. A non-nil error

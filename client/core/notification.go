@@ -401,6 +401,7 @@ const (
 	TopicMatchRefused         Topic = "MatchRefused"
 	TopicAuditRefused         Topic = "AuditRefused"
 	TopicRefundNotConfirmed   Topic = "RefundNotConfirmed"
+	TopicSwapSpent            Topic = "SwapSpent"
 	TopicFailedCancel         Topic = "FailedCancel"
 	TopicOrderLoaded          Topic = "OrderLoaded"
 	TopicOrderRetired         Topic = "OrderRetired"
