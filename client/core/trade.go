@@ -1470,7 +1470,14 @@ func (t *trackedTrade) isSwappable(ctx context.Context, match *matchTracker) (re
 
 	switch match.Status {
 	case order.NewlyMatched:
-		return match.Side == order.Maker && len(match.MetaData.Proof.ContractData) == 0, false
+		if match.Side != order.Maker || len(match.MetaData.Proof.ContractData) != 0 {
+			return false, false
+		}
+		if lockTime := match.matchTime().Add(t.lockTimeMaker); time.Until(lockTime) < 0 {
+			t.dc.log.Errorf("Our contract would expire in the past (%v). REVOKING!", lockTime)
+			return false, true // REVOKE!
+		}
+		return true, false
 	case order.MakerSwapCast:
 		// Get the confirmation count on the maker's coin.
 		if match.Side == order.Taker {

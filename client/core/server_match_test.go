@@ -340,6 +340,29 @@ func TestRefuseExcessCancelMatch(t *testing.T) {
 	}
 }
 
+// TestExpiredMakerSwap checks that a maker sends no swap that has expired
+// already, as when the server dates a match far back.
+func TestExpiredMakerSwap(t *testing.T) {
+	for _, tt := range []struct {
+		left  time.Duration
+		swaps int
+	}{{time.Hour, 1}, {-time.Minute, 0}} {
+		a := newTAudit(t, order.Maker, order.NewlyMatched)
+		stamp := uint64(time.Now().Add(tt.left - a.tracker.lockTimeMaker).UnixMilli())
+		a.match.MetaData.Proof.Auth.MatchStamp, a.match.MetaData.Stamp = stamp, stamp
+		a.allowSwap()
+		if _, err := a.rig.core.tick(a.tracker); err != nil {
+			t.Errorf("tick error: %v", err)
+		}
+		if a.from.swapCounter != tt.swaps {
+			t.Errorf("%d swaps with %v left, want %d", a.from.swapCounter, tt.left, tt.swaps)
+		}
+		if revoked := a.match.MetaData.Proof.SelfRevoked; revoked != (tt.swaps == 0) {
+			t.Errorf("revoked with %v left: %t", tt.left, revoked)
+		}
+	}
+}
+
 // tAckCounter counts the messages sent that are no requests.
 type tAckCounter struct {
 	*TWebsocket
