@@ -2106,7 +2106,9 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 		}
 
 		if shouldConfirmRedemption(match) {
-			redemptionConfirms = append(redemptionConfirms, match)
+			if delayed, _ := match.exceptions(); !delayed {
+				redemptionConfirms = append(redemptionConfirms, match)
+			}
 			return nil
 		}
 
@@ -3251,7 +3253,11 @@ func (c *Core) confirmRedemption(t *trackedTrade, match *matchTracker) (bool, er
 		}
 		return false, nil
 	default:
-		match.delayTicks(time.Minute * 15)
+		// Without counterSwap nothing was sent: once it is audited, a lost redeem
+		// has to go out at once.
+		if match.counterSwap != nil {
+			match.delayTicks(time.Minute * 15)
+		}
 		return false, fmt.Errorf("error confirming redemption for coin %v. already tried %d times, will retry later: %v",
 			redeemCoinID, match.confirmRedemptionNumTries, err)
 	}
