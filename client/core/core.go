@@ -1515,6 +1515,9 @@ type Core struct {
 
 	bondOptsMtx sync.Mutex // UpdateBondOptions calls apply in order
 
+	stopMtx  sync.Mutex
+	stopping bool // set before Run waits for wg, see holdStop
+
 	loginMtx  sync.Mutex
 	loggedIn  bool
 	bondXPriv *hdkeychain.ExtendedKey // derived from creds.EncSeed on login
@@ -1804,6 +1807,12 @@ fetchers:
 		}
 	}()
 
+	// Refuse new holds before the wait, so that none is added during it.
+	<-ctx.Done()
+	c.stopMtx.Lock()
+	c.stopping = true
+	c.stopMtx.Unlock()
+
 	c.wg.Wait() // block here until all goroutines except DB complete
 
 	if err := c.db.SavePokes(c.pokes()); err != nil {
@@ -1866,6 +1875,20 @@ fetchers:
 	}
 
 	c.log.Infof("Bison Wallet core off")
+}
+
+// holdStop keeps Run from stopping the DB and the wallets until release is
+// called. It is for a call that sends an order or a transaction and stores its
+// record, and so must finish both. Once Run has begun to stop, holdStop returns
+// an error, and the caller must neither send nor store.
+func (c *Core) holdStop() (release func(), err error) {
+	c.stopMtx.Lock()
+	defer c.stopMtx.Unlock()
+	if c.stopping {
+		return nil, errors.New("core is stopping")
+	}
+	c.wg.Add(1)
+	return c.wg.Done, nil
 }
 
 // Ready returns a channel that is closed when Run completes its initialization
@@ -5862,7 +5885,12 @@ type MultiTradeResult struct {
 func (c *Core) MultiTrade(pw []byte, form *MultiTradeForm) []*MultiTradeResult {
 	results := make([]*MultiTradeResult, 0, len(form.Placements))
 
-	reqs, err := c.prepareMultiTradeRequests(pw, form)
+	var reqs []*tradeRequest
+	wallets, assetConfigs, dc, mktConf, release, err := c.prepareForTradeRequestPrep(pw, form.Base, form.Quote, form.Host, form.Sell)
+	if err == nil {
+		defer release()
+		reqs, err = c.prepareMultiTradeRequests(wallets, assetConfigs, dc, mktConf, form)
+	}
 	if err != nil {
 		for range form.Placements {
 			results = append(results, &MultiTradeResult{Error: err})
@@ -5917,7 +5945,13 @@ func (c *Core) WalletTransaction(assetID uint32, txID string) (*asset.WalletTran
 
 // Trade is used to place a market or limit order.
 func (c *Core) Trade(pw []byte, form *TradeForm) (*Order, error) {
-	req, err := c.prepareTradeRequest(pw, form)
+	wallets, assetConfigs, dc, mktConf, release, err := c.prepareForTradeRequestPrep(pw, form.Base, form.Quote, form.Host, form.Sell)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	req, err := c.prepareTradeRequest(wallets, assetConfigs, dc, mktConf, form)
 	if err != nil {
 		return nil, err
 	}
@@ -5934,7 +5968,13 @@ func (c *Core) Trade(pw []byte, form *TradeForm) (*Order, error) {
 // server validation. This helps handle some issues related to UI/UX where
 // server response might take a fairly long time (15 - 20s).
 func (c *Core) TradeAsync(pw []byte, form *TradeForm) (*InFlightOrder, error) {
-	req, err := c.prepareTradeRequest(pw, form)
+	wallets, assetConfigs, dc, mktConf, release, err := c.prepareForTradeRequestPrep(pw, form.Base, form.Quote, form.Host, form.Sell)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	req, err := c.prepareTradeRequest(wallets, assetConfigs, dc, mktConf, form)
 	if err != nil {
 		return nil, err
 	}
@@ -5997,9 +6037,13 @@ type tradeRequest struct {
 	commitSig    chan struct{}
 }
 
-func (c *Core) prepareForTradeRequestPrep(pw []byte, base, quote uint32, host string, sell bool) (wallets *walletSet, assetConfig *assetSet, dc *dexConnection, mktConf *msgjson.Market, err error) {
-	fail := func(err error) (*walletSet, *assetSet, *dexConnection, *msgjson.Market, error) {
-		return nil, nil, nil, nil, err
+// prepareForTradeRequestPrep checks that an order can be placed and connects its
+// wallets. The returned release ends a hold of the stop, see holdStop, which
+// the caller keeps until the order is stored or its coins are returned. The hold
+// starts after the wallets are connected, as a stop does not end a connect.
+func (c *Core) prepareForTradeRequestPrep(pw []byte, base, quote uint32, host string, sell bool) (wallets *walletSet, assetConfig *assetSet, dc *dexConnection, mktConf *msgjson.Market, release func(), err error) {
+	fail := func(err error) (*walletSet, *assetSet, *dexConnection, *msgjson.Market, func(), error) {
+		return nil, nil, nil, nil, nil, err
 	}
 
 	// Check the user password. A Trade can be attempted with an empty password,
@@ -6075,7 +6119,12 @@ func (c *Core) prepareForTradeRequestPrep(pw []byte, base, quote uint32, host st
 		return fail(err)
 	}
 
-	return wallets, assetConfigs, dc, mktConf, nil
+	release, err = c.holdStop()
+	if err != nil {
+		return fail(err)
+	}
+
+	return wallets, assetConfigs, dc, mktConf, release, nil
 }
 
 func (c *Core) createTradeRequest(wallets *walletSet, coins asset.Coins, redeemScripts []dex.Bytes, dc *dexConnection, redeemAddr string,
@@ -6254,12 +6303,7 @@ func (c *Core) createTradeRequest(wallets *walletSet, coins asset.Coins, redeemS
 }
 
 // prepareTradeRequest prepares a trade request.
-func (c *Core) prepareTradeRequest(pw []byte, form *TradeForm) (*tradeRequest, error) {
-	wallets, assetConfigs, dc, mktConf, err := c.prepareForTradeRequestPrep(pw, form.Base, form.Quote, form.Host, form.Sell)
-	if err != nil {
-		return nil, err
-	}
-
+func (c *Core) prepareTradeRequest(wallets *walletSet, assetConfigs *assetSet, dc *dexConnection, mktConf *msgjson.Market, form *TradeForm) (*tradeRequest, error) {
 	fromWallet, toWallet := wallets.fromWallet, wallets.toWallet
 	mktID := marketName(form.Base, form.Quote)
 
@@ -6379,11 +6423,7 @@ func (c *Core) prepareTradeRequest(pw []byte, form *TradeForm) (*tradeRequest, e
 	return tradeRequest, nil
 }
 
-func (c *Core) prepareMultiTradeRequests(pw []byte, form *MultiTradeForm) ([]*tradeRequest, error) {
-	wallets, assetConfigs, dc, mktConf, err := c.prepareForTradeRequestPrep(pw, form.Base, form.Quote, form.Host, form.Sell)
-	if err != nil {
-		return nil, err
-	}
+func (c *Core) prepareMultiTradeRequests(wallets *walletSet, assetConfigs *assetSet, dc *dexConnection, mktConf *msgjson.Market, form *MultiTradeForm) ([]*tradeRequest, error) {
 	fromWallet, toWallet := wallets.fromWallet, wallets.toWallet
 
 	for _, trade := range form.Placements {
@@ -10367,6 +10407,13 @@ func (c *Core) AccelerateOrder(pw []byte, oidB dex.Bytes, newFeeRate uint64) (st
 	if !tracker.wallets.fromWallet.traits.IsAccelerator() {
 		return "", fmt.Errorf("the %s wallet is not an accelerator", tracker.wallets.fromWallet.Symbol)
 	}
+
+	// The transaction is sent first and the order's new change coin stored after.
+	release, err := c.holdStop()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 
 	tracker.mtx.Lock()
 	defer tracker.mtx.Unlock()
