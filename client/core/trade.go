@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1062,20 +1063,51 @@ func (t *trackedTrade) metaOrder() *db.MetaOrder {
 // may be locked at most. It leaves room for a clock that is slow.
 const maxMatchTimeAhead = time.Hour
 
-// checkNewMatch refuses a match that is not tracked yet if its rate is worse than
-// the order's limit or its time is too far ahead, and tells the user. A tracked
-// match is not refused, since our clock may have changed after it was taken.
-func (t *trackedTrade) checkNewMatch(msgMatch *msgjson.Match) error {
+// checkNewMatch refuses a match that is not tracked yet if it is for more than what
+// is left of the order, its rate is worse than the order's limit or its time is too
+// far ahead, and tells the user. The accepted matches are the order's others from
+// the same message. A tracked match is not refused, since our clock may have
+// changed after it was taken.
+func (t *trackedTrade) checkNewMatch(msgMatch *msgjson.Match, accepted []*msgjson.Match) error {
 	t.mtx.RLock()
 	defer t.mtx.RUnlock()
 	var mid order.MatchID
 	copy(mid[:], msgMatch.MatchID)
-	if t.matches[mid] != nil || (t.cancel != nil && msgMatch.Address == "") {
+	if t.matches[mid] != nil {
 		return nil
 	}
 
+	// The server never takes a match off the filled amount, so revoked and
+	// refunded ones count too.
+	left := t.Trade().Quantity
+	fits := func(rate, qty uint64) bool {
+		if t.isMarketBuy() { // the order's quantity is in the quote asset
+			hi, lo := bits.Mul64(rate, qty)
+			if hi >= calc.RateEncodingFactor {
+				return false // more than 64 bits
+			}
+			qty, _ = bits.Div64(hi, lo, calc.RateEncodingFactor)
+		}
+		if qty > left {
+			return false
+		}
+		left -= qty
+		return true
+	}
+	tooMuch := false
+	for _, match := range t.matches {
+		tooMuch = !fits(match.Rate, match.Quantity) || tooMuch
+	}
+	for _, m := range accepted {
+		copy(mid[:], m.MatchID)
+		tooMuch = t.matches[mid] == nil && !fits(m.Rate, m.Quantity) || tooMuch
+	}
+	tooMuch = !fits(msgMatch.Rate, msgMatch.Quantity) || tooMuch
+
+	// A cancel match has neither a rate to compare nor a lock time.
+	isCancel := t.cancel != nil && msgMatch.Address == ""
 	worseRate := false
-	if lo, is := t.Order.(*order.LimitOrder); is {
+	if lo, is := t.Order.(*order.LimitOrder); is && !isCancel {
 		if lo.Sell {
 			// Compare the values too: an absurdly high rate overflows to a small
 			// value, which is all that the audit then asks for.
@@ -1087,16 +1119,19 @@ func (t *trackedTrade) checkNewMatch(msgMatch *msgjson.Match) error {
 	}
 	var err error
 	switch {
+	case tooMuch:
+		err = errors.New("it is for more than what is left of the order")
 	case worseRate:
 		err = errors.New("its rate is worse than the limit of the order")
-	case msgMatch.ServerTime > uint64(time.Now().Add(maxMatchTimeAhead).UnixMilli()):
+	case !isCancel && msgMatch.ServerTime > uint64(time.Now().Add(maxMatchTimeAhead).UnixMilli()):
 		err = errors.New("it is dated more than an hour ahead of this computer's clock. If the clock is wrong, correct it and restart")
 	default:
 		return nil
 	}
 	subject, details := t.formatDetails(TopicMatchRefused, makeOrderToken(t.token()), t.dc.acct.host, err)
 	t.notify(newOrderNote(TopicMatchRefused, subject, details, db.ErrorLevel, t.coreOrderInternal()))
-	return fmt.Errorf("match %v (rate %d, time %d) for order %s refused: %w", mid, msgMatch.Rate, msgMatch.ServerTime, t.ID(), err)
+	return fmt.Errorf("match %v (quantity %d, rate %d, time %d) for order %s refused: %w",
+		msgMatch.MatchID, msgMatch.Quantity, msgMatch.Rate, msgMatch.ServerTime, t.ID(), err)
 }
 
 func (t *trackedTrade) makeMetaMatch(msgMatch *msgjson.Match) *db.MetaMatch {

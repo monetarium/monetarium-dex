@@ -170,12 +170,13 @@ func TestRefuseMatch(t *testing.T) {
 func TestRefuseOverflowingMatch(t *testing.T) {
 	a := newTAudit(t, order.Maker, order.MakerSwapCast)
 	const qty = 100e8
+	a.tracker.Trade().Quantity = 2 * qty
 	const rate = math.MaxUint64/100 + 1 // 100 coins at this rate are 2^64 and a bit
 	if value := calc.BaseToQuote(rate, qty); value > 100 {
 		t.Fatalf("value %d does not overflow", value)
 	}
 	mid := ordertest.RandomMatchID()
-	if err := a.tracker.checkNewMatch(&msgjson.Match{MatchID: mid[:], Quantity: qty, Rate: rate}); err == nil {
+	if err := a.tracker.checkNewMatch(&msgjson.Match{MatchID: mid[:], Quantity: qty, Rate: rate}, nil); err == nil {
 		t.Error("the match is not refused")
 	}
 }
@@ -235,6 +236,106 @@ func TestRefuseOneOfTwoMatches(t *testing.T) {
 					t.Errorf("%d messages sent to the server", acks.n)
 				}
 			})
+		}
+	}
+}
+
+// TestRefuseExcessMatch checks that the matches of an order never exceed its
+// quantity together, as the server counts them, and that all of it can be matched.
+func TestRefuseExcessMatch(t *testing.T) {
+	const lot, buyRate = uint64(1e7), uint64(12345678) // a value that is rounded down
+	limitRate := dcrBtcRateStep * 10
+	lotValue := calc.BaseToQuote(buyRate, lot)
+	type m struct{ qty, rate uint64 }
+	for _, tt := range []struct {
+		name      string
+		marketBuy bool   // the quantity is in the quote asset
+		qty       uint64 // one lot of it is matched already
+		msgs      [][]m
+		refused   bool // the last message
+	}{
+		{"the last lot", false, 2 * lot, [][]m{{{lot, limitRate}}}, false},
+		{"the rest in one match", false, 3 * lot, [][]m{{{2 * lot, limitRate}}}, false},
+		{"the rest in one message", false, 3 * lot, [][]m{{{lot, limitRate}, {lot, limitRate}}}, false},
+		{"the rest in two messages", false, 3 * lot, [][]m{{{lot, limitRate}}, {{lot, limitRate}}}, false},
+		{"a lot too much", false, 3 * lot, [][]m{{{3 * lot, limitRate}}}, true},
+		{"a lot too much in one message", false, 3 * lot, [][]m{{{lot, limitRate}, {2 * lot, limitRate}}}, true},
+		{"a lot too much in two messages", false, 3 * lot, [][]m{{{2 * lot, limitRate}}, {{lot, limitRate}}}, true},
+		{"a sum that overflows", false, 3 * lot, [][]m{{{math.MaxUint64 - 100*lot + 1, limitRate}, {100 * lot, limitRate}}}, true},
+		{"market buy, the last lot", true, 2 * lotValue, [][]m{{{lot, buyRate}}}, false},
+		{"market buy, two in one message", true, 3 * lotValue, [][]m{{{lot, buyRate}, {lot, buyRate}}}, false},
+		{"market buy, an atom too much", true, 3*lotValue - 1, [][]m{{{lot, buyRate}, {lot, buyRate}}}, true},
+		{"market buy, a value that overflows", true, 3 * lotValue, [][]m{{{lot, math.MaxUint64}}}, true},
+	} {
+		for _, onConnect := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/on connect=%t", tt.name, onConnect), func(t *testing.T) {
+				// The match that the order has is revoked and refunded: it counts.
+				a := newTAudit(t, order.Maker, order.MakerSwapCast)
+				a.match.MetaData.Proof.ServerRevoked = true
+				a.match.MetaData.Proof.RefundCoin = encode.RandomBytes(36)
+				lo := a.tracker.Order.(*order.LimitOrder)
+				lo.Quantity = tt.qty
+				if tt.marketBuy {
+					lo.Sell = false
+					a.match.Rate = buyRate
+					lo.OrderType = order.MarketOrderType
+					a.tracker.Order = &order.MarketOrder{P: lo.P, T: *lo.T.Copy()}
+				}
+				oid := a.tracker.ID()
+				a.rig.dc.trades = map[order.OrderID]*trackedTrade{oid: a.tracker}
+				var err error
+				var last []*msgjson.Match
+				for i, ms := range tt.msgs {
+					if err != nil {
+						t.Fatalf("message %d refused: %v", i-1, err)
+					}
+					last = nil
+					for _, m := range ms {
+						mid := ordertest.RandomMatchID()
+						msgMatch := &msgjson.Match{OrderID: oid[:], MatchID: mid[:], Quantity: m.qty, Rate: m.rate,
+							Address: ordertest.RandomAddress(), Side: uint8(order.Taker), ServerTime: uint64(time.Now().UnixMilli())}
+						sign(tDexPriv, msgMatch)
+						last = append(last, msgMatch)
+					}
+					err = takeMatches(a, onConnect, last...)
+				}
+				if refused := err != nil; refused != tt.refused {
+					t.Fatalf("error %v, want one: %t", err, tt.refused)
+				}
+				if tt.refused {
+					return
+				}
+				taken := len(a.tracker.matches)
+				for _, match := range a.tracker.matches {
+					if match != a.match && match.MetaData.Proof.IsRevoked() {
+						t.Error("a match is revoked")
+					}
+				}
+				if err := takeMatches(a, onConnect, last...); err != nil {
+					t.Errorf("the message is refused when it is repeated: %v", err)
+				}
+				if len(a.tracker.matches) != taken {
+					t.Error("a match is taken twice")
+				}
+			})
+		}
+	}
+}
+
+// TestRefuseExcessCancelMatch checks the quantity of a cancel match, which is
+// what is left of the order.
+func TestRefuseExcessCancelMatch(t *testing.T) {
+	for _, tt := range []struct {
+		qty     uint64
+		refused bool
+	}{{2 * dcrBtcLotSize, false}, {3 * dcrBtcLotSize, true}, {math.MaxUint64, true}} {
+		a := newTAudit(t, order.Maker, order.MakerSwapCast) // one lot of three
+		a.tracker.cancel = &trackedCancel{}
+		oid, mid := a.tracker.ID(), ordertest.RandomMatchID()
+		m := &msgjson.Match{OrderID: oid[:], MatchID: mid[:], Quantity: tt.qty}
+		matches, _, err := a.rig.dc.parseMatches([]*msgjson.Match{m}, false)
+		if refused := err != nil; refused != tt.refused || refused == (matches[oid] != nil) {
+			t.Errorf("quantity %d: error %v, want one: %t", tt.qty, err, tt.refused)
 		}
 	}
 }

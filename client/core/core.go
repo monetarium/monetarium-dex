@@ -844,7 +844,11 @@ func (dc *dexConnection) parseMatches(msgMatches []*msgjson.Match, checkSigs boo
 			}
 		}
 		if !isCancel {
-			if err := tracker.checkNewMatch(msgMatch); err != nil {
+			var accepted []*msgjson.Match
+			if m := matches[tracker.ID()]; m != nil {
+				accepted = m.msgMatches
+			}
+			if err := tracker.checkNewMatch(msgMatch, accepted); err != nil {
 				errs = append(errs, err.Error())
 				continue
 			}
