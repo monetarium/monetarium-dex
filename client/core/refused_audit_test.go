@@ -184,6 +184,45 @@ func TestFailedAuditNotRefused(t *testing.T) {
 	}
 }
 
+// TestInvalidContractAfterRestart checks that after a restart the search for the
+// counterparty's contract ends at once if the data on record is invalid, that the
+// user is told, and that our swap is still refunded.
+func TestInvalidContractAfterRestart(t *testing.T) {
+	for _, side := range []order.MatchSide{order.Taker, order.Maker} {
+		a := newTAudit(t, side, order.TakerSwapCast)
+		a.store(t)
+		w := &tLateAuditWallet{TXCWallet: a.to, err: asset.ErrInvalidTxData}
+		w.left.Store(1 << 30)
+		a.tracker.wallets.toWallet.Wallet = w
+		a.tracker = a.restart(t)
+		a.match = a.tracker.matches[a.match.MatchID]
+		a.match.counterSwap, a.tracker.readyToTick = nil, false
+		notes := a.rig.core.NotificationFeed()
+		defer notes.ReturnFeed()
+		running := auditsRunning()
+		if !a.rig.core.resumeTrade(a.tracker, a.rig.crypter, make(map[uint32]bool), make(assetMap)) {
+			t.Fatal("not resumed")
+		}
+		waitForAudits(t, running)
+		if tries := 1<<30 - w.left.Load(); tries != 2 { // one before the search
+			t.Errorf("%v: %d tries, want 2", side, tries)
+		}
+		var told int
+		for len(notes.C) > 0 {
+			if (<-notes.C).Topic() == TopicMatchRecoveryError {
+				told++
+			}
+		}
+		if told != 1 {
+			t.Errorf("%v: told %d times, want once", side, told)
+		}
+		a.from.contractExpired, a.from.refundCoin = true, encode.RandomBytes(36)
+		if !a.tickUntil(t, func() bool { return len(a.match.MetaData.Proof.RefundCoin) != 0 }) {
+			t.Errorf("%v: not refunded, %s", side, a.state())
+		}
+	}
+}
+
 // TestRefusedAuditAfterGoodOne checks that a contract which is refused after
 // another one has passed changes nothing and is not reported.
 func TestRefusedAuditAfterGoodOne(t *testing.T) {

@@ -3711,7 +3711,7 @@ func (t *trackedTrade) processAuditMsg(msgID uint64, audit *msgjson.Audit) error
 	// contract and coin (amount) are successfully validated, the matchTracker
 	// data are updated.
 	go func() {
-		// Search until it's known to be revoked.
+		// Search until it's found, or searchAuditInfo gives up.
 		err := t.auditContract(match, audit.CoinID, audit.Contract, audit.TxData)
 		if err != nil {
 			contractID := coinIDString(t.wallets.toWallet.AssetID, audit.CoinID)
@@ -3751,8 +3751,10 @@ func (t *trackedTrade) processAuditMsg(msgID uint64, audit *msgjson.Audit) error
 
 // searchAuditInfo tries to obtain the asset.AuditInfo from the ExchangeWallet.
 // Handle network latency or other transient node errors. The coin waiter will
-// run once every recheckInterval until successful or until the match is
-// revoked. The client is asked by the server to audit a contract transaction,
+// run once every recheckInterval until successful or until the match is revoked
+// or confirmed. It gives up at once if the contract's transaction data is invalid,
+// and after two minutes of other errors than a coin not found, unless we may still
+// have to redeem the contract. The client is asked by the server to audit a contract transaction,
 // and they have until broadcast timeout to do it before they get penalized and
 // the match revoked. Thus, there is no reason to give up on the request sooner
 // since the server will not ask again and the client will not solicit the
