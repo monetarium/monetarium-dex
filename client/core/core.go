@@ -7898,7 +7898,7 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 								match, match.Status, len(match.MetaData.Proof.RefundCoin) > 0,
 								match.MetaData.Proof.IsRevoked(), err)
 							if !tracker.matchIsActive(match) {
-								return // our refund was confirmed meanwhile
+								return // nothing left to do for it
 							}
 							subject, detail := c.formatDetails(TopicMatchRecoveryError,
 								unbip(toAssetID), contractStr, tracker.token(), err)

@@ -353,14 +353,15 @@ func TestAuditAfterRestart(t *testing.T) {
 			a.tracker = a.restart(t)
 			a.match = a.tracker.matches[a.match.MatchID]
 			a.match.counterSwap, a.tracker.readyToTick = nil, false
+			if tt.confirmed {
+				a.from.setConfs(a.from.refundCoin, 1, nil)
+			}
 			notes := a.rig.core.NotificationFeed()
 			defer notes.ReturnFeed()
 			if !a.rig.core.resumeTrade(a.tracker, a.rig.crypter, make(map[uint32]bool), make(assetMap)) {
 				t.Fatal("not resumed")
 			}
 			if tt.confirmed {
-				a.from.setConfs(a.from.refundCoin, 1, nil)
-				a.tickUntil(t, func() bool { return !a.tracker.isActive() })
 				if !a.tickUntil(t, func() bool { return strings.HasPrefix(a.match.swapErr.Error(), "audit error") }) {
 					t.Error("still searching")
 				}
@@ -386,8 +387,38 @@ func TestAuditAfterRestart(t *testing.T) {
 	}
 }
 
-// TestAuditOfAuditedMatch checks that an audit message for a match whose contract
-// is audited already does not start a search that goes on for long.
+// TestSearchEndsWithMatch checks that the search for the counterparty's contract
+// ends when the match does, revoked or not.
+func TestSearchEndsWithMatch(t *testing.T) {
+	a := newTAudit(t, order.Taker, order.MatchComplete)
+	a.match.counterSwap = nil
+	a.to.auditErr = asset.CoinNotFoundError
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.tracker.searchAuditInfo(a.match, a.coinID, a.contract, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("the search ended before the match: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	a.tracker.mtx.Lock()
+	a.match.Status = order.MatchConfirmed
+	a.tracker.mtx.Unlock()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Error("still searching")
+		a.tracker.mtx.Lock()
+		a.match.MetaData.Proof.SelfRevoked = true
+		a.tracker.mtx.Unlock()
+		<-done
+	}
+}
+
+// TestAuditOfAuditedMatch checks that an audit message for a revoked match whose
+// contract is audited already does not start a search that goes on for long.
 func TestAuditOfAuditedMatch(t *testing.T) {
 	for _, tt := range []struct {
 		err   error

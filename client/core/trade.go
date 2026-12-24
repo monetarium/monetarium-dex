@@ -3775,10 +3775,10 @@ func (t *trackedTrade) searchAuditInfo(match *matchTracker, coinID []byte, contr
 	const fewTries = 24
 	// With both swaps out, we may have to redeem the contract even if the match is
 	// revoked or our refund was sent. With counterSwap set, it is audited already.
-	state := func() (revoked, mayRedeem bool) {
+	state := func() (ended, mayRedeem bool) {
 		t.mtx.RLock()
 		defer t.mtx.RUnlock()
-		return match.MetaData.Proof.IsRevoked(),
+		return match.MetaData.Proof.IsRevoked() || match.Status == order.MatchConfirmed,
 			match.Status >= order.TakerSwapCast && match.counterSwap == nil && t.matchIsActive(match)
 	}
 	t.latencyQ.Wait(&wait.Waiter{
@@ -3791,11 +3791,11 @@ func (t *trackedTrade) searchAuditInfo(match *matchTracker, coinID []byte, contr
 				errChan <- nil
 				return wait.DontTryAgain
 			}
-			revoked, mayRedeem := state()
+			ended, mayRedeem := state()
 			notFound := errors.Is(err, asset.CoinNotFoundError)
 			switch {
-			case notFound && revoked && !mayRedeem:
-				errChan <- ExpirationErr(fmt.Sprintf("match revoked while waiting to find counterparty contract coin %v (%s). "+
+			case notFound && ended && !mayRedeem:
+				errChan <- ExpirationErr(fmt.Sprintf("match revoked or confirmed while waiting to find counterparty contract coin %v (%s). "+
 					"Check your internet and wallet connections!", contractID, contractSymb))
 				return wait.DontTryAgain
 			case notFound:
@@ -3806,6 +3806,8 @@ func (t *trackedTrade) searchAuditInfo(match *matchTracker, coinID []byte, contr
 			case !mayRedeem:
 				errChan <- err
 				return wait.DontTryAgain
+			default:
+				t.dc.log.Tracef("Still an audit contract %v (%s) error: %v", contractID, contractSymb, err)
 			}
 			if time.Since(tLastWarning) > 30*time.Minute || mayRedeem && tries == fewTries {
 				tLastWarning = time.Now()
