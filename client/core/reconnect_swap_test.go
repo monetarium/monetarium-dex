@@ -4,6 +4,7 @@ package core
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,8 +14,9 @@ import (
 )
 
 // answerConnect has the server answer the next login with an error, or with a
-// list that has the match or not. The trade ticks before the answer gets here.
-func (a *tAudit) answerConnect(t *testing.T, refused, listed bool) {
+// list that has the match or not. The trade ticks before the answer gets here,
+// and what else is to happen before it happens then.
+func (a *tAudit) answerConnect(t *testing.T, refused, listed bool, before ...func()) {
 	var rpcErr *msgjson.Error
 	if refused {
 		rpcErr = msgjson.NewError(1, "test error")
@@ -39,6 +41,9 @@ func (a *tAudit) answerConnect(t *testing.T, refused, listed bool) {
 			a.tick(t)
 			if a.from.swapCounter != swaps {
 				t.Error("swapped before the server's answer")
+			}
+			for _, f := range before {
+				f()
 			}
 			answer(msg, f)
 		}()
@@ -109,6 +114,88 @@ func TestNoSwapBeforeLogin(t *testing.T) {
 					})
 				}
 			}
+		}
+	}
+}
+
+// tLoginFailsConn is a server connection whose first login times out and whose
+// second one meets an internal error of the server.
+type tLoginFailsConn struct {
+	*TWebsocket
+	logins atomic.Int32
+}
+
+func (conn *tLoginFailsConn) RequestWithTimeout(msg *msgjson.Message, f func(*msgjson.Message), timeout time.Duration, expire func()) error {
+	if msg.Route == msgjson.ConnectRoute {
+		switch conn.logins.Add(1) {
+		case 1:
+			expire()
+			return nil
+		case 2:
+			resp, _ := msgjson.NewResponse(msg.ID, nil, msgjson.NewError(msgjson.RPCInternalError, "DB error"))
+			f(resp)
+			return nil
+		}
+	}
+	return conn.TWebsocket.RequestWithTimeout(msg, f, timeout, expire)
+}
+
+// TestSwapAfterFailedLogin checks that a login that times out or meets an
+// internal error of the server is made again while the connection stays up: the
+// server may count us as logged in and wait for the swap, which waits for the
+// answer.
+func TestSwapAfterFailedLogin(t *testing.T) {
+	defer func(d time.Duration) { configRetryDelay = d }(configRetryDelay)
+	configRetryDelay = 10 * time.Millisecond
+	for _, atLogin := range []bool{false, true} {
+		t.Run(fmt.Sprintf("at login=%t", atLogin), func(t *testing.T) {
+			a := newTAudit(t, order.Maker, order.NewlyMatched)
+			a.allowSwap()
+			conn := &tLoginFailsConn{TWebsocket: a.rig.ws}
+			a.rig.dc.WsConn = conn
+			a.rig.core.handleConnectEvent(a.rig.dc, comms.Disconnected)
+			a.rig.queueConfig() // for the second and the third login
+			a.rig.queueConfig()
+			if atLogin {
+				a.answerConnect(t, false, true)
+				a.rig.core.handleConnectEvent(a.rig.dc, comms.Connected)
+				a.rig.core.initializeDEXConnection(a.rig.dc, a.rig.crypter)
+			} else {
+				a.reconnect(t, false, true)
+			}
+			if !a.tickUntil(t, func() bool { return a.from.swapCounter == 1 }) {
+				t.Fatalf("no swap after %d logins: %s", conn.logins.Load(), a.state())
+			}
+		})
+	}
+}
+
+// TestNoSwapAfterOldAnswer checks that the answer to a login does not confirm a
+// match, known or new to us, if the connection was lost before the answer was
+// handled, whether it is up again or not.
+func TestNoSwapAfterOldAnswer(t *testing.T) {
+	for _, known := range []bool{true, false} {
+		for _, upAgain := range []bool{true, false} {
+			t.Run(fmt.Sprintf("known=%t/up again=%t", known, upAgain), func(t *testing.T) {
+				a := newTAudit(t, order.Maker, order.NewlyMatched)
+				a.allowSwap()
+				if !known {
+					delete(a.tracker.matches, a.match.MatchID)
+				}
+				a.rig.core.handleConnectEvent(a.rig.dc, comms.Disconnected)
+				a.rig.queueConfig()
+				a.answerConnect(t, false, true, func() {
+					a.rig.core.handleConnectEvent(a.rig.dc, comms.Disconnected)
+					if upAgain {
+						a.rig.core.handleConnectEvent(a.rig.dc, comms.Connected)
+					}
+				})
+				a.rig.core.handleConnectEvent(a.rig.dc, comms.Connected)
+				a.rig.core.handleReconnect(tDexHost)
+				a.checkSwap(t, "after the old answer", 0, false)
+				a.reconnect(t, false, false)
+				a.checkSwap(t, "not listed", 0, known)
+			})
 		}
 	}
 }

@@ -891,7 +891,7 @@ func (t *trackedTrade) negotiate(msgMatches []*msgjson.Match) error {
 			MetaMatch:       *t.makeMetaMatch(msgMatch),
 			counterConfirms: -1, // initially unknown, log first check
 			lastExpireDur:   365 * 24 * time.Hour,
-			// Lost since the server sent the match: too late for handleConnectEvent.
+			// With the connection down, handleConnectEvent may have run already.
 			checkServerRevoke: t.dc.status() != comms.Connected,
 		}
 		match.Status = order.NewlyMatched // these must be new matches

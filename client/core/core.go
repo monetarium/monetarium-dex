@@ -202,6 +202,9 @@ type dexConnection struct {
 
 	// anomaliesCount tracks client's connection anomalies.
 	anomaliesCount uint32 // atomic
+	// connLosses counts the losses of the connection, so that a login's answer
+	// is not taken for one on a later connection.
+	connLosses     uint32 // atomic
 	lastConnectMtx sync.RWMutex
 	lastConnect    time.Time
 }
@@ -913,8 +916,9 @@ type matchStatusConflict struct {
 // for each serverMatch.
 // Reported matches with missing trackers are already checked by parseMatches,
 // but we also must check for incomplete matches that the server is not
-// reporting.
-func (dc *dexConnection) compareServerMatches(srvMatches map[order.OrderID]*serverMatches) (
+// reporting. The reported matches no longer wait for the server, unless the
+// connection was lost since connLosses was read, before the 'connect' request.
+func (dc *dexConnection) compareServerMatches(srvMatches map[order.OrderID]*serverMatches, connLosses uint32) (
 	exceptions map[order.OrderID]*matchDiscreps, statusConflicts map[order.OrderID]*matchStatusConflict) {
 
 	exceptions = make(map[order.OrderID]*matchDiscreps)
@@ -934,7 +938,9 @@ func (dc *dexConnection) compareServerMatches(srvMatches map[order.OrderID]*serv
 				continue
 			}
 			mt.exceptionMtx.Lock()
-			mt.checkServerRevoke = false
+			if atomic.LoadUint32(&dc.connLosses) == connLosses {
+				mt.checkServerRevoke = false
+			}
 			mt.exceptionMtx.Unlock()
 			if mt.Status != order.MatchStatus(msgMatch.Status) {
 				conflict := statusConflicts[oid]
@@ -5345,8 +5351,10 @@ func (c *Core) initializeDEXConnection(dc *dexConnection, crypter encrypt.Crypte
 	}
 
 	// Authenticate dex connection
+	connected := dc.lastConnectTime()
 	err = c.authDEX(dc)
 	if err != nil {
+		c.retryServerConfig(dc, connected, err)
 		subject, details := c.formatDetails(TopicDexAuthError, dc.acct.host, err)
 		c.notify(newDEXAuthNote(TopicDexAuthError, subject, dc.acct.host, false, details, db.ErrorLevel))
 	}
@@ -6938,6 +6946,8 @@ func (c *Core) authDEX(dc *dexConnection) error {
 	copy(localPendingBonds, dc.acct.pendingBonds)
 	dc.acct.authMtx.RUnlock()
 
+	connLosses := atomic.LoadUint32(&dc.connLosses)
+
 	// Prepare and sign the message for the 'connect' route.
 	acctID := dc.acct.ID()
 	payload := &msgjson.Connect{
@@ -6962,7 +6972,7 @@ func (c *Core) authDEX(dc *dexConnection) error {
 	err = dc.RequestWithTimeout(req, func(msg *msgjson.Message) {
 		errChan <- msg.UnmarshalResult(result)
 	}, DefaultResponseTimeout, func() {
-		errChan <- fmt.Errorf("timed out waiting for '%s' response", msgjson.ConnectRoute)
+		errChan <- fmt.Errorf("timed out waiting for '%s' response (%w)", msgjson.ConnectRoute, errTimeout)
 	})
 	// Check the request error.
 	if err != nil {
@@ -7157,7 +7167,7 @@ func (c *Core) authDEX(dc *dexConnection) error {
 		c.log.Error(err)
 	}
 
-	exceptions, matchConflicts := dc.compareServerMatches(matches)
+	exceptions, matchConflicts := dc.compareServerMatches(matches, connLosses)
 	for oid, matchAnomalies := range exceptions {
 		trade := matchAnomalies.trade
 		missing, extras := matchAnomalies.missing, matchAnomalies.extra
@@ -7189,8 +7199,9 @@ func (c *Core) authDEX(dc *dexConnection) error {
 			c.notify(newOrderNote(TopicMissingMatches, subject, details, db.ErrorLevel, trade.coreOrderInternal()))
 		}
 
-		// Start negotiation for extra matches for this trade.
-		if len(extras) > 0 {
+		// Start negotiation for extra matches for this trade, unless the
+		// connection was lost since the request: the next login lists them.
+		if len(extras) > 0 && atomic.LoadUint32(&dc.connLosses) == connLosses {
 			err := trade.negotiate(extras)
 			if err != nil {
 				c.log.Errorf("Error negotiating one or more previously unknown matches for order %s reported by %s on connect: %v",
@@ -8600,11 +8611,13 @@ func (dc *dexConnection) lastConnectTime() time.Time {
 }
 
 // retryServerConfig runs handleReconnect after configRetryDelay if the config
-// request failed with a timeout and the connection that made it, up since
-// connected, is still the host's and still up: only a new connection would
-// otherwise ask again. A reconnect since asks for itself.
+// request or the login failed with a timeout or an internal error of the server,
+// and the connection that made it, up since connected, is still the host's and
+// still up: only a new connection would otherwise ask again. A reconnect since
+// asks for itself.
 func (c *Core) retryServerConfig(dc *dexConnection, connected time.Time, err error) {
-	if !errors.Is(err, errTimeout) {
+	var mErr *msgjson.Error
+	if !errors.Is(err, errTimeout) && !(errors.As(err, &mErr) && mErr.Code == msgjson.RPCInternalError) {
 		return
 	}
 	time.AfterFunc(configRetryDelay, func() {
@@ -8618,7 +8631,7 @@ func (c *Core) retryServerConfig(dc *dexConnection, connected time.Time, err err
 		if reconnected || !current {
 			return
 		}
-		c.log.Infof("Asking %s for its config again.", dc.acct.host)
+		c.log.Infof("Asking %s for its config and to log in again.", dc.acct.host)
 		c.handleReconnect(dc.acct.host)
 	})
 }
@@ -8665,7 +8678,7 @@ func (c *Core) handleReconnect(host string) {
 	// Update the orders' selfGoverned flag according to the configured markets.
 	for _, trade := range dc.trackedTrades() {
 		// If the server's market is gone, we're on our own, otherwise we are
-		// now free to swap for this order.
+		// free to swap for this order once the login confirms its matches.
 		auto := mkts[trade.mktID] == nil
 		if !auto { // market exists, now check asset config and version
 			baseCfg := dc.assetConfig(trade.Base())
@@ -8703,6 +8716,7 @@ func (c *Core) handleReconnect(host string) {
 				// The login before the drop no longer holds, so the next one
 				// must not be skipped.
 				dc.acct.unAuth()
+				c.retryServerConfig(dc, connected, err)
 			}
 		} else {
 			c.log.Infof("Connection to %v established, but you still need to login.", host)
@@ -8814,6 +8828,7 @@ func (c *Core) handleConnectEvent(dc *dexConnection, status comms.ConnectionStat
 			atomic.StoreUint32(&dc.anomaliesCount, 0)
 		}
 
+		atomic.AddUint32(&dc.connLosses, 1) // before the matches are flagged
 		for _, tracker := range dc.trackedTrades() {
 			tracker.setSelfGoverned(true) // reconnect handles unflagging based on fresh market config
 

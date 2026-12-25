@@ -89,7 +89,7 @@ func TestMatchOnRecordAfterRestart(t *testing.T) {
 					Address: a.match.Address, Side: uint8(side), Status: uint8(status), ServerTime: a.match.MetaData.Stamp,
 					FeeRateBase: tMaxFeeRate}
 				exceptions, _ := a.rig.dc.compareServerMatches(map[order.OrderID]*serverMatches{
-					oid: {tracker: tracker, msgMatches: []*msgjson.Match{msgMatch}}})
+					oid: {tracker: tracker, msgMatches: []*msgjson.Match{msgMatch}}}, 0)
 				if discreps := exceptions[oid]; discreps != nil {
 					t.Errorf("%d matches unknown, %d missing", len(discreps.extra), len(discreps.missing))
 					tracker.mtx.Lock()
