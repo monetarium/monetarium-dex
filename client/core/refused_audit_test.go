@@ -36,7 +36,7 @@ func newTFirstAudit(t *testing.T, side order.MatchSide, err error, failures int3
 func (a *tAudit) audit(t *testing.T, byStatus bool) {
 	t.Helper()
 	running := auditsRunning()
-	coinID, contract := msgjson.Bytes(a.coinID), msgjson.Bytes(a.contract)
+	coinID, contract := a.coinID, a.contract
 	if byStatus {
 		resolve := resolveMissedMakerAudit
 		if a.match.Side == order.Maker {
