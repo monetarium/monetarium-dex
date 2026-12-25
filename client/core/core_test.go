@@ -4700,6 +4700,7 @@ func TestTradeTracking(t *testing.T) {
 		fn: func() error {
 			// queue an invalid DEX init ack
 			rig.ws.queueResponse(msgjson.InitRoute, invalidAcker)
+			rig.queueActive(order.NewlyMatched)
 			return handleMatchRoute(tCore, rig.dc, msg)
 		},
 		expectError:          false,
@@ -4973,6 +4974,7 @@ func TestTradeTracking(t *testing.T) {
 	swapID := encode.RandomBytes(36)
 	tDcrWallet.swapReceipts = []asset.Receipt{&tReceipt{coin: &tCoin{id: swapID}}}
 	rig.ws.queueResponse(msgjson.InitRoute, initAcker)
+	rig.queueActive(order.MakerSwapCast)
 	tCore.tickAsset(dc, tUTXOAssetB.ID)
 	newMatchStatus = <-rig.db.updateMatchChan // MakerSwapCast->TakerSwapCast (after taker's swap bcast)
 	if newMatchStatus != order.TakerSwapCast {
@@ -5131,10 +5133,12 @@ func TestTradeTracking(t *testing.T) {
 
 	tracker.metaData.Status = order.OrderStatusEpoch
 	lo.Force = order.ImmediateTiF
+	rig.queueActive(order.NewlyMatched)
 	err = handleMatchRoute(tCore, rig.dc, msg)
 	if err != nil {
 		t.Fatalf("handleMatchRoute error (immediate partial fill): %v", err)
 	}
+	waitForMatchStatus(t, tracker, mid, order.MakerSwapCast)
 	lastSwaps := tDcrWallet.lastSwaps[len(tDcrWallet.lastSwaps)-1]
 	if lastSwaps.LockChange != false {
 		t.Fatalf("change locked for executed non-standing order (immediate partial fill)")
@@ -5465,10 +5469,12 @@ func TestRefunds(t *testing.T) {
 	sign(tDexPriv, msgMatch)
 	msg, _ := msgjson.NewRequest(1, msgjson.MatchRoute, []*msgjson.Match{msgMatch})
 	rig.ws.queueResponse(msgjson.InitRoute, initAcker)
+	rig.queueActive(order.NewlyMatched)
 	err = handleMatchRoute(tCore, rig.dc, msg)
 	if err != nil {
 		t.Fatalf("match messages error: %v", err)
 	}
+	waitForMatchStatus(t, tracker, mid, order.MakerSwapCast)
 	match, found := tracker.matches[mid]
 	if !found {
 		t.Fatalf("match not found")
@@ -5567,6 +5573,7 @@ func TestRefunds(t *testing.T) {
 	counterScript := encode.RandomBytes(36)
 	tEthWallet.swapReceipts = []asset.Receipt{&tReceipt{coin: &tCoin{id: counterSwapID}, contract: counterScript}}
 	rig.ws.queueResponse(msgjson.InitRoute, initAcker)
+	rig.queueActive(order.MakerSwapCast)
 	tCore.tickAsset(dc, tUTXOAssetB.ID)
 	newMatchStatus = <-rig.db.updateMatchChan // MakerSwapCast->TakerSwapCast (after taker's swap bcast)
 	if newMatchStatus != order.TakerSwapCast {
@@ -9184,8 +9191,9 @@ func TestMaxSwapsRedeemsInTx(t *testing.T) {
 
 	newMatch := func(side order.MatchSide, status order.MatchStatus) *matchTracker {
 		return &matchTracker{
-			prefix: lo.Prefix(),
-			trade:  lo.Trade(),
+			prefix:      lo.Prefix(),
+			trade:       lo.Trade(),
+			activeAsked: time.Now(),
 			MetaMatch: db.MetaMatch{
 				MetaData: &db.MatchMetaData{
 					Proof: db.MatchProof{
@@ -9310,8 +9318,9 @@ func TestSuspectTrades(t *testing.T) {
 
 	newMatch := func(side order.MatchSide, status order.MatchStatus) *matchTracker {
 		return &matchTracker{
-			prefix: lo.Prefix(),
-			trade:  lo.Trade(),
+			prefix:      lo.Prefix(),
+			trade:       lo.Trade(),
+			activeAsked: time.Now(),
 			MetaMatch: db.MetaMatch{
 				MetaData: &db.MatchMetaData{
 					Proof: db.MatchProof{
