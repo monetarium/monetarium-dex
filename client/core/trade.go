@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -922,6 +923,8 @@ func (t *trackedTrade) negotiate(msgMatches []*msgjson.Match) error {
 		}
 		newFill += qty
 
+		// checkNewMatch refuses such a match, but before this lock was taken: a
+		// match message and the connect answer may both have passed it.
 		if trade.Filled()+newFill > trade.Quantity {
 			t.dc.log.Errorf("Match %s would put order %s fill over quantity. Revoking the match.",
 				match, t.ID())
@@ -1057,6 +1060,95 @@ func (t *trackedTrade) metaOrder() *db.MetaOrder {
 	}
 }
 
+// maxMatchTimeAhead is how far ahead of our clock a match may be dated. Our
+// contract's lock time counts from the match time, so this much longer our funds
+// may be locked at most. It leaves room for a clock that is slow.
+const maxMatchTimeAhead = time.Hour
+
+// checkNewMatch refuses a match that is not tracked yet if it is not for whole
+// lots or for more than what is left of the order, makes a market order the
+// maker, its rate is worse than the order's limit or its time is too far ahead,
+// and tells the user. The accepted matches are the order's others from the same
+// message. A tracked match is not refused, since our clock may have changed after
+// it was taken.
+func (t *trackedTrade) checkNewMatch(msgMatch *msgjson.Match, accepted []*msgjson.Match) error {
+	t.mtx.RLock()
+	defer t.mtx.RUnlock()
+	var mid order.MatchID
+	copy(mid[:], msgMatch.MatchID)
+	if t.matches[mid] != nil {
+		return nil
+	}
+
+	// A cancel match has neither a rate to compare nor a lock time.
+	isCancel := t.cancel != nil && msgMatch.Address == ""
+
+	// The server never takes a match off the filled amount, so revoked and
+	// refunded ones count too.
+	left, tooMuch := t.Trade().Quantity, false
+	take := func(rate, qty uint64) {
+		if t.isMarketBuy() { // the order's quantity is in the quote asset
+			hi, lo := bits.Mul64(rate, qty)
+			if hi >= calc.RateEncodingFactor { // more than 64 bits, Div64 panics
+				tooMuch = true
+				return
+			}
+			qty, _ = bits.Div64(hi, lo, calc.RateEncodingFactor)
+		}
+		if qty > left {
+			tooMuch = true
+			return
+		}
+		left -= qty
+	}
+	for _, match := range t.matches {
+		take(match.Rate, match.Quantity)
+	}
+	if !isCancel && t.cancel != nil && t.cancel.matches.maker != nil {
+		take(0, t.cancel.matches.maker.Quantity)
+	}
+	for _, m := range accepted {
+		copy(mid[:], m.MatchID)
+		if t.matches[mid] == nil {
+			take(m.Rate, m.Quantity)
+		}
+	}
+	take(msgMatch.Rate, msgMatch.Quantity)
+
+	worseRate := false
+	if lo, is := t.Order.(*order.LimitOrder); is && !isCancel {
+		if lo.Sell {
+			// Compare the values too: an absurdly high rate overflows to a small
+			// value, which is all that the audit then asks for.
+			worseRate = msgMatch.Rate < lo.Rate ||
+				calc.BaseToQuote(msgMatch.Rate, msgMatch.Quantity) < calc.BaseToQuote(lo.Rate, msgMatch.Quantity)
+		} else {
+			worseRate = msgMatch.Rate > lo.Rate
+		}
+	}
+	lotSize := t.metaData.LotSize // zero for an older order
+	partialLot := msgMatch.Quantity == 0 || lotSize != 0 && msgMatch.Quantity%lotSize != 0
+	var err error
+	switch {
+	case !isCancel && partialLot:
+		err = errors.New("it is not for one or more whole lots")
+	case tooMuch:
+		err = errors.New("it is for more than what is left of the order")
+	case !isCancel && t.Type() == order.MarketOrderType && order.MatchSide(msgMatch.Side) != order.Taker:
+		err = errors.New("it makes a market order the maker")
+	case worseRate:
+		err = errors.New("its rate is worse than the limit of the order")
+	case !isCancel && msgMatch.ServerTime > uint64(time.Now().Add(maxMatchTimeAhead).UnixMilli()):
+		err = errors.New("it is dated more than an hour ahead of this computer's clock. If the clock is wrong, correct it and restart")
+	default:
+		return nil
+	}
+	subject, details := t.formatDetails(TopicMatchRefused, makeOrderToken(t.token()), t.dc.acct.host, err)
+	t.notify(newOrderNote(TopicMatchRefused, subject, details, db.ErrorLevel, t.coreOrderInternal()))
+	return fmt.Errorf("match %v (quantity %d, rate %d, time %d) for order %s refused: %w",
+		msgMatch.MatchID, msgMatch.Quantity, msgMatch.Rate, msgMatch.ServerTime, t.ID(), err)
+}
+
 func (t *trackedTrade) makeMetaMatch(msgMatch *msgjson.Match) *db.MetaMatch {
 	// Contract txn asset: buy means quote, sell means base. NOTE: msgjson.Match
 	// could instead have just FeeRateSwap for the recipient, but the other fee
@@ -1144,8 +1236,9 @@ func (t *trackedTrade) counterPartyConfirms(ctx context.Context, match *matchTra
 		return 0, 0, false, false, false, err
 	}
 
-	// Counter-party's swap is the "to" asset.
-	needed = t.metaData.ToSwapConf
+	// Counter-party's swap is the "to" asset. The server sets how many
+	// confirmations it needs, but an unmined swap is never enough.
+	needed = max(t.metaData.ToSwapConf, 1)
 
 	// Check the confirmations on the counter-party's swap. If counterSwap is
 	// not set, we shouldn't be here, but catch this just in case.
@@ -1351,7 +1444,8 @@ func (t *trackedTrade) unspentContractAmounts() (amount uint64) {
 // In certain situations, the match should be revoked and the return will
 // indicate this. In particular, the situations are when the match is in
 // MakerSwapCast on the taker side and the maker's swap is found to be either
-// spent or expired, or if our future contract would have an expiry in the past.
+// spent or expired, or our future contract would have an expiry in the past, or
+// if a NewlyMatched match is too old for the maker to redeem the taker's swap.
 // Such matches are also not swappable.
 //
 // This method accesses match fields and MUST be called with the trackedTrade
@@ -1392,7 +1486,16 @@ func (t *trackedTrade) isSwappable(ctx context.Context, match *matchTracker) (re
 
 	switch match.Status {
 	case order.NewlyMatched:
-		return match.Side == order.Maker && len(match.MetaData.Proof.ContractData) == 0, false
+		if match.Side != order.Maker || len(match.MetaData.Proof.ContractData) != 0 {
+			return false, false
+		}
+		// The same margin as in isRedeemable: the taker's swap could not be
+		// redeemed any more, ours would only wait for its refund.
+		if lockTime := match.matchTime().Add(t.lockTimeTaker); time.Until(lockTime) < t.lockTimeTaker/8 {
+			t.dc.log.Errorf("Too late to redeem the taker's swap, which would expire at %v. REVOKING!", lockTime)
+			return false, true // REVOKE!
+		}
+		return true, false
 	case order.MakerSwapCast:
 		// Get the confirmation count on the maker's coin.
 		if match.Side == order.Taker {
@@ -2954,7 +3057,7 @@ func (c *Core) sendRedeemAsync(t *trackedTrade, match *matchTracker, coinID, sec
 		auth := &match.MetaData.Proof.Auth
 		auth.RedeemSig = ack.Sig
 		auth.RedeemStamp = uint64(time.Now().UnixMilli())
-		if match.Side == order.Maker && match.Status < order.MatchComplete {
+		if match.Side == order.Maker && match.Status == order.MakerRedeemed { // the redeem tx may be lost meanwhile
 			// As maker, this is the end. However, this diverges from server,
 			// which still needs taker's redeem.
 			if conf := match.redemptionConfs; conf > 0 && conf >= match.redemptionConfsReq {
@@ -3724,10 +3827,13 @@ func (t *trackedTrade) processRedemption(msgID uint64, redemption *msgjson.Redem
 
 	if match.Side == order.Taker {
 		// As taker, this step is important because we validate that the
-		// provided secret corresponds to the secret hash in our contract.
-		err = t.processMakersRedemption(match, redemption.CoinID, redemption.Secret)
-		if err != nil {
-			errs.addErr(err)
+		// provided secret corresponds to the secret hash in our contract. If we
+		// have found the redemption on our own, the match has moved on already.
+		if match.Status == order.TakerSwapCast {
+			err = t.processMakersRedemption(match, redemption.CoinID, redemption.Secret)
+			if err != nil {
+				errs.addErr(err)
+			}
 		}
 	} else {
 		// Historically, the server does not send a redemption request to the

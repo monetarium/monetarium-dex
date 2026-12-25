@@ -437,6 +437,11 @@ type OrderMetaData struct {
 	// which case the current asset config should be used.
 	EpochDur uint64
 
+	// LotSize is the lot size of the market at the time the order was submitted.
+	// It loads from the DB as zero for older orders. Do not use the market's
+	// current one instead, which may have changed since.
+	LotSize uint64
+
 	// We store any variable information of each dex.Asset (the server's asset
 	// config at time of order). This includes: the max fee rates for swap and
 	// redeem, and the asset versions, and the required swap confirmations

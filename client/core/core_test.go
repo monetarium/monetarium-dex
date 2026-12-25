@@ -2437,6 +2437,8 @@ func TestLogin(t *testing.T) {
 		MatchID:    extraID[:],
 		Side:       uint8(order.Taker),
 		Status:     uint8(order.MakerSwapCast),
+		Quantity:   dcrBtcLotSize,
+		Rate:       dcrBtcRateStep * 10,
 		ServerTime: uint64(matchTime.UnixMilli()),
 	}
 
@@ -3326,6 +3328,7 @@ func TestRefundReserves(t *testing.T) {
 		Quantity: matchQty,
 		Rate:     rate,
 		Address:  "somenonemptyaddress",
+		Side:     uint8(order.Taker),
 	}
 	sign(tDexPriv, msgMatch)
 
@@ -3380,7 +3383,6 @@ func TestRefundReserves(t *testing.T) {
 
 	addMatch := func(side order.MatchSide, status order.MatchStatus, qty uint64) order.MatchID {
 		t.Helper()
-		msgMatch.Side = uint8(side)
 		m := *msgMatch
 		var mid order.MatchID
 		copy(mid[:], encode.RandomBytes(32))
@@ -3395,7 +3397,7 @@ func TestRefundReserves(t *testing.T) {
 		if !ok {
 			t.Fatalf("match not found")
 		}
-		mt.Status = status
+		mt.Side, mt.Status = side, status // a market order is not matched as the maker
 		if status >= order.TakerSwapCast {
 			mt.counterSwap = &asset.AuditInfo{}
 		}
@@ -3579,6 +3581,7 @@ func TestRedemptionReserves(t *testing.T) {
 		Quantity: matchQty,
 		Rate:     rate,
 		Address:  "somenonemptyaddress",
+		Side:     uint8(order.Taker),
 	}
 	sign(tDexPriv, msgMatch)
 
@@ -3652,7 +3655,6 @@ func TestRedemptionReserves(t *testing.T) {
 	})
 
 	addMatch := func(side order.MatchSide, status order.MatchStatus, qty uint64) order.MatchID {
-		msgMatch.Side = uint8(side)
 		m := *msgMatch
 		var mid order.MatchID
 		copy(mid[:], encode.RandomBytes(32))
@@ -3667,7 +3669,7 @@ func TestRedemptionReserves(t *testing.T) {
 		if !ok {
 			t.Fatalf("match not found")
 		}
-		mt.Status = status
+		mt.Side, mt.Status = side, status // a market order is not matched as the maker
 		return mid
 	}
 
@@ -5422,7 +5424,7 @@ func TestRefunds(t *testing.T) {
 	matchSize := 4 * dcrBtcLotSize
 	qty := 3 * matchSize
 	rate := dcrBtcRateStep * 10
-	lo, dbOrder, preImgL, addr := makeLimitOrder(dc, false, qty, dcrBtcRateStep)
+	lo, dbOrder, preImgL, addr := makeLimitOrder(dc, false, qty, rate)
 	loid := lo.ID()
 	mid := ordertest.RandomMatchID()
 	walletSet, _, _, err := tCore.walletSet(dc, tUTXOAssetB.ID, tACCTAsset.ID, false)

@@ -398,6 +398,7 @@ const (
 	TopicCancellingOrder      Topic = "CancellingOrder"
 	TopicOrderStatusUpdate    Topic = "OrderStatusUpdate"
 	TopicMatchResolutionError Topic = "MatchResolutionError"
+	TopicMatchRefused         Topic = "MatchRefused"
 	TopicFailedCancel         Topic = "FailedCancel"
 	TopicOrderLoaded          Topic = "OrderLoaded"
 	TopicOrderRetired         Topic = "OrderRetired"

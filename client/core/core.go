@@ -843,6 +843,16 @@ func (dc *dexConnection) parseMatches(msgMatches []*msgjson.Match, checkSigs boo
 				return nil, nil, fmt.Errorf("parseMatches: match signature verification failed: %w", err)
 			}
 		}
+		if !isCancel {
+			var accepted []*msgjson.Match
+			if m := matches[tracker.ID()]; m != nil {
+				accepted = m.msgMatches
+			}
+			if err := tracker.checkNewMatch(msgMatch, accepted); err != nil {
+				errs = append(errs, err.Error())
+				continue
+			}
+		}
 		sig, err := dc.acct.sign(sigMsg)
 		if err != nil {
 			errs = append(errs, err.Error())
@@ -6294,6 +6304,7 @@ func (c *Core) createTradeRequest(wallets *walletSet, coins asset.Coins, redeemS
 		MetaData: &db.OrderMetaData{
 			Host:               dc.acct.host,
 			EpochDur:           mktConf.EpochLen, // epochIndex := result.ServerTime / mktConf.EpochLen
+			LotSize:            mktConf.LotSize,
 			FromSwapConf:       assetConfigs.fromAsset.SwapConf,
 			ToSwapConf:         assetConfigs.toAsset.SwapConf,
 			MaxFeeRate:         assetConfigs.fromAsset.MaxFeeRate,

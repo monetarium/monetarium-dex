@@ -148,18 +148,12 @@ func (c *Core) resolveConflictWithServerData(dc *dexConnection, trade *trackedTr
 	if resolver := conflictResolver(match.Status, srvStatus); resolver != nil {
 		resolver(dc, trade, match, srvData)
 	} else {
-		// We don't know how to handle this. Set the swapErr, and self-revoke
-		// the match. This condition would be virtually impossible, because it
-		// would mean that the client and server were at least two steps out of
-		// sync.
+		// We don't know how to handle this. Self-revoke the match. This condition
+		// would be virtually impossible, because it would mean that the client
+		// and server were at least two steps out of sync. No swapErr: it would
+		// keep us from redeeming.
 		match.MetaData.Proof.SelfRevoked = true
-		match.swapErr = fmt.Errorf("status conflict (%s -> %s) has no handler. %s",
-			match.Status, srvStatus, logID)
-		c.log.Error(match.swapErr)
-		err := c.db.UpdateMatch(&match.MetaMatch)
-		if err != nil {
-			c.log.Errorf("error updating database after self revocation for no conflict handler for %s: %v", logID, err)
-		}
+		c.log.Errorf("status conflict (%s -> %s) has no handler. %s", match.Status, srvStatus, logID)
 	}
 
 	// Store and match data updates in the DB.

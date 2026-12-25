@@ -201,7 +201,7 @@ func (r *tStopRig) addTrade(t *testing.T, status order.MatchStatus) *trackedTrad
 		prefix: trade.Prefix(),
 		trade:  trade.Trade(),
 		MetaMatch: db.MetaMatch{
-			MetaData: &db.MatchMetaData{},
+			MetaData: &db.MatchMetaData{Proof: db.MatchProof{Auth: db.MatchAuth{MatchStamp: uint64(time.Now().UnixMilli())}}},
 			UserMatch: &order.UserMatch{
 				OrderID:     trade.ID(),
 				MatchID:     ordertest.RandomMatchID(),
