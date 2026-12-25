@@ -530,16 +530,18 @@ The refunds are the item 2 refund paths on a live market.
 apart. The maker redeems the taker's swap on one side, the taker refunds it on the other, and the
 longer chain wins when the nodes are joined:
 
-- `refundwon`: the refund wins, the taker's match ends, and the maker refunds. It is in `--all`.
+- `refundwon`: the refund wins, the taker's match ends, and the maker refunds. The maker's
+  redemption is of two swaps, and it redeems the one that is not refunded again, alone.
 - `refundlost`: the redemption wins, and the taker finds it and redeems.
 - `refundlostoff`: the same, with the taker's client restarted before the nodes are joined.
 
-`--all` leaves the last two out: they take 2 to 13 minutes for each role, as the client may wait
-ten minutes for its next search. Run them by hand on `varbtc` and `varltc` before Skarb Wallet
-takes a new version of this repository:
-`./run varbtc -t refundlost -t refundlostoff`. The BTC and LTC harnesses need `NOMINER=1`, since a
-background miner would decide which chain is longer. VAR as the taker's coin is not covered: both
-VAR trading wallets use the alpha node, and one would have to move to beta.
+`--all` leaves them out. `refundlost` and `refundlostoff` take 2 to 13 minutes for each role, as the
+client may wait ten minutes for its next search. `refundwon` costs the maker's client 14 points of
+the server's score, and with the penalties of the other tests it could lose its tier. Run all three
+by hand on `varbtc` and `varltc` before Skarb Wallet takes a new version of this repository:
+`./run varbtc -t refundwon -t refundlost -t refundlostoff`. The BTC and LTC harnesses need
+`NOMINER=1`, since a background miner would decide which chain is longer. VAR as the taker's coin
+is not covered: both VAR trading wallets use the alpha node, and one would have to move to beta.
 
 **Not backported: `notakerredeem`.** On upstream master it blocks only the taker's
 notification to the server. The taker still redeems on-chain, and the trade ends
