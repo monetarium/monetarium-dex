@@ -6554,12 +6554,25 @@ func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Red
 	}
 
 	_, confs, err := btc.rawWalletTx(txHash)
+	if errors.Is(err, errTxConflicted) {
+		confs, err = 0, nil
+	}
 	// redemption transaction found, return its confirms.
 	//
 	// TODO: Investigate the case where this redeem has been sitting in the
 	// mempool for a long amount of time, possibly requiring some action by
 	// us to get it unstuck.
 	if err == nil {
+		// The wallet can keep a redeem that lost to a refund.
+		if confs == 0 && redemption.Spends != nil && time.Now().After(redemption.Spends.Expiration) {
+			_, err := btc.contractRedeemed(redemption.Spends)
+			if errors.Is(err, asset.ErrSwapRefunded) {
+				return nil, fmt.Errorf("redemption transaction %s is not mined: %w", txHash, err)
+			}
+			if err != nil {
+				btc.log.Debugf("Contract of unmined redemption transaction %s not checked: %v", txHash, err)
+			}
+		}
 		return &asset.ConfirmRedemptionStatus{
 			Confs:  uint64(confs),
 			Req:    requiredRedeemConfirms,
@@ -6579,41 +6592,13 @@ func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Red
 	// Unlikely, but possible it was redeemed by another transaction, or
 	// refunded. Check if the contract is still an unspent output.
 
-	pkScript, err := btc.scriptHashScript(redemption.Spends.Contract)
+	redeemed, err := btc.contractRedeemed(redemption.Spends)
 	if err != nil {
-		return nil, fmt.Errorf("error creating contract script: %w", err)
+		return nil, fmt.Errorf("redemption transaction %s not found: %w", txHash, err)
 	}
-
-	swapHash, vout, err := decodeCoinID(redemption.Spends.Coin.ID())
-	if err != nil {
-		return nil, err
-	}
-
-	// An SPV scan must start before the contract's block. Count back from the
-	// lock time, but not from a future one: the counterparty chose it.
-	searchFrom := time.Now()
-	if redemption.Spends.Expiration.Before(searchFrom) {
-		searchFrom = redemption.Spends.Expiration
-	}
-	utxo, _, err := btc.node.GetTxOut(swapHash, vout, pkScript, searchFrom.Add(-ContractSearchLimit))
-	if err != nil {
-		return nil, fmt.Errorf("error finding unspent contract %s with swap hash %v vout %d: %w", redemption.Spends.Coin.ID(), swapHash, vout, err)
-	}
-	if utxo == nil {
-		switch node := btc.node.(type) {
-		case *spvWallet: // it only knows spends in blocks
-		case *rpcClient:
-			err = CheckSpentInBlock(btc.ctx, node, swapHash, vout)
-		default:
-			err = fmt.Errorf("contract %v:%d is spent, maybe not in a block", swapHash, vout)
-		}
-		if err == nil {
-			err = btc.rf.CheckRedeemed(btc.ctx, NewOutPoint(swapHash, vout), pkScript, redemption.Spends.Expiration)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("redemption transaction %s not found: %w", txHash, err)
-		}
-		btc.log.Warnf("Contract %v:%d was redeemed, but the wallet does not know redemption transaction %s.", swapHash, vout, txHash)
+	if redeemed {
+		btc.rf.ForgetContract(redemption.Spends.Coin.ID())
+		btc.log.Warnf("Contract %s was redeemed, but the wallet does not know redemption transaction %s.", redemption.Spends.Coin, txHash)
 		return &asset.ConfirmRedemptionStatus{
 			Confs:  requiredRedeemConfirms,
 			Req:    requiredRedeemConfirms,
@@ -6632,13 +6617,54 @@ func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Red
 	}
 	_, coin, _, err := btc.Redeem(form)
 	if err != nil {
-		return nil, fmt.Errorf("unable to re-redeem %s with swap hash %v vout %d: %w", redemption.Spends.Coin.ID(), swapHash, vout, err)
+		return nil, fmt.Errorf("unable to re-redeem %s: %w", redemption.Spends.Coin, err)
 	}
 	return &asset.ConfirmRedemptionStatus{
 		Confs:  0,
 		Req:    requiredRedeemConfirms,
 		CoinID: coin.ID(),
 	}, nil
+}
+
+// contractRedeemed is true if the contract was redeemed in a block, and false if
+// it is unspent. The error is asset.ErrSwapRefunded if it was refunded, and
+// another one while that is not certain.
+func (btc *baseWallet) contractRedeemed(contract *asset.AuditInfo) (bool, error) {
+	pkScript, err := btc.scriptHashScript(contract.Contract)
+	if err != nil {
+		return false, fmt.Errorf("error creating contract script: %w", err)
+	}
+
+	swapHash, vout, err := decodeCoinID(contract.Coin.ID())
+	if err != nil {
+		return false, err
+	}
+
+	// An SPV scan must start before the contract's block. Count back from the
+	// lock time, but not from a future one: the counterparty chose it.
+	searchFrom := time.Now()
+	if contract.Expiration.Before(searchFrom) {
+		searchFrom = contract.Expiration
+	}
+	utxo, _, err := btc.node.GetTxOut(swapHash, vout, pkScript, searchFrom.Add(-ContractSearchLimit))
+	if err != nil {
+		return false, fmt.Errorf("error finding unspent contract %s: %w", contract.Coin, err)
+	}
+	if utxo != nil {
+		return false, nil
+	}
+
+	switch node := btc.node.(type) {
+	case *spvWallet: // it only knows spends in blocks
+	case *rpcClient:
+		err = CheckSpentInBlock(btc.ctx, node, swapHash, vout)
+	default:
+		err = fmt.Errorf("contract %s is spent, maybe not in a block", contract.Coin)
+	}
+	if err == nil {
+		err = btc.rf.CheckRedeemed(btc.ctx, NewOutPoint(swapHash, vout), pkScript, contract.Expiration)
+	}
+	return err == nil, err
 }
 
 type AddressRecycler struct {

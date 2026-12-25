@@ -7296,6 +7296,17 @@ func (dcr *ExchangeWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset
 		if tx.Confirmations >= requiredRedeemConfirms {
 			deleteMempoolRedeem = true
 		}
+		// The wallet can keep a redeem that lost to a refund.
+		if tx.Confirmations == 0 && time.Now().After(redemption.Spends.Expiration) {
+			_, _, _, err := dcr.contractSpender(redemption.Spends)
+			if errors.Is(err, asset.ErrSwapRefunded) {
+				deleteMempoolRedeem = true
+				return nil, fmt.Errorf("redemption transaction %s is not mined: %w", txHash, err)
+			}
+			if err != nil {
+				dcr.log.Debugf("Contract of unmined redemption transaction %s not checked: %v", txHash, err)
+			}
+		}
 		return &asset.ConfirmRedemptionStatus{
 			Confs:  uint64(tx.Confirmations),
 			Req:    requiredRedeemConfirms,
@@ -7307,66 +7318,13 @@ func (dcr *ExchangeWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset
 	// Unlikely, but possible it was redeemed by another transaction, or
 	// refunded. Check if the contract is still an unspent output.
 
-	swapHash, vout, err := decodeCoinID(redemption.Spends.Coin.ID())
+	op, spendTx, confs, err := dcr.contractSpender(redemption.Spends)
 	if err != nil {
+		deleteMempoolRedeem = errors.Is(err, asset.ErrSwapRefunded)
 		return nil, err
 	}
-
-	_, _, spentStatus, err := dcr.lookupTxOutput(dcr.ctx, swapHash, vout)
-	if errors.Is(err, asset.CoinNotFoundError) {
-		spentStatus = -1 // the counterparty's contract is not in our wallet
-	} else if err != nil {
-		return nil, fmt.Errorf("error finding unspent contract: %w", err)
-	}
-
-	switch spentStatus {
-	case -1, 1:
-		// First find the block containing the output itself.
-		scriptAddr, err := stdaddr.NewAddressScriptHashV0(redemption.Spends.Contract, dcr.chainParams)
-		if err != nil {
-			return nil, fmt.Errorf("error encoding contract address: %w", err)
-		}
-		_, pkScript := scriptAddr.PaymentScript()
-		// The scan must start before the contract's block. Count back from the
-		// lock time, but not from a future one: the counterparty chose it.
-		searchFrom := time.Now()
-		if redemption.Spends.Expiration.Before(searchFrom) {
-			searchFrom = redemption.Spends.Expiration
-		}
-		op := newOutPoint(swapHash, vout)
-		outFound, _, err := dcr.externalTxOutput(dcr.ctx, op, pkScript, searchFrom.Add(-ContractSearchLimit))
-		if err != nil {
-			return nil, err // possibly the contract is still in mempool
-		}
-		spent, err := dcr.isOutputSpent(dcr.ctx, outFound)
-		if err != nil {
-			return nil, fmt.Errorf("error checking if contract %v:%d is spent: %w", *swapHash, vout, err)
-		}
-		if !spent {
-			// A full node reports the contract as unspent until a block spends it.
-			if !dcr.wallet.SpvMode() {
-				return nil, fmt.Errorf("contract %s is spent in a block that is not searched yet", op)
-			}
-			break
-		}
-		spendTx, spendBlock := outFound.spenderTx, outFound.spenderBlock
-		spendHeader, _, approved, err := dcr.blockHeader(dcr.ctx, spendBlock.hash)
-		if err != nil {
-			return nil, err
-		}
-		if !approved {
-			return nil, fmt.Errorf("contract %s is spent in block %s, which is orphaned or disapproved", op, spendBlock.hash)
-		}
-		confs := uint64(spendHeader.Confirmations) // not negative if approved
+	if spendTx != nil {
 		spendHash := spendTx.TxHash()
-		// The contract forces its lock time on a refund, and a redeem has none.
-		if int64(spendTx.LockTime) >= redemption.Spends.Expiration.Unix() {
-			if confs < requiredRedeemConfirms {
-				return nil, fmt.Errorf("refund %s of contract %s has %d of %d confirmations", spendHash, op, confs, requiredRedeemConfirms)
-			}
-			deleteMempoolRedeem = true
-			return nil, fmt.Errorf("contract %s is spent by %s: %w", op, spendHash, asset.ErrSwapRefunded)
-		}
 		for vin, txIn := range spendTx.TxIn {
 			if txIn.PreviousOutPoint.Hash != op.txHash || txIn.PreviousOutPoint.Index != op.vout {
 				continue
@@ -7416,6 +7374,72 @@ func (dcr *ExchangeWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset
 		Req:    requiredRedeemConfirms,
 		CoinID: coinID,
 	}, nil
+}
+
+// contractSpender returns the redeem of a contract and its confirmations, or no
+// transaction if the contract is unspent. The error is asset.ErrSwapRefunded if
+// a refund has requiredRedeemConfirms.
+func (dcr *ExchangeWallet) contractSpender(contract *asset.AuditInfo) (op outPoint, spendTx *wire.MsgTx, confs uint64, err error) {
+	swapHash, vout, err := decodeCoinID(contract.Coin.ID())
+	if err != nil {
+		return op, nil, 0, err
+	}
+	op = newOutPoint(swapHash, vout)
+
+	_, _, spentStatus, err := dcr.lookupTxOutput(dcr.ctx, swapHash, vout)
+	if errors.Is(err, asset.CoinNotFoundError) {
+		spentStatus = -1 // the counterparty's contract is not in our wallet
+	} else if err != nil {
+		return op, nil, 0, fmt.Errorf("error finding unspent contract: %w", err)
+	}
+	if spentStatus == 0 {
+		return op, nil, 0, nil
+	}
+
+	// First find the block containing the output itself.
+	scriptAddr, err := stdaddr.NewAddressScriptHashV0(contract.Contract, dcr.chainParams)
+	if err != nil {
+		return op, nil, 0, fmt.Errorf("error encoding contract address: %w", err)
+	}
+	_, pkScript := scriptAddr.PaymentScript()
+	// The scan must start before the contract's block. Count back from the
+	// lock time, but not from a future one: the counterparty chose it.
+	searchFrom := time.Now()
+	if contract.Expiration.Before(searchFrom) {
+		searchFrom = contract.Expiration
+	}
+	outFound, _, err := dcr.externalTxOutput(dcr.ctx, op, pkScript, searchFrom.Add(-ContractSearchLimit))
+	if err != nil {
+		return op, nil, 0, err // possibly the contract is still in mempool
+	}
+	spent, err := dcr.isOutputSpent(dcr.ctx, outFound)
+	if err != nil {
+		return op, nil, 0, fmt.Errorf("error checking if contract %s is spent: %w", op, err)
+	}
+	if !spent {
+		// A full node reports the contract as unspent until a block spends it.
+		if !dcr.wallet.SpvMode() {
+			return op, nil, 0, fmt.Errorf("contract %s is spent in a block that is not searched yet", op)
+		}
+		return op, nil, 0, nil
+	}
+	spendTx, spendBlock := outFound.spenderTx, outFound.spenderBlock
+	spendHeader, _, approved, err := dcr.blockHeader(dcr.ctx, spendBlock.hash)
+	if err != nil {
+		return op, nil, 0, err
+	}
+	if !approved {
+		return op, nil, 0, fmt.Errorf("contract %s is spent in block %s, which is orphaned or disapproved", op, spendBlock.hash)
+	}
+	confs = uint64(spendHeader.Confirmations) // not negative if approved
+	// The contract forces its lock time on a refund, and a redeem has none.
+	if int64(spendTx.LockTime) >= contract.Expiration.Unix() {
+		if confs < requiredRedeemConfirms {
+			return op, nil, 0, fmt.Errorf("refund %s of contract %s has %d of %d confirmations", spendTx.TxHash(), op, confs, requiredRedeemConfirms)
+		}
+		return op, nil, 0, fmt.Errorf("contract %s is spent by %s: %w", op, spendTx.TxHash(), asset.ErrSwapRefunded)
+	}
+	return op, spendTx, confs, nil
 }
 
 var _ asset.GeocodeRedeemer = (*ExchangeWallet)(nil)

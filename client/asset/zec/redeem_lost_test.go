@@ -52,10 +52,11 @@ func TestConfirmLostRedeemSpent(t *testing.T) {
 		Secret: secret,
 	}
 	notFound := dcrjson.NewRPCError(dcrjson.RPCErrorCode(btcjson.ErrRPCNoTxInfo), "no such mempool transaction")
-	var txOutInBlocks, contractTx any = nil, notFound
+	var walletTx, txOutInBlocks, contractTx any = tErr, nil, notFound
 	confirm := func(getBlock any) (*asset.ConfirmRedemptionStatus, error) {
 		cl.responses = make(map[string][]any)
-		cl.queueResponse("gettransaction", tErr)
+		w.rf.ForgetContract(redemption.Spends.Coin.ID()) // each case has other transactions in the same blocks
+		cl.queueResponse("gettransaction", walletTx)
 		cl.queueResponse("gettxout", nil)
 		cl.queueResponse("gettxout", func(args []json.RawMessage) (json.RawMessage, error) {
 			if got := fmt.Sprintf("%s", args); got != fmt.Sprintf("[%q 1 false]", tTxHash) { // without the mempool
@@ -95,5 +96,28 @@ func TestConfirmLostRedeemSpent(t *testing.T) {
 	txOutInBlocks = tErr
 	if st, err := confirm(blockHex(t, other)); !errors.Is(err, tErr) {
 		t.Errorf("no answer without the mempool: error %v, status %+v", err, st)
+	}
+
+	// The wallet still has the redeem.
+	txOutInBlocks = nil
+	for _, confs := range []int64{0, -57} {
+		walletTx = map[string]int64{"confirmations": confs}
+		if st, err := confirm(blockHex(t, refund)); !errors.Is(err, asset.ErrSwapRefunded) {
+			t.Errorf("%d confirmations, refunded: error %v, status %+v", confs, err, st)
+		}
+		for name, getBlock := range map[string]any{"redeemed by another": blockHex(t, redeem), "block not read": tErr} {
+			if st, err := confirm(getBlock); err != nil || st.Confs != 0 {
+				t.Errorf("%d confirmations, %s: error %v, status %+v", confs, name, err, st)
+			}
+		}
+		redemption.Spends.Expiration = time.Now().Add(time.Hour)
+		if st, err := confirm(blockHex(t, refund)); err != nil || st.Confs != 0 || len(cl.responses["gettxout"]) != 2 {
+			t.Errorf("%d confirmations, lock time ahead: error %v, status %+v", confs, err, st)
+		}
+		redemption.Spends.Expiration = lockTime
+	}
+	walletTx = map[string]int64{"confirmations": 1}
+	if st, err := confirm(blockHex(t, refund)); err != nil || st.Confs != 1 {
+		t.Errorf("mined: error %v, status %+v", err, st)
 	}
 }

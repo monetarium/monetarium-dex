@@ -1587,6 +1587,16 @@ func (w *zecWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Redemp
 		if tx.Confirmations < 0 {
 			tx.Confirmations = 0
 		}
+		// The wallet can keep a redeem that lost to a refund.
+		if tx.Confirmations == 0 && redemption.Spends != nil && time.Now().After(redemption.Spends.Expiration) {
+			_, err := w.contractRedeemed(redemption.Spends)
+			if errors.Is(err, asset.ErrSwapRefunded) {
+				return nil, fmt.Errorf("redemption transaction %s is not mined: %w", txHash, err)
+			}
+			if err != nil {
+				w.log.Debugf("Contract of unmined redemption transaction %s not checked: %v", txHash, err)
+			}
+		}
 		return &asset.ConfirmRedemptionStatus{
 			Confs:  uint64(tx.Confirmations),
 			Req:    requiredRedeemConfirms,
@@ -1601,28 +1611,13 @@ func (w *zecWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Redemp
 	// Unlikely, but possible it was redeemed by another transaction, or
 	// refunded. Check if the contract is still an unspent output.
 
-	swapHash, vout, err := decodeCoinID(redemption.Spends.Coin.ID())
+	redeemed, err := w.contractRedeemed(redemption.Spends)
 	if err != nil {
-		return nil, err
+		return nil, newError(errNoTx, "redemption transaction %s not found: %w", txHash, err)
 	}
-
-	utxo, _, err := getTxOut(w, swapHash, vout)
-	if err != nil {
-		return nil, newError(errNoTx, "error finding unspent contract %s with swap hash %v vout %d: %w", redemption.Spends.Coin.ID(), swapHash, vout, err)
-	}
-	if utxo == nil {
-		pkScript, err := w.scriptHashScript(redemption.Spends.Contract)
-		if err != nil {
-			return nil, fmt.Errorf("error creating contract script: %w", err)
-		}
-		err = btc.CheckSpentInBlock(w.ctx, w.node, swapHash, vout)
-		if err == nil {
-			err = w.rf.CheckRedeemed(w.ctx, btc.NewOutPoint(swapHash, vout), pkScript, redemption.Spends.Expiration)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("redemption transaction %s not found: %w", txHash, err)
-		}
-		w.log.Warnf("Contract %v:%d was redeemed, but the wallet does not know redemption transaction %s.", swapHash, vout, txHash)
+	if redeemed {
+		w.rf.ForgetContract(redemption.Spends.Coin.ID())
+		w.log.Warnf("Contract %s was redeemed, but the wallet does not know redemption transaction %s.", redemption.Spends.Coin, txHash)
 		return &asset.ConfirmRedemptionStatus{
 			Confs:  requiredRedeemConfirms,
 			Req:    requiredRedeemConfirms,
@@ -1640,13 +1635,39 @@ func (w *zecWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Redemp
 	}
 	_, coin, _, err := w.Redeem(form)
 	if err != nil {
-		return nil, fmt.Errorf("unable to re-redeem %s with swap hash %v vout %d: %w", redemption.Spends.Coin.ID(), swapHash, vout, err)
+		return nil, fmt.Errorf("unable to re-redeem %s: %w", redemption.Spends.Coin, err)
 	}
 	return &asset.ConfirmRedemptionStatus{
 		Confs:  0,
 		Req:    requiredRedeemConfirms,
 		CoinID: coin.ID(),
 	}, nil
+}
+
+// contractRedeemed is true if the contract was redeemed in a block, and false if
+// it is unspent. The error is asset.ErrSwapRefunded if it was refunded, and
+// another one while that is not certain.
+func (w *zecWallet) contractRedeemed(contract *asset.AuditInfo) (bool, error) {
+	swapHash, vout, err := decodeCoinID(contract.Coin.ID())
+	if err != nil {
+		return false, err
+	}
+	utxo, _, err := getTxOut(w, swapHash, vout)
+	if err != nil {
+		return false, fmt.Errorf("error finding unspent contract %s: %w", contract.Coin, err)
+	}
+	if utxo != nil {
+		return false, nil
+	}
+	pkScript, err := w.scriptHashScript(contract.Contract)
+	if err != nil {
+		return false, fmt.Errorf("error creating contract script: %w", err)
+	}
+	err = btc.CheckSpentInBlock(w.ctx, w.node, swapHash, vout)
+	if err == nil {
+		err = w.rf.CheckRedeemed(w.ctx, btc.NewOutPoint(swapHash, vout), pkScript, contract.Expiration)
+	}
+	return err == nil, err
 }
 
 func (w *zecWallet) ContractLockTimeExpired(ctx context.Context, contract dex.Bytes) (bool, time.Time, error) {

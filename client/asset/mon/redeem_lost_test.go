@@ -46,6 +46,7 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 		contractErr    error  // from the lookup of the contract
 		behind         bool   // our tip is one block behind the chain
 		disapproved    bool   // the last block disapproves the one before it
+		unmined        bool   // the wallet still has the redeem
 		wantSent       bool
 		wantConfs      uint64
 		wantRefunded   bool
@@ -75,6 +76,15 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 		// which has no filter here.
 		{name: "contract not mined", lockTime: pastLock, wantSent: !spv, wantErr: spv, wantNotFound: spv},
 		{name: "wallet error", contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: 20, contractErr: errors.New("test error"), wantErr: true},
+
+		{name: "unmined, refunded", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: 20, wantRefunded: true},
+		{name: "unmined, refunded in the last block", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: tipHeight},
+		{name: "unmined, refund disapproved", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: tipHeight - 1, disapproved: true},
+		{name: "unmined, refund in the mempool", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund"},
+		{name: "unmined, refund's block not read", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: 20, noBlock: 20},
+		{name: "unmined, redeemed by another", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "redeem", spentHeight: 12},
+		{name: "unmined, unspent", unmined: true, contractHeight: 10, lockTime: pastLock},
+		{name: "unmined, wallet error", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: 20, contractErr: errors.New("test error")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			wallet, node, shutdown := tNewWalletMonitorBlocks(false)
@@ -155,6 +165,14 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 			node.walletTxFn = func() (*walletjson.GetTransactionResult, error) { // neither the redeem nor the contract
 				return nil, dcrjson.NewRPCError(dcrjson.ErrRPCNoTxInfo, "no wallet transaction")
 			}
+			if tt.unmined {
+				notFound := node.walletTxFn
+				txB, _ := newTx(&wire.OutPoint{}, nil, tP2PKHScript).Bytes()
+				node.walletTxFn = func() (*walletjson.GetTransactionResult, error) {
+					node.walletTxFn = notFound // for the contract
+					return &walletjson.GetTransactionResult{Hex: hex.EncodeToString(txB)}, nil
+				}
+			}
 			node.txOutErr = tt.contractErr
 			if !spv && tt.spentHeight == 0 { // a full node knows the output, until a block spends it
 				if tt.spender != "" {
@@ -188,7 +206,16 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 			if sent := node.sentRawTx != nil; sent != tt.wantSent {
 				t.Fatalf("sent again: %t, status %+v", sent, st)
 			}
+			if tt.wantRefunded && len(wallet.mempoolRedeems) != 0 {
+				t.Fatal("the redeem of a refunded contract is still watched")
+			}
 			if err != nil {
+				return
+			}
+			if tt.unmined {
+				if st.Confs != 0 || !bytes.Equal(st.CoinID, lostID) {
+					t.Fatalf("status %+v, want the redeem as unmined", st)
+				}
 				return
 			}
 			if st.Confs != tt.wantConfs {

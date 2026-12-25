@@ -4,6 +4,7 @@ package btc
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -45,7 +47,10 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 		noBlock        bool   // the spender's block cannot be read
 		earlyHeight    int64  // this block is stamped before the lock time
 		noAudit        bool
+		wallet         string // still has the redeem: "unmined" or "conflicted"
+		canceled       bool
 		wantSent       bool
+		wantUnmined    bool // the redeem, with no confirmations
 		wantConfirmed  bool
 		wantRefunded   bool
 		wantErr        bool
@@ -90,6 +95,28 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 			lookup: "no answer", wantErr: walletType == walletTypeRPC, wantConfirmed: walletType == walletTypeSPV},
 		{name: "contract back in the mempool, spent there", lockTime: time.Hour, spender: "redeem", mempool: "contract", wantErr: true},
 		{name: "no audit since a restart", contractHeight: 10, noAudit: true, wantErr: true},
+
+		{name: "unmined, refunded", wallet: "unmined", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
+			spender: "refund", spentHeight: 20, wantRefunded: true},
+		{name: "unmined, refunded in the last block", wallet: "unmined", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
+			spender: "refund", spentHeight: tipHeight, wantUnmined: true},
+		{name: "unmined, refund in the mempool", wallet: "unmined", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
+			spender: "refund", mempool: "spender", wantUnmined: true},
+		{name: "unmined, refund's block not read", wallet: "unmined", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
+			spender: "refund", spentHeight: 20, noBlock: true, wantUnmined: true},
+		{name: "unmined, stopped", wallet: "unmined", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
+			spender: "refund", spentHeight: 20, canceled: true, wantUnmined: true},
+		{name: "unmined, redeemed by another", wallet: "unmined", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
+			spender: "redeem", spentHeight: 20, wantUnmined: true},
+		{name: "unmined, unspent", wallet: "unmined", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10), wantUnmined: true},
+		{name: "unmined, no audit", wallet: "unmined", contractHeight: 10, noAudit: true, wantUnmined: true},
+		{name: "conflicted, refunded", wallet: "conflicted", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
+			spender: "refund", spentHeight: 20, wantRefunded: true},
+		{name: "conflicted, redeemed by another", wallet: "conflicted", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
+			spender: "redeem", spentHeight: 20, wantUnmined: true},
+		{name: "conflicted, lock time ahead", wallet: "conflicted", contractHeight: 35, lockTime: time.Hour,
+			spender: "redeem", spentHeight: 37, wantUnmined: true},
+		{name: "conflicted, no audit", wallet: "conflicted", contractHeight: 10, noAudit: true, wantUnmined: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			wallet, node, shutdown := tNewWallet(segwit, walletType)
@@ -168,6 +195,18 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 				}
 			}
 			lostID := ToCoinID(tTxHash, 0)
+			switch {
+			case tt.wallet == "conflicted" && walletType == walletTypeRPC:
+				node.conflictedTx = tTxID
+			case tt.wallet != "":
+				txB, _ := serializeMsgTx(dummyTx())
+				node.getTransactionMap[tTxID] = &GetTransactionResult{Bytes: txB}
+			}
+			if tt.canceled {
+				ctx, cancel := context.WithCancel(tCtx)
+				cancel()
+				wallet.ctx = ctx
+			}
 			st, err := wallet.ConfirmRedemption(lostID, redemption, 0)
 			if (err != nil) != (tt.wantErr || tt.wantRefunded) || errors.Is(err, asset.ErrSwapRefunded) != tt.wantRefunded {
 				t.Fatalf("error %v, status %+v", err, st)
@@ -177,6 +216,9 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 			}
 			if tt.wantSent && (node.sentRawTx.TxIn[0].PreviousOutPoint != *wire.NewOutPoint(&contractHash, 1) || bytes.Equal(st.CoinID, lostID) || st.Confs != 0) {
 				t.Fatalf("sent a transaction that spends %v, status %+v", node.sentRawTx.TxIn[0].PreviousOutPoint, st)
+			}
+			if tt.wantUnmined && (st.Confs != 0 || !bytes.Equal(st.CoinID, lostID)) {
+				t.Fatalf("status %+v, want the redeem as unmined", st)
 			}
 			if tt.noBlock { // also if the block could be read a moment ago
 				if err := wallet.rf.CheckRedeemed(tCtx, NewOutPoint(&contractHash, 1), pkScript, lockTime); err == nil {
@@ -190,6 +232,9 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 				if tt.spender == "refund" && !errors.Is(err, asset.ErrSwapRefunded) || tt.spender == "redeem" && (err != nil || st.Confs != st.Req) {
 					t.Fatalf("one block later: error %v, status %+v", err, st)
 				}
+			}
+			if tt.wantConfirmed && len(wallet.rf.noRefund) != 0 {
+				t.Fatal("a redeemed contract is still remembered")
 			}
 			if tt.wantConfirmed && st.Confs != st.Req {
 				t.Fatalf("%d of %d confirmations", st.Confs, st.Req)
@@ -215,5 +260,70 @@ func TestConfirmLostRedeemOtherWallet(t *testing.T) {
 	}}, 0)
 	if err == nil {
 		t.Fatalf("status %+v", st)
+	}
+}
+
+// TestCheckRedeemedBlocksReadOnce checks that a repeated check only reads the
+// blocks it has not read and the last one, until a reorg.
+func TestCheckRedeemedBlocksReadOnce(t *testing.T) {
+	wallet, node, shutdown := tNewWallet(true, walletTypeRPC)
+	shutdown()
+	secret, _, pkScript, contract, _, _, lockTime := makeSwapContract(true, -time.Hour)
+	outPt := NewOutPoint(tTxHash, 1)
+	spend := func(lockTime uint32) *wire.MsgTx {
+		in := wire.NewTxIn(wire.NewOutPoint(tTxHash, 1), nil, nil)
+		in.Witness = dexbtc.RedeemP2WSHContract(contract, randBytes(73), randBytes(33), secret)
+		tx := makeRawTx([]dex.Bytes{randBytes(22)}, []*wire.TxIn{in})
+		tx.LockTime = lockTime
+		return tx
+	}
+	addTx := func(h int64, tx *wire.MsgTx) *chainhash.Hash {
+		hash, block := node.addRawTx(h, tx)
+		block.Header.Timestamp = time.Now() // after the lock time
+		return hash
+	}
+	const tipHeight = 20
+	for h := int64(1); h <= tipHeight; h++ {
+		addTx(h, dummyTx())
+	}
+	addTx(5, spend(0))
+
+	var read int
+	search := wallet.rf.searchBlockForRedemptions
+	wallet.rf.searchBlockForRedemptions = func(ctx context.Context, reqs map[OutPoint]*FindRedemptionReq, blockHash chainhash.Hash) (map[OutPoint]*FindRedemptionResult, error) {
+		read++
+		return search(ctx, reqs, blockHash)
+	}
+	check := func(tag string, wantRead int) {
+		t.Helper()
+		read = 0
+		if err := wallet.rf.CheckRedeemed(tCtx, outPt, pkScript, lockTime); err != nil {
+			t.Fatalf("%s: %v", tag, err)
+		}
+		if read != wantRead {
+			t.Fatalf("%s: %d blocks read, want %d", tag, read, wantRead)
+		}
+	}
+
+	node.noBlock = *addTx(3, dummyTx())
+	if err := wallet.rf.CheckRedeemed(tCtx, outPt, pkScript, lockTime); err == nil {
+		t.Fatal("no error for a block that was not read")
+	}
+	node.noBlock = chainhash.Hash{}
+	check("block can be read again", 4) // blocks 3 to 5 and the last one
+	check("nothing new", 1)
+	addTx(tipHeight+1, dummyTx())
+	check("new block", 2)
+
+	for h := int64(4); h <= tipHeight+1; h++ { // a reorg
+		delete(node.mainchain, h)
+		addTx(h, dummyTx())
+	}
+	addTx(6, spend(uint32(lockTime.Unix())))
+	if err := wallet.rf.CheckRedeemed(tCtx, outPt, pkScript, lockTime); !errors.Is(err, asset.ErrSwapRefunded) {
+		t.Fatalf("refunded after a reorg: error %v", err)
+	}
+	if len(wallet.rf.noRefund) != 0 {
+		t.Fatal("a refunded contract is still remembered")
 	}
 }

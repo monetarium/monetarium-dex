@@ -873,17 +873,28 @@ masters:
 	return nil, errors.New("no private key found for address")
 }
 
+// errTxConflicted is returned for a wallet transaction with negative
+// confirmations: one that conflicts with it is in a block.
+var errTxConflicted = errors.New("transaction conflicts with a mined one")
+
 // GetWalletTransaction retrieves the JSON-RPC gettransaction result.
 func (wc *rpcClient) GetWalletTransaction(txHash *chainhash.Hash) (*GetTransactionResult, error) {
-	tx := new(GetTransactionResult)
-	err := wc.call(methodGetTransaction, anylist{txHash.String()}, tx)
+	var tx struct {
+		GetTransactionResult
+		Confirmations int64 `json:"confirmations"`
+	}
+	err := wc.call(methodGetTransaction, anylist{txHash.String()}, &tx)
 	if err != nil {
 		if IsTxNotFoundErr(err) {
 			return nil, asset.CoinNotFoundError
 		}
 		return nil, err
 	}
-	return tx, nil
+	if tx.Confirmations < 0 {
+		return nil, fmt.Errorf("%w: %s has %d confirmations", errTxConflicted, txHash, tx.Confirmations)
+	}
+	tx.GetTransactionResult.Confirmations = uint64(tx.Confirmations)
+	return &tx.GetTransactionResult, nil
 }
 
 // WalletUnlock unlocks the wallet.
