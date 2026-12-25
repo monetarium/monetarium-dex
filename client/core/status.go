@@ -123,7 +123,7 @@ func conflictResolver(ours, servers order.MatchStatus) matchConflictResolver {
 // resolveConflictWithServerData compares the match status with the server's
 // match_status data. The trackedTrade.mtx is locked for the duration of
 // resolution. If the conflict cannot be resolved, the match will be
-// self-revoked.
+// self-revoked, unless it is a missed audit that did not refuse the contract.
 func (c *Core) resolveConflictWithServerData(dc *dexConnection, trade *trackedTrade, match *matchTracker, srvData *msgjson.MatchStatusResult) {
 	srvStatus := order.MatchStatus(srvData.Status)
 	if srvStatus < order.MatchComplete && !srvData.Active {
@@ -195,7 +195,10 @@ func resolveMissedMakerAudit(dc *dexConnection, trade *trackedTrade, match *matc
 	go func() {
 		err := trade.auditContract(match, srvData.MakerSwap, srvData.MakerContract, srvData.MakerTxData)
 		if err != nil {
-			dc.log.Errorf("auditContract error during match status resolution (revoking match). %s: %v", logID, err)
+			dc.log.Errorf("auditContract error during match status resolution. %s: %v", logID, err)
+			if !errors.Is(err, errAuditRefused) {
+				return // most likely not found, or no way to look: the next audit may pass
+			}
 			trade.mtx.Lock()
 			defer trade.mtx.Unlock()
 			if match.Status != order.NewlyMatched {
@@ -241,7 +244,10 @@ func resolveMissedTakerAudit(dc *dexConnection, trade *trackedTrade, match *matc
 	go func() {
 		err := trade.auditContract(match, srvData.TakerSwap, srvData.TakerContract, srvData.TakerTxData)
 		if err != nil {
-			dc.log.Errorf("auditContract error during match status resolution (revoking match). %s: %v", logID, err)
+			dc.log.Errorf("auditContract error during match status resolution. %s: %v", logID, err)
+			if !errors.Is(err, errAuditRefused) {
+				return // most likely not found, or no way to look: the next audit may pass
+			}
 			trade.mtx.Lock()
 			defer trade.mtx.Unlock()
 			if match.Status != order.MakerSwapCast {

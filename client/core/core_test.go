@@ -1845,7 +1845,14 @@ func (drv *tDriver) Open(cfg *asset.WalletConfig, logger dex.Logger, net dex.Net
 	return drv.wallet, nil
 }
 
+// tDecodeCoinID replaces the drivers' fixed string in a test that sets it. Atomic,
+// as a goroutine of an earlier test may still be logging a coin.
+var tDecodeCoinID atomic.Pointer[func(coinID []byte) (string, error)]
+
 func (drv *tDriver) DecodeCoinID(coinID []byte) (string, error) {
+	if decode := tDecodeCoinID.Load(); decode != nil {
+		return (*decode)(coinID)
+	}
 	return drv.decodedCoinID, nil
 }
 
@@ -9021,7 +9028,7 @@ func TestConfirmRedemption(t *testing.T) {
 			matchStatus:          order.MakerRedeemed,
 			matchSide:            order.Maker,
 			confirmRedemptionErr: asset.ErrSwapRefunded,
-			expectedStatus:       order.MatchConfirmed,
+			expectedStatus:       order.TakerSwapCast, // our swap is refunded later
 			expectedNotifications: []*note{
 				{
 					severity: db.ErrorLevel,

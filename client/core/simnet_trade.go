@@ -22,6 +22,7 @@ package core
 //   restart dcr-harness and dcrdex-harness. stop dcrdex before dcr harness
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -108,6 +109,9 @@ var testLookup = map[string]func(s *simulationTest) error{
 	"makerghost":    testMakerGhostingAfterTakerRedeem,
 	"orderstatus":   testOrderStatusReconciliation,
 	"resendpending": testResendPendingRequests,
+	"refundlost":    func(s *simulationTest) error { return s.testRefundRace(true, false) },
+	"refundlostoff": func(s *simulationTest) error { return s.testRefundRace(true, true) },
+	"refundwon":     func(s *simulationTest) error { return s.testRefundRace(false, false) },
 }
 
 func SimTests() []string {
@@ -121,6 +125,18 @@ func SimTests() []string {
 		"makerghost",
 		"orderstatus",
 		"resendpending",
+		"refundwon",
+	}
+}
+
+// SlowSimTests are the tests that --all leaves out. They take 2 to 13 minutes for
+// each role, as the client may wait ten minutes for its next search. Run them by
+// name on varbtc and varltc before a wallet pins a newer commit of this
+// repository.
+func SlowSimTests() []string {
+	return []string{
+		"refundlost",
+		"refundlostoff",
 	}
 }
 
@@ -293,12 +309,7 @@ func (s *simulationTest) startClients() error {
 		}
 		c.log.Infof("Setting up client %s with wallets %s and %s.", c.name, walletNames[0], walletNames[1])
 
-		c.wg.Add(1)
-		go func() {
-			defer c.wg.Done()
-			c.core.Run(s.ctx)
-		}()
-		<-c.core.Ready()
+		c.run(s.ctx)
 
 		// init app
 		_, err = c.core.InitializeClient(c.appPass, nil)
@@ -582,6 +593,390 @@ func testMakerGhostingAfterTakerRedeem(s *simulationTest) error {
 	defer s.client2.filteredConn.requestFilter.Store(func(string) error { return nil })
 
 	return s.simpleTradeTest(qty, rate, order.MatchConfirmed)
+}
+
+// quoteNode is the node, alpha or beta, that the client's quote wallet follows,
+// empty if it is neither.
+func (client *simulationClient) quoteNode() string {
+	switch {
+	case client.QuoteWalletType == WTSPVNative, client.QuoteWalletType == WTCoreClone && client.QuoteNode == "gamma":
+		return "alpha"
+	case client.QuoteWalletType == WTCoreClone && (client.QuoteNode == "beta" || client.QuoteNode == "delta"):
+		return "beta"
+	}
+	return ""
+}
+
+// testRefundRace has the taker's refund race the maker's redemption, which the
+// server is not told of. The taker's swap is on the quote chain, whose two nodes
+// are cut apart once it is mined: the maker redeems it on one side, the taker
+// refunds it on the other, and the longer chain wins when they are joined again.
+//
+// If the redemption wins, the taker must find it and redeem the maker's swap, also
+// when its client was restarted before the nodes were joined. If the refund wins,
+// the taker's match must end, and the maker refunds. The maker's redemption is
+// then of two swaps, only one of which the taker refunds: the maker must redeem the
+// other again, alone, and the taker must find that.
+//
+// It needs a BTC or LTC quote wallet on each node, the default RPC wallets or
+// --quote1type spv with --quote2node beta. Without, the test that --all runs is
+// skipped and the others fail. No other miner may run on the quote chain
+// (NOMINER=1 for its harness).
+func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error) {
+	maker, taker := s.client1, s.client2
+	if !s.client1IsMaker {
+		maker, taker = taker, maker
+	}
+	makerNode, takerNode := maker.quoteNode(), taker.quoteNode()
+	if s.quote.id != btc.BipID && s.quote.id != ltc.BipID || makerNode == "" || takerNode == "" || makerNode == takerNode {
+		err := fmt.Errorf("the refund race needs a btc or ltc quote wallet on each node, not %s on %q and %q",
+			s.quote.symbol, makerNode, takerNode)
+		if redemptionWins {
+			return err
+		}
+		s.log.Infof("SKIPPED: %v", err)
+		return nil
+	}
+	maker.isSeller, taker.isSeller = true, false
+	beaten := maker
+	if redemptionWins {
+		beaten = taker
+	}
+	beaten.quoteTxLoses = beaten.QuoteWalletType == WTSPVNative
+	defer func() { beaten.quoteTxLoses = false }()
+
+	quote, base := newHarnessCtrl(s.quote.id), newHarnessCtrl(s.base.id)
+	// The beta node's own mining address is in its default wallet, a client's.
+	minerAddr, err := quote.output(s.ctx, "./alpha", "getnewaddress")
+	if err != nil {
+		return fmt.Errorf("no address to mine to: %w", err)
+	}
+	mine := func(node string, n int) error {
+		return quote.run(s.ctx, "./"+node, "generatetoaddress", strconv.Itoa(n), minerAddr)
+	}
+	cfg, err := config.Parse(filepath.Join(dextestDir, s.quote.symbol, "alpha", "alpha.conf"))
+	if err != nil {
+		return err
+	}
+	join := func() error {
+		if err := quote.run(s.ctx, "./beta", "setnetworkactive", "true"); err != nil {
+			return err
+		}
+		if err := quote.run(s.ctx, "./beta", "addnode", "127.0.0.1:"+cfg["port"], "onetry"); err != nil {
+			return err
+		}
+		if !tryUntil(s.ctx, 90*time.Second, func() bool {
+			alpha, err1 := quote.output(s.ctx, "./alpha", "getbestblockhash")
+			beta, err2 := quote.output(s.ctx, "./beta", "getbestblockhash")
+			return err1 == nil && err2 == nil && alpha == beta
+		}) {
+			return errors.New("the nodes are not on one chain")
+		}
+		return nil
+	}
+
+	// The maker does nothing by itself once its swap is out, and never tells the
+	// server of a redemption, which would pass the secret on to the taker.
+	maker.filteredConn.requestFilter.Store(func(route string) error {
+		switch route {
+		case msgjson.InitRoute:
+			maker.disableWallets()
+		case msgjson.RedeemRoute:
+			return errors.New("held back by the test")
+		}
+		return nil
+	})
+	defer func() {
+		maker.filteredConn.requestFilter.Store(func(string) error { return nil })
+		maker.enableWallets()
+	}()
+
+	nMatches := 1
+	if !redemptionWins {
+		nMatches = 2
+	}
+	makerOrder, takerOrders, err := s.placeRaceOrders(maker, taker, nMatches)
+	if err != nil {
+		return err
+	}
+	takerOrder := takerOrders[0]
+	monitor, ctx := errgroup.WithContext(s.ctx)
+	monitor.Go(func() error {
+		return s.monitorOrderMatchingAndTradeNeg(ctx, maker, makerOrder, order.TakerSwapCast)
+	})
+	monitor.Go(func() error {
+		return s.monitorOrderMatchingAndTradeNeg(ctx, taker, takerOrder, order.TakerSwapCast)
+	})
+	if err := monitor.Wait(); err != nil {
+		return err
+	}
+	s.waitALittleBit()
+	if !redemptionWins { // else the taker's balance is checked once, at the end
+		taker.expectBalanceDiffs[s.quote.id] *= int64(nMatches) // only the first order is monitored
+		for _, client := range s.clients {
+			if err := s.assertBalanceChanges(client, false); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Mine the taker's swap for good, then cut the nodes apart.
+	if err := mine("alpha", 1); err != nil {
+		return err
+	}
+	if err := join(); err != nil {
+		return err
+	}
+	if err := quote.run(s.ctx, "./beta", "setnetworkactive", "false"); err != nil {
+		return err
+	}
+	joined := false
+	defer func() {
+		if !joined {
+			if joinErr := join(); joinErr != nil {
+				s.log.Errorf("Error joining the nodes again: %v", joinErr)
+			}
+		}
+	}()
+
+	oneMatch := func(client *simulationClient, orderID string) (*trackedTrade, *matchTracker, error) {
+		tracker, err := client.findOrder(orderID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if tracker == nil {
+			return nil, nil, fmt.Errorf("client %s has dropped its order as finished", client.name)
+		}
+		tracker.mtx.RLock()
+		defer tracker.mtx.RUnlock()
+		if len(tracker.matches) != 1 {
+			return nil, nil, fmt.Errorf("client %s has %d matches, want 1", client.name, len(tracker.matches))
+		}
+		for _, match := range tracker.matches {
+			return tracker, match, nil
+		}
+		return nil, nil, nil // unreachable
+	}
+	takerTracker, takerMatch, err := oneMatch(taker, takerOrder)
+	if err != nil {
+		return err
+	}
+	matchIDs := []order.MatchID{takerMatch.MatchID}
+	var otherTracker *trackedTrade // of the swap that the taker does not refund
+	var otherMatch *matchTracker
+	if nMatches == 2 {
+		if otherTracker, otherMatch, err = oneMatch(taker, takerOrders[1]); err != nil {
+			return err
+		}
+		otherTracker.tickLock.Lock()
+		otherMatch.nextRefund = time.Now().Add(time.Hour)
+		otherTracker.tickLock.Unlock()
+		matchIDs = append(matchIDs, otherMatch.MatchID)
+	}
+
+	// The maker redeems on its side, past its core, whose wallets are disabled.
+	makerTracker, err := maker.findOrder(makerOrder)
+	if err != nil {
+		return err
+	}
+	if makerTracker == nil {
+		return errors.New("the maker has dropped its order as finished")
+	}
+	var makerMatches []*matchTracker // as in matchIDs
+	var redemptions []*asset.Redemption
+	makerTracker.mtx.RLock()
+	for _, matchID := range matchIDs {
+		match := makerTracker.matches[matchID]
+		if match == nil || match.counterSwap == nil {
+			makerTracker.mtx.RUnlock()
+			return fmt.Errorf("the maker has not audited the taker's swap of match %s", matchID)
+		}
+		makerMatches = append(makerMatches, match)
+		redemptions = append(redemptions, &asset.Redemption{Spends: match.counterSwap, Secret: match.MetaData.Proof.Secret})
+	}
+	makerTracker.mtx.RUnlock()
+	makerMatch := makerMatches[0]
+	redeemCoins, redeemCoin, _, err := makerTracker.wallets.toWallet.Redeem(&asset.RedeemForm{
+		Redemptions: redemptions, FeeSuggestion: 10})
+	if err != nil {
+		return fmt.Errorf("the maker's redemption: %w", err)
+	}
+	s.log.Infof("The maker has redeemed %d swaps on the %s node: %s.", len(redemptions), makerNode, redeemCoin)
+
+	// The taker refunds on its side. The new median time comes with these blocks,
+	// so the refund is in none of them.
+	takerTracker.mtx.Lock()
+	takerMatch.swapErr = nil // set by the monitor
+	lockTime := takerMatch.matchTime().Add(takerTracker.lockTimeTaker)
+	qty, rate := takerMatch.Quantity, takerMatch.Rate
+	takerTracker.mtx.Unlock()
+	select {
+	case <-time.After(time.Until(lockTime) + 2*time.Second):
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+	if err := mine(takerNode, 6); err != nil {
+		return err
+	}
+	proofCoins := func(tracker *trackedTrade, match *matchTracker) (refund, redeem order.CoinID) {
+		tracker.mtx.RLock()
+		defer tracker.mtx.RUnlock()
+		return match.MetaData.Proof.RefundCoin, match.MetaData.Proof.TakerRedeem
+	}
+	if !tryUntil(s.ctx, 90*time.Second, func() bool {
+		refund, _ := proofCoins(takerTracker, takerMatch)
+		return len(refund) != 0
+	}) {
+		return errors.New("the taker has not refunded")
+	}
+	s.log.Infof("The taker has refunded on the %s node.", takerNode)
+
+	if restart {
+		if err := taker.restart(s.ctx); err != nil {
+			return fmt.Errorf("restarting the taker: %w", err)
+		}
+		if takerTracker, takerMatch, err = oneMatch(taker, takerOrder); err != nil {
+			return err
+		}
+	}
+
+	winner, loser, blocks := makerNode, takerNode, 8 // to the 6 on the taker's side
+	if !redemptionWins {
+		winner, loser, blocks = takerNode, makerNode, 2
+	}
+	s.log.Infof("The %s node's chain wins over the %s node's.", winner, loser)
+	if !redemptionWins {
+		if err := mine(loser, 1); err != nil {
+			return err
+		}
+	}
+	if err := mine(winner, blocks); err != nil {
+		return err
+	}
+	if err := join(); err != nil {
+		return err
+	}
+	joined = true
+
+	// Blocks on both chains let the taker's transactions confirm. The taker's client
+	// may search for the redemption only every ten minutes.
+	joinedAt := time.Now()
+	ended := tryUntil(s.ctx, 13*time.Minute, func() bool {
+		if err := errors.Join(base.mineBlocks(s.ctx, 1), quote.mineBlocks(s.ctx, 1)); err != nil {
+			s.log.Errorf("Mine error: %v", err)
+		}
+		time.Sleep(5 * time.Second * sleepFactor)
+		return !takerTracker.isActive()
+	})
+	s.log.Infof("Waited %v for the taker's match to end.", time.Since(joinedAt).Round(time.Second))
+	refund, redeem := proofCoins(takerTracker, takerMatch)
+	if !ended || redemptionWins != (len(redeem) != 0) || redemptionWins != (len(refund) == 0) {
+		return fmt.Errorf("the redemption won: %t, but the taker's match ended: %t, redeemed: %t, refund on record: %t",
+			redemptionWins, ended, len(redeem) != 0, len(refund) != 0)
+	}
+	s.waitALittleBit()
+
+	// tellMaker tells the maker's core of the redemption it was kept from sending.
+	tellMaker := func() error {
+		makerTracker.mtx.Lock()
+		defer makerTracker.mtx.Unlock()
+		for i, match := range makerMatches {
+			match.swapErr = nil
+			match.Status = order.MakerRedeemed
+			match.MetaData.Proof.MakerRedeem = order.CoinID(redeemCoins[i])
+			if err := makerTracker.db.UpdateMatch(&match.MetaMatch); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if !redemptionWins {
+		taker.expectBalanceDiffs = map[uint32]int64{s.base.id: 0, s.quote.id: int64(calc.BaseToQuote(rate, qty))}
+		if err := s.assertBalanceChanges(taker, true); err != nil {
+			return err
+		}
+		if err := tellMaker(); err != nil {
+			return err
+		}
+		maker.enableWallets()
+		if !tryUntil(s.ctx, 7*time.Minute, func() bool { // a failed check waits five
+			quote.mineBlocks(s.ctx, 1)
+			time.Sleep(2 * time.Second * sleepFactor)
+			makerTracker.mtx.RLock()
+			defer makerTracker.mtx.RUnlock()
+			return makerMatch.Status == order.TakerSwapCast
+		}) {
+			return errors.New("the maker does not see that its redemption was beaten")
+		}
+
+		// The maker redeems the other swap again, and is paid for that one alone.
+		before := maker.balances
+		again := makerMatches[1]
+		if !tryUntil(s.ctx, 7*time.Minute, func() bool {
+			quote.mineBlocks(s.ctx, 1)
+			time.Sleep(2 * time.Second * sleepFactor)
+			makerTracker.mtx.RLock()
+			defer makerTracker.mtx.RUnlock()
+			return again.Status == order.MatchConfirmed && !bytes.Equal(again.MetaData.Proof.MakerRedeem, redeemCoins[1])
+		}) {
+			return errors.New("the maker has not redeemed the other swap again")
+		}
+		s.waitALittleBit()
+		if err := s.updateBalances(maker); err != nil {
+			return err
+		}
+		got, want := float64(maker.balances[s.quote.id])-float64(before[s.quote.id]), float64(calc.BaseToQuote(rate, qty))
+		if got < want*0.95 || got > want {
+			return fmt.Errorf("the maker is paid %.0f for the other swap, want up to %.0f", got, want)
+		}
+		// The maker's refund may be in the new balance already.
+		maker.balances[s.base.id] = before[s.base.id]
+		if !tryUntil(s.ctx, 13*time.Minute, func() bool { // as for the search above
+			base.mineBlocks(s.ctx, 1)
+			quote.mineBlocks(s.ctx, 1)
+			time.Sleep(2 * time.Second * sleepFactor)
+			return !otherTracker.isActive()
+		}) {
+			return errors.New("the taker's other match does not end")
+		}
+		if refund, redeem := proofCoins(otherTracker, otherMatch); len(refund) != 0 || len(redeem) == 0 {
+			return fmt.Errorf("the taker's other match: refunded: %t, redeemed: %t", len(refund) != 0, len(redeem) != 0)
+		}
+
+		// Not checkAndWaitForRefunds, which checks nothing if the client has refunded
+		// and dropped the order already.
+		if !tryUntil(s.ctx, 3*time.Minute, func() bool {
+			base.mineBlocks(s.ctx, 1)
+			time.Sleep(2 * time.Second * sleepFactor)
+			refund, _ := proofCoins(makerTracker, makerMatch)
+			return len(refund) != 0
+		}) {
+			return errors.New("the maker has not refunded")
+		}
+		base.mineBlocks(s.ctx, 1)
+		s.waitALittleBit()
+		maker.expectBalanceDiffs = map[uint32]int64{s.base.id: int64(qty), s.quote.id: 0}
+		return s.assertBalanceChanges(maker, true)
+	}
+	taker.expectBalanceDiffs[s.base.id] += int64(qty)
+	if err := s.assertBalanceChanges(taker, false); err != nil {
+		return err
+	}
+
+	// The maker's match has to end as well.
+	if err := tellMaker(); err != nil {
+		return err
+	}
+	maker.enableWallets()
+	if !tryUntil(s.ctx, 2*time.Minute, func() bool {
+		quote.mineBlocks(s.ctx, 1)
+		time.Sleep(2 * time.Second * sleepFactor)
+		return !makerTracker.isActive()
+	}) {
+		return errors.New("the maker's match does not end")
+	}
+	return nil
 }
 
 // TestOrderStatusReconciliation simulates a few conditions that could cause a
@@ -906,6 +1301,8 @@ Client 2 placing Order 3:
 	if err != nil {
 		return fmt.Errorf("client 2 initialize error: %w", err)
 	}
+	// initialize made a new connection, which the later tests' filters must be on.
+	s.client2.replaceConns()
 	// Reset loggedIn so Login re-runs resolveActiveTrades, which loads
 	// orders from the db into the new dexConnection created by initialize.
 	s.client2.core.loginMtx.Lock()
@@ -1175,6 +1572,34 @@ func (s *simulationTest) placeTestOrders(qty, rate uint64) (string, string, erro
 	}
 
 	return c1OrderID, c2OrderID, nil
+}
+
+// placeRaceOrders places one order of the maker and n orders of the taker, a lot
+// each, that all match it in one epoch.
+func (s *simulationTest) placeRaceOrders(maker, taker *simulationClient, n int) (makerOrder string, takerOrders []string, err error) {
+	for _, client := range s.clients {
+		if err := s.updateBalances(client); err != nil {
+			return "", nil, err
+		}
+		client.expectBalanceDiffs = map[uint32]int64{s.base.id: 0, s.quote.id: 0}
+	}
+	rate := 250 * s.rateStep
+	if makerOrder, err = s.placeOrder(maker, uint64(n)*s.lotSize, rate, false); err != nil {
+		return "", nil, err
+	}
+	epochLen := int64(maker.dc().marketEpochDuration(s.marketName))
+	if epochLen == 0 {
+		return "", nil, fmt.Errorf("no epoch duration for market %s", s.marketName)
+	}
+	time.Sleep(time.Duration(epochLen-time.Now().UnixMilli()%epochLen+250) * time.Millisecond)
+	for range n {
+		takerOrder, err := s.placeOrder(taker, s.lotSize, rate, false)
+		if err != nil {
+			return "", nil, err
+		}
+		takerOrders = append(takerOrders, takerOrder)
+	}
+	return makerOrder, takerOrders, nil
 }
 
 func (s *simulationTest) monitorOrderMatchingAndTradeNeg(ctx context.Context, client *simulationClient, orderID string, finalStatus order.MatchStatus) error {
@@ -1566,6 +1991,13 @@ func (hc *harnessCtrl) run(ctx context.Context, cmd string, args ...string) erro
 	return nil
 }
 
+func (hc *harnessCtrl) output(ctx context.Context, cmd string, args ...string) (string, error) {
+	command := exec.CommandContext(ctx, cmd, args...)
+	command.Dir = hc.dir
+	r, err := command.Output()
+	return strings.TrimSpace(string(r)), err
+}
+
 func (hc *harnessCtrl) mineBlocks(ctx context.Context, n uint32) error {
 	return hc.run(ctx, "./mine-alpha", fmt.Sprintf("%d", n))
 }
@@ -1907,6 +2339,9 @@ type simulationClient struct {
 	core  *Core
 	notes *notificationReader
 
+	dbPath string
+	stop   context.CancelFunc
+
 	psMTX           sync.Mutex
 	processedStatus map[order.MatchID]order.MatchStatus
 
@@ -1917,18 +2352,27 @@ type simulationClient struct {
 	// Update after each test run to perform post-test balance
 	// change validation. Set to nil to NOT perform balance checks.
 	expectBalanceDiffs map[uint32]int64
-	lastOrder          []byte
-	filteredConn       *tConn
+	// quoteTxLoses leaves the immature part out of the quote balance. A native
+	// wallet keeps a transaction of ours that lost to one of the counterparty as
+	// unconfirmed, and counts its output there. It must not be available.
+	quoteTxLoses bool
+	lastOrder    []byte
+	filteredConn *tConn
 }
 
 var clientCounter uint32
 
 func (client *simulationClient) init(ctx context.Context) error {
 	tmpDir, _ := os.MkdirTemp("", "")
+	client.dbPath = filepath.Join(tmpDir, "dex.db")
+	return client.newCore(ctx)
+}
+
+func (client *simulationClient) newCore(ctx context.Context) error {
 	cNum := atomic.AddUint32(&clientCounter, 1)
 	var err error
 	client.core, err = New(&Config{
-		DBPath: filepath.Join(tmpDir, "dex.db"),
+		DBPath: client.dbPath,
 		Net:    dex.Regtest,
 		Logger: dex.StdOutLogger("CORE:"+strconv.Itoa(int(cNum)), client.log.Level()),
 	})
@@ -1938,6 +2382,30 @@ func (client *simulationClient) init(ctx context.Context) error {
 
 	client.notes = client.startNotificationReader(ctx)
 	return nil
+}
+
+// run runs the client's core until ctx or client.stop is called.
+func (client *simulationClient) run(ctx context.Context) {
+	ctx, client.stop = context.WithCancel(ctx)
+	client.wg.Add(1)
+	go func() {
+		defer client.wg.Done()
+		client.core.Run(ctx)
+	}()
+	<-client.core.Ready()
+}
+
+// restart starts a new core on the client's database once the old one is down.
+func (client *simulationClient) restart(ctx context.Context) error {
+	client.log.Infof("Restarting client %s.", client.name)
+	client.stop()
+	client.wg.Wait()
+	if err := client.newCore(ctx); err != nil {
+		return err
+	}
+	client.run(ctx)
+	client.replaceConns()
+	return client.core.Login(client.appPass)
 }
 
 func (client *simulationClient) replaceConns() {
@@ -2131,7 +2599,10 @@ func (s *simulationTest) updateBalances(client *simulationClient) error {
 		if err != nil {
 			return err
 		}
-		client.balances[a.id] = balances.Available + balances.Immature + balances.Locked
+		client.balances[a.id] = balances.Available + balances.Locked
+		if a.id != s.quote.id || !client.quoteTxLoses {
+			client.balances[a.id] += balances.Immature
+		}
 		client.log.Infof("Client %s %s balance: available %s, immature %s, locked %s.", client.name, a.symbol,
 			a.valFmt(balances.Available), a.valFmt(balances.Immature), a.valFmt(balances.Locked))
 		return nil

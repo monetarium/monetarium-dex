@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # step8: the step 8 trade tests on all three VAR markets, no load.
+        # step8: step 8's --all trade tests on all three VAR markets, no load.
         # load: step 9, the trade tests and TestLargeSwapUnderLoad under SKA1 and VAR load.
         run: [step8, load]
     env:
@@ -141,6 +141,8 @@ jobs:
       - name: Start the BTC harness
         timeout-minutes: 15
         working-directory: dex/testing/btc
+        env:
+          NOMINER: 1 # the trade tests mine for themselves, on two chains in the refund race
         run: |
           ./harness.sh </dev/null >/tmp/btc-harness.log 2>&1 || true
           for _ in $(seq 30); do ~/dextest/btc/harness-ctl/alpha getblockcount && ~/dextest/btc/harness-ctl/beta getblockcount && exit 0; sleep 2; done
@@ -150,6 +152,8 @@ jobs:
         if: matrix.run == 'step8'
         timeout-minutes: 15
         working-directory: dex/testing/ltc
+        env:
+          NOMINER: 1
         run: |
           ./harness.sh </dev/null >/tmp/ltc-harness.log 2>&1 || true
           for _ in $(seq 30); do ~/dextest/ltc/harness-ctl/alpha getblockcount && ~/dextest/ltc/harness-ctl/beta getblockcount && exit 0; sleep 2; done

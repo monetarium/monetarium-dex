@@ -508,8 +508,9 @@ func IsCancelMatch(match *order.UserMatch, proof *MatchProof) bool {
 
 // MatchIsActive returns false (i.e. the match is inactive) if any: (1) status
 // is MatchConfirmed OR it is a cancel order match, which is never active, (2)
-// the match is refunded, or (3) it is revoked and this side of the match
-// requires no further action like refund or auto-redeem.
+// the match is refunded and the refund is not RefundUnconfirmed, or (3) it is
+// revoked and this side of the match requires no further action like refund or
+// auto-redeem.
 func MatchIsActive(match *order.UserMatch, proof *MatchProof) bool {
 	// MatchComplete only means inactive if: (a) cancel order match or (b) the
 	// redeem request was accepted for trade orders. A cancel order match starts
@@ -525,9 +526,10 @@ func MatchIsActive(match *order.UserMatch, proof *MatchProof) bool {
 		return false
 	}
 
-	// Refunded matches are inactive regardless of status.
+	// Refunded matches are inactive regardless of status, once the refund cannot
+	// lose to the maker's redemption any more.
 	if len(proof.RefundCoin) > 0 {
-		return false
+		return proof.RefundUnconfirmed
 	}
 
 	// Revoked matches may need to be refunded or auto-redeemed first. With a swap
@@ -637,6 +639,16 @@ type MatchProof struct {
 	// RedemptionFeeConfirmed indicate the fees for this match have been
 	// confirmed and the value added to the trade.
 	RedemptionFeeConfirmed bool
+	// RefundUnconfirmed is true while the taker's refund, sent as RefundCoin,
+	// has no confirmation yet and may lose to the maker's redemption. It is not
+	// part of Encode: the DB stores it under a key of its own.
+	RefundUnconfirmed bool
+
+	// RedeemBeaten is true while our redemption on record cannot be mined any
+	// more, because the counterparty's refund of another match in the same
+	// transaction won, and this match has not been redeemed again. It is stored
+	// like RefundUnconfirmed.
+	RedeemBeaten bool
 }
 
 func boolByte(b bool) []byte {

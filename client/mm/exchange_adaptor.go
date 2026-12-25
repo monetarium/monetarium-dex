@@ -2716,7 +2716,24 @@ func (p *pendingDEXOrder) updateState(o *core.Order, getTx func(uint32, string) 
 	}
 
 	processTxs(fromAsset, p.swaps, swaps, p.swapCoinIDToTxID)
+	// A redemption or refund leaves the order if the counterparty's transaction has
+	// beaten it, or if another one was made since the wallet had lost it.
+	dropGone := func(txs map[string]*asset.WalletTransaction, coinIDs map[string]bool, coinIDToTxID map[string]string) {
+		for coinID, txID := range coinIDToTxID {
+			if tx := txs[txID]; !coinIDs[coinID] && (tx == nil || !tx.Confirmed) {
+				delete(txs, txID)
+			}
+		}
+		// Another match may still have a coin in that transaction: look it up again.
+		for coinID, txID := range coinIDToTxID {
+			if txs[txID] == nil {
+				delete(coinIDToTxID, coinID)
+			}
+		}
+	}
+	dropGone(p.redeems, redeems, p.redeemCoinIDToTxID)
 	processTxs(toAsset, p.redeems, redeems, p.redeemCoinIDToTxID)
+	dropGone(p.refunds, refunds, p.refundCoinIDToTxID)
 	processTxs(fromAsset, p.refunds, refunds, p.refundCoinIDToTxID)
 
 	dexEffects, cexEffects := dexOrderEffects(o, p.swaps, p.redeems, p.refunds, p.counterTradeRate, baseTraits, quoteTraits)

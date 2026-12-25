@@ -62,7 +62,7 @@ func run() error {
 	flag.BoolVar(&list, "list", false, "list available tests")
 	flag.BoolVar(&debug, "debug", false, "log at logging level debug")
 	flag.BoolVar(&trace, "trace", false, "log at logging level trace")
-	flag.BoolVar(&all, "all", false, "run all tests for the asset")
+	flag.BoolVar(&all, "all", false, "run all tests for the asset but the slow ones, see --list. test names given with it are ignored")
 	flag.Var(&except, "except", "can only be used with the \"all\" flag and removes unwanted tests. multiple --except flags OK")
 	flag.BoolVar(&runOnce, "runonce", false, "some tests will run twice to swap maker/taker. Set to only run once. default is false")
 	flag.Parse()
@@ -70,6 +70,9 @@ func run() error {
 	if list {
 		for _, s := range core.SimTests() {
 			fmt.Println(s)
+		}
+		for _, s := range core.SlowSimTests() {
+			fmt.Println(s, "(not in --all)")
 		}
 		return nil
 	}
@@ -99,7 +102,7 @@ func run() error {
 	tests = append(tests, flag.Args()...)
 
 	// Check that all test names are valid.
-	allTests := core.SimTests()
+	allTests := append(core.SimTests(), core.SlowSimTests()...)
 	var containsAll bool
 	if len(tests) == 0 {
 		tests = []string{"success"}
@@ -144,7 +147,7 @@ func run() error {
 	}
 
 	if all || containsAll {
-		tests = allTests
+		tests = core.SimTests()
 		if len(except) > 0 {
 			for i := len(tests) - 1; i >= 0; i-- {
 				for _, ex := range except {

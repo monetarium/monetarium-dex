@@ -355,8 +355,8 @@ func waitForAudits(t *testing.T, before int) {
 	}
 }
 
-// TestLateFailedAudit checks that a match status audit that fails revokes the
-// match, unless the match has moved on by another audit meanwhile.
+// TestLateFailedAudit checks that a match status audit that refuses the contract
+// revokes the match, unless the match has moved on by another audit meanwhile.
 func TestLateFailedAudit(t *testing.T) {
 	for _, side := range []order.MatchSide{order.Taker, order.Maker} {
 		for _, movedOn := range []bool{false, true} {
