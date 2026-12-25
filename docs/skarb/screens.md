@@ -15,8 +15,8 @@ key in `en.go` and `uk.go`, the locales Skarb shows
 
 Versions read, each citation linking to the file at that commit:
 
-- DEX = this repository, `main` at `c5ba192e`
-- SKARB = `skarb-wallet` `97cac0ab` (main)
+- DEX = this repository, `main` at `c5ba192e`; steps 6 and 7 at `fdc27ee7`
+- SKARB = `skarb-wallet` `97cac0ab` (main); `libwallet/trading_matches_dex.go` at `852b339a`
 - CP = Cryptopower `8c4ca8b6` (master), whose DEX screens (`ui/page/dcrdex`) Skarb removed; the
   basis for the screens below. Bison's web screens (DEX `client/webserver`) are a second reference.
 
@@ -397,11 +397,11 @@ step 1's refusal names a screen that is not there.
 - **Limit text:** a limit order stays in the book only while Skarb runs and is online; once Skarb
   has been offline for the server's broadcast timeout, the server removes it (DEX
   [`server/auth/auth.go:389-392`][dex:server/auth/auth.go:389-392],
-  [`server/dex/dex.go:943`][dex:server/dex/dex.go:943]). The text names no figure, since core does
+  [`server/dex/dex.go:954`][dex:server/dex/dex.go:954]). The text names no figure, since core does
   not export the server's timeout (DCRDEX's default is 12 minutes,
   [`server/cmd/dcrdex/config.go:56`][dex:server/cmd/dcrdex/config.go:56]).
 - **Immediate**, a checkbox on the limit form (core's `TifNow`,
-  [`client/core/types.go:1047`][dex:client/core/types.go:1047]): the order fills now at its price
+  [`client/core/types.go:1049`][dex:client/core/types.go:1049]): the order fills now at its price
   or better, and the rest is not booked.
 - **Market order.** It goes out as a limit order with core's `TifNow`, at its price limit: the price
   of the last book level its lots take, among the asks for a buy and the bids for a sell
@@ -427,9 +427,9 @@ step 1's refusal names a screen that is not there.
   shows them, for a market order also its price limit and "If the price moves before the order is
   matched, it may fill at a worse price, but never past the price limit, or fill in part or not at
   all.", and asks for the startup passphrase, passed to `Trade`
-  ([`client/core/core.go:5868`][dex:client/core/core.go:5868]). An empty password works only while
-  both wallets are unlocked ([`:5954-5958`][dex:client/core/core.go:5954-5958],
-  [`:2198-2201`][dex:client/core/core.go:2198-2201]), and Skarb's lock after a send locks the
+  ([`client/core/core.go:5980`][dex:client/core/core.go:5980]). An empty password works only while
+  both wallets are unlocked ([`:6082-6086`][dex:client/core/core.go:6082-6086],
+  [`:2261-2264`][dex:client/core/core.go:2261-2264]), and Skarb's lock after a send locks the
   trading account (plan.md step 5). CP also asked each time (CP
   [`ui/page/dcrdex/market.go:1679-1716`][cp:ui/page/dcrdex/market.go:1679-1716]). Core's refusal, if
   any, shows in the dialog. The quantity and the price passed to `Trade` are the ones the dialog was
@@ -443,11 +443,12 @@ step 1's refusal names a screen that is not there.
   ([`client/asset/btc/btc.go:2510-2520`][dex:client/asset/btc/btc.go:2510-2520]).
 - **In place of the form**, as CP had overlays
   ([`ui/page/dcrdex/market.go:809-848`][cp:ui/page/dcrdex/market.go:809-848]): the VARDEX account
-  disabled, with a link to Bond; the server not reached; no bond posted yet, with a link to Bond; a
-  bond waiting for confirmations, with the count; suspended (step 2), with a link to Bond; the
-  market's BTC or LTC wallet still syncing. When more than one applies, one
-  shows, in the order the approved screens set. CP's login and add-wallet
-  overlays are not needed: plan.md step 5 logs in at start and creates the wallets at turn-on.
+  disabled, with a link to Bond; the server not reached; no live or pending bond, while the
+  effective tier is below 1 and there are no penalties, with a link to Bond; a bond waiting for
+  confirmations while the effective tier is below 1, with the count; suspended (step 2), with a link
+  to Bond; either of the market's two wallets still syncing, VAR included. When more than one
+  applies, one shows, in the order the approved screens set. CP's login and add-wallet overlays are
+  not needed: plan.md step 5 logs in at start and creates the wallets at turn-on.
 
 **Tests:**
 
@@ -479,16 +480,16 @@ step 1's refusal names a screen that is not there.
 - **Open orders:** CP's columns (CP
   [`ui/page/dcrdex/market.go:1299-1300`][cp:ui/page/dcrdex/market.go:1299-1300]): kind and side,
   pair, age, price, quantity, filled, settled and status, with a cancel button on a booked order
-  (`Cancel`, DEX [`client/core/core.go:6619`][dex:client/core/core.go:6619]). **History:** canceled,
-  revoked or executed orders with no active match; an order with an active match stays open (CP's
-  lists, [`ui/page/dcrdex/market.go:1906-1941`][cp:ui/page/dcrdex/market.go:1906-1941]). A limit
-  order the server removed while Skarb was offline shows there as revoked: core takes the status the
-  server reports when it reconnects
-  ([`client/core/core.go:1052-1113`][dex:client/core/core.go:1052-1113]). So do a suspended
-  account's booked orders: the server unbooks them as revoked
+  (`Cancel`, DEX [`client/core/core.go:6744`][dex:client/core/core.go:6744]). An order still in its
+  epoch is here too, with no cancel button. **History:** canceled, revoked or executed orders with
+  no active match; an order with an active match stays open (CP's lists,
+  [`ui/page/dcrdex/market.go:1906-1941`][cp:ui/page/dcrdex/market.go:1906-1941]). A limit order the
+  server removed while Skarb was offline shows there as revoked: core takes the status the server
+  reports when it reconnects ([`client/core/core.go:1067-1134`][dex:client/core/core.go:1067-1134]).
+  So do a suspended account's booked orders: the server unbooks them as revoked
   ([`server/auth/auth.go:1031-1033`][dex:server/auth/auth.go:1031-1033],
-  [`server/market/market.go:2211-2214`][dex:server/market/market.go:2211-2214]), and core marks
-  them revoked ([`client/core/core.go:8633-8639`][dex:client/core/core.go:8633-8639]).
+  [`server/market/market.go:2211-2214`][dex:server/market/market.go:2211-2214]), and core marks them
+  revoked ([`client/core/core.go:8915-8921`][dex:client/core/core.go:8915-8921]).
 - **Market orders.** Core stores the order step 6 sends as an immediate limit order, so its kind
   here is "Limit (immediate)", as for a limit order with Immediate ticked, and its price is the
   price limit; its matches show the prices it filled at.
@@ -504,12 +505,14 @@ step 1's refusal names a screen that is not there.
   rate, the state in words (from the match status,
   [`dex/order/match.go:76-97`][dex:dex/order/match.go:76-97], with revoked and refunded), the
   transactions so far (swap, the counterparty's swap, redeems, refund), and for an active match two
-  times, from the match time and the lock times ([`dex/asset.go:65-80`][dex:dex/asset.go:65-80]):
+  times, from the match time and the lock times ([`dex/asset.go:75-96`][dex:dex/asset.go:75-96]):
   the redeem deadline, by which Skarb must redeem the counterparty's contract (for a maker, the
   taker's lock time less plan.md step 4's margin of 1/8 of it, 7 hours after the match on mainnet;
   for a taker, the maker's lock time, 20 hours after), and the refund time of the user's own
   contract (20 hours after the match for a maker, 8 for a taker). Core's `Match` carries no lock
-  time, so Skarb computes both.
+  time, so Skarb computes both: the redeem deadline as plan.md step 6's warnings do (`redeemBy`,
+  SKARB [`libwallet/trading_matches_dex.go:59-70`][skarb:libwallet/trading_matches_dex.go:59-70]),
+  the refund time from the same lock times.
 
 **Tests:**
 
@@ -517,9 +520,9 @@ step 1's refusal names a screen that is not there.
   active and has a refund coin reads refunded; on mainnet a maker's active match matched at T shows
   a redeem deadline of T + 7 hours and a refund time of T + 20 hours, a taker's T + 20 and T + 8
   hours.
-- **`TestOrderLists`.** Booked orders and any order with an active match are open, an executed one
-  reading Settling; canceled, revoked and executed orders with no active match are history, an
-  immediate one with nothing filled reading No match.
+- **`TestOrderLists`.** Orders in their epoch, with no cancel button, booked orders and any order
+  with an active match are open, an executed one reading Settling; canceled, revoked and executed
+  orders with no active match are history, an immediate one with nothing filled reading No match.
 
 **Check**, by hand on the harnesses: a match moves through its states on screen to complete; a
 limit order booked, Skarb quit for longer than the harness's 1-minute broadcast timeout, then
@@ -613,33 +616,33 @@ Coinpaprika's two "LTC" entries, fetched on 2026-11-29.
 [dex:client/core/bond.go:433-454]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/bond.go#L433-L454
 [dex:client/core/bond.go:646-648]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/bond.go#L646-L648
 [dex:client/core/bookie.go:535]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/bookie.go#L535
-[dex:client/core/core.go:1052-1113]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L1052-L1113
-[dex:client/core/core.go:2198-2201]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L2198-L2201
+[dex:client/core/core.go:1067-1134]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/core.go#L1067-L1134
+[dex:client/core/core.go:2261-2264]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/core.go#L2261-L2264
 [dex:client/core/core.go:4019]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L4019
 [dex:client/core/core.go:5396]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L5396
 [dex:client/core/core.go:5562]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L5562
 [dex:client/core/core.go:5846]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L5846
-[dex:client/core/core.go:5868]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L5868
-[dex:client/core/core.go:5954-5958]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L5954-L5958
+[dex:client/core/core.go:5980]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/core.go#L5980
+[dex:client/core/core.go:6082-6086]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/core.go#L6082-L6086
 [dex:client/core/core.go:5971-5972]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L5971-L5972
-[dex:client/core/core.go:6619]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L6619
+[dex:client/core/core.go:6744]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/core.go#L6744
 [dex:client/core/core.go:7180]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L7180
 [dex:client/core/locale_ntfn.go:277-280]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/locale_ntfn.go#L277-L280
 [dex:client/core/types.go:106-118]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/types.go#L106-L118
 [dex:client/core/types.go:212-218]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/types.go#L212-L218
-[dex:client/core/types.go:245-261]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/types.go#L245-L261
+[dex:client/core/types.go:245-261]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/types.go#L245-L261
 [dex:client/core/types.go:710]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/types.go#L710
 [dex:client/orderbook/orderbook.go:480]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/orderbook/orderbook.go#L480
 [dex:client/webserver/site/src/js/markets.ts:3619]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/webserver/site/src/js/markets.ts#L3619
 [dex:client/webserver/site/src/js/wallets.ts:1581]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/webserver/site/src/js/wallets.ts#L1581
-[dex:dex/asset.go:65-80]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/dex/asset.go#L65-L80
+[dex:dex/asset.go:75-96]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/dex/asset.go#L75-L96
 [dex:dex/candles/candles.go:177]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/dex/candles/candles.go#L177
 [dex:dex/msgjson/types.go:1288-1298]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/dex/msgjson/types.go#L1288-L1298
-[dex:dex/order/match.go:76-97]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/dex/order/match.go#L76-L97
+[dex:dex/order/match.go:76-97]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/dex/order/match.go#L76-L97
 [dex:server/account/account.go:187-189]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/account/account.go#L187-L189
-[dex:server/auth/auth.go:389-392]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/auth/auth.go#L389-L392
-[dex:server/cmd/dcrdex/config.go:56]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/cmd/dcrdex/config.go#L56
-[dex:server/dex/dex.go:943]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/dex/dex.go#L943
+[dex:server/auth/auth.go:389-392]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/server/auth/auth.go#L389-L392
+[dex:server/cmd/dcrdex/config.go:56]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/server/cmd/dcrdex/config.go#L56
+[dex:server/dex/dex.go:954]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/server/dex/dex.go#L954
 [dex:server/market/orderrouter.go:234]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/market/orderrouter.go#L234
 [dex:server/market/orderrouter.go:343]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/market/orderrouter.go#L343
 [skarb:ui/page/root/home_page.go:255]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/root/home_page.go#L255
@@ -663,11 +666,11 @@ Coinpaprika's two "LTC" entries, fetched on 2026-11-29.
 [skarb:ui/page/receive/receive_page.go:164-172]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/receive/receive_page.go#L164-L172
 [skarb:ui/page/settings/app_settings_page.go:893]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/settings/app_settings_page.go#L893
 [skarb:libwallet/phase1_stubs.go:15-34]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/libwallet/phase1_stubs.go#L15-L34
-[dex:client/core/types.go:1047]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/types.go#L1047
-[dex:server/auth/auth.go:1031-1033]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/auth/auth.go#L1031-L1033
-[dex:server/market/market.go:2211-2214]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/server/market/market.go#L2211-L2214
-[dex:client/core/core.go:8633-8639]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/core.go#L8633-L8639
-[dex:client/core/helpers.go:305-312]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/core/helpers.go#L305-L312
+[dex:client/core/types.go:1049]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/types.go#L1049
+[dex:server/auth/auth.go:1031-1033]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/server/auth/auth.go#L1031-L1033
+[dex:server/market/market.go:2211-2214]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/server/market/market.go#L2211-L2214
+[dex:client/core/core.go:8915-8921]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/core.go#L8915-L8921
+[dex:client/core/helpers.go:305-312]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/helpers.go#L305-L312
 [cp:libwallet/assets_manager.go:274-279]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/assets_manager.go#L274-L279
 [cp:libwallet/ext/rate_source.go:414-421]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L414-L421
 [cp:libwallet/ext/rate_source.go:453-476]: https://github.com/crypto-power/cryptopower/blob/8c4ca8b64d23d77a2503f7a79e72fe39442f87c2/libwallet/ext/rate_source.go#L453-L476
@@ -717,5 +720,6 @@ Coinpaprika's two "LTC" entries, fetched on 2026-11-29.
 [dex:client/core/core.go:6365-6367]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/core.go#L6365-L6367
 [dex:client/core/core.go:5776]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/core.go#L5776
 [dex:client/core/trade.go:833-841]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/trade.go#L833-L841
+[skarb:libwallet/trading_matches_dex.go:59-70]: https://github.com/monetarium/skarb-wallet/blob/852b339a0c08a2f40a32b442c22eb48a7b5d872c/libwallet/trading_matches_dex.go#L59-L70
 [dex:client/asset/btc/btc.go:2510-2520]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/asset/btc/btc.go#L2510-L2520
 [dex:client/asset/mon/mon.go:165-174]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/asset/mon/mon.go#L165-L174
