@@ -6546,7 +6546,8 @@ func msgTxFromBytes(txB []byte) (*wire.MsgTx, error) {
 // possibility that the tx is never mined and eventually purged from the
 // mempool. In that case we use the provided fee suggestion to create and send
 // a new redeem transaction, returning the new transactions hash. If the contract
-// was refunded instead, the error is asset.ErrSwapRefunded.
+// was refunded instead, the error is asset.ErrSwapRefunded. If another redeem of
+// ours took the contract, this one may be reported as confirmed.
 func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Redemption, feeSuggestion uint64) (*asset.ConfirmRedemptionStatus, error) {
 	txHash, _, err := decodeCoinID(coinID)
 	if err != nil {
@@ -6564,9 +6565,11 @@ func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Red
 	// us to get it unstuck.
 	if err == nil {
 		// The wallet can keep a redeem that lost to a refund or to another redeem.
-		if redemption.Spends != nil && confs > 0 {
+		// The Electrum wallet has no RedemptionFinder to look for that.
+		canCheck := redemption.Spends != nil && btc.rf != nil
+		if canCheck && confs > 0 {
 			btc.rf.ForgetContract(redemption.Spends.Coin.ID())
-		} else if redemption.Spends != nil && time.Now().After(redemption.Spends.Expiration) && btc.rf.CheckDue(redemption.Spends.Coin.ID()) {
+		} else if canCheck && time.Now().After(redemption.Spends.Expiration) && btc.rf.CheckDue(redemption.Spends.Coin.ID()) {
 			redeemed, err := btc.contractRedeemed(redemption.Spends)
 			if errors.Is(err, asset.ErrSwapRefunded) {
 				return nil, fmt.Errorf("redemption transaction %s is not mined: %w", txHash, err)

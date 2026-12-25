@@ -381,7 +381,7 @@ func TestCheckRedeemedEarlyBlocks(t *testing.T) {
 		}
 		return
 	}
-	early := func(n int) []time.Duration { return repeat(n, -maxFutureBlockTime-time.Minute) }
+	early := func(n int) []time.Duration { return repeat(n, -maxFutureBlockTime) }
 	for _, tt := range []struct {
 		name         string
 		above        []time.Duration // stamps of the blocks above the refund's, from the lock time
@@ -394,6 +394,7 @@ func TestCheckRedeemedEarlyBlocks(t *testing.T) {
 		{name: "10 early", above: early(10)},
 		{name: "20 early, not in a row", above: append(append(early(10), time.Minute), early(10)...)},
 		{name: "11 early", above: early(11), wantRedeemed: true}, // no chain has this
+		{name: "11 early, others above", above: append(early(11), repeat(3, -maxFutureBlockTime+time.Minute)...), wantRedeemed: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			wallet, node, shutdown := tNewWallet(true, walletTypeRPC)
@@ -417,7 +418,16 @@ func TestCheckRedeemedEarlyBlocks(t *testing.T) {
 				addTx(dummyTx(), stamp)
 			}
 			addTx(dummyTx(), time.Hour)
+			var read int
+			search := wallet.rf.searchBlockForRedemptions
+			wallet.rf.searchBlockForRedemptions = func(ctx context.Context, reqs map[OutPoint]*FindRedemptionReq, blockHash chainhash.Hash) (map[OutPoint]*FindRedemptionResult, error) {
+				read++
+				return search(ctx, reqs, blockHash)
+			}
 			err := wallet.rf.CheckRedeemed(tCtx, NewOutPoint(tTxHash, 1), pkScript, lockTime)
+			if read > 2 { // the last block and the refund's, no early ones
+				t.Fatalf("%d blocks read", read)
+			}
 			if tt.wantRedeemed != (err == nil) || !tt.wantRedeemed && !errors.Is(err, asset.ErrSwapRefunded) {
 				t.Fatalf("error %v", err)
 			}
