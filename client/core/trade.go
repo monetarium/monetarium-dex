@@ -3218,6 +3218,16 @@ func (c *Core) confirmRedemption(t *trackedTrade, match *matchTracker) (bool, er
 
 	match.confirmRedemptionNumTries++
 
+	if proof.RedeemBeaten {
+		if spent, err := c.redeemAgain(t, match); err != nil {
+			match.delayTicks(time.Minute * 5)
+			return false, fmt.Errorf("error redeeming match %s again: %w", match, err)
+		} else if !spent {
+			return false, nil
+		}
+		// The wallet may only have seen the spend in the mempool.
+	}
+
 	redemptionStatus, err := toWallet.Wallet.ConfirmRedemption(dex.Bytes(redeemCoinID), &asset.Redemption{
 		Spends: match.counterSwap,
 		Secret: proof.Secret,
@@ -3228,6 +3238,7 @@ func (c *Core) confirmRedemption(t *trackedTrade, match *matchTracker) (bool, er
 		subject, details := t.formatDetails(TopicSwapRefunded, match.token(), makeOrderToken(t.token()))
 		note := newMatchNote(TopicSwapRefunded, subject, details, db.ErrorLevel, t, match)
 		t.notify(note)
+		t.markBeatenRedemptions(match, redeemCoinID)
 		if match.Side == order.Maker {
 			t.dropBeatenRedemption(match)
 		} else {
@@ -3288,6 +3299,10 @@ func (c *Core) confirmRedemption(t *trackedTrade, match *matchTracker) (bool, er
 		} else {
 			proof.TakerRedeem = order.CoinID(redemptionStatus.CoinID)
 		}
+		proof.RedeemBeaten = false
+	}
+	if proof.RedeemBeaten && redemptionStatus.Confs == 0 {
+		match.delayTicks(time.Minute * 5) // the contract may turn out unspent
 	}
 
 	match.redemptionConfs, match.redemptionConfsReq = redemptionStatus.Confs, redemptionStatus.Req
@@ -3322,6 +3337,87 @@ func (c *Core) confirmRedemption(t *trackedTrade, match *matchTracker) (bool, er
 	return redemptionConfirmed, nil
 }
 
+// redeemTx is the transaction of one of our redemptions, empty if unknown.
+func (t *trackedTrade) redeemTx(coinID []byte) string {
+	coin, err := asset.DecodeCoinID(t.wallets.toWallet.AssetID, coinID)
+	if err != nil {
+		return ""
+	}
+	tx, _, _ := strings.Cut(coin, ":") // the input or output, if the asset has them
+	return tx
+}
+
+// markBeatenRedemptions marks the other matches redeemed in the transaction of a
+// match's beaten redemption, which is not mined for them either. It is stored
+// before the beaten match is, which is what tells of it.
+//
+// This method modifies match fields and MUST be called with the trackedTrade
+// mutex lock held for writes.
+func (t *trackedTrade) markBeatenRedemptions(beaten *matchTracker, coinID []byte) {
+	tx := t.redeemTx(coinID)
+	for _, match := range t.matches {
+		proof := &match.MetaData.Proof
+		redeem := proof.TakerRedeem
+		if match.Side == order.Maker {
+			redeem = proof.MakerRedeem
+		}
+		if match == beaten || proof.RedeemBeaten || !shouldConfirmRedemption(match) || tx == "" || t.redeemTx(redeem) != tx {
+			continue
+		}
+		t.dc.log.Warnf("Redemption %s of match %s was beaten with the one of match %s, redeeming it again.", tx, match, beaten)
+		proof.RedeemBeaten = true
+		if err := t.db.UpdateMatch(&match.MetaMatch); err != nil {
+			t.dc.log.Errorf("Failed to update match in db: %v", err)
+		}
+	}
+}
+
+// redeemAgain redeems a RedeemBeaten match on its own, however close the lock
+// time of the counterparty's contract is: the secret is known by now. It does
+// nothing if the wallet reports the contract as spent, or until it is audited
+// after a restart.
+//
+// This method modifies match fields and MUST be called with the trackedTrade
+// mutex lock held for writes.
+func (c *Core) redeemAgain(t *trackedTrade, match *matchTracker) (spent bool, err error) {
+	if match.counterSwap == nil {
+		return false, nil
+	}
+	proof, toWallet := &match.MetaData.Proof, t.wallets.toWallet
+	ctx, cancel := context.WithTimeout(c.ctx, 40*time.Second)
+	defer cancel()
+	_, spent, err = toWallet.swapConfirmations(ctx, match.counterSwap.Coin.ID(), match.counterSwap.Contract, match.MetaData.Stamp)
+	if err != nil || spent {
+		return spent, err
+	}
+	coinIDs, _, fees, err := toWallet.Redeem(&asset.RedeemForm{
+		Redemptions:   []*asset.Redemption{{Spends: match.counterSwap, Secret: proof.Secret}},
+		FeeSuggestion: t.redeemFee(),
+		Options:       t.options,
+	})
+	if err != nil {
+		return false, err
+	}
+	if match.Side == order.Maker {
+		proof.MakerRedeem = order.CoinID(coinIDs[0])
+	} else {
+		proof.TakerRedeem = order.CoinID(coinIDs[0])
+	}
+	proof.RedeemBeaten = false
+	if err := t.db.UpdateMatch(&match.MetaMatch); err != nil {
+		t.dc.log.Errorf("Failed to update match %s in db, redeemed again with %s: %v", match, coinIDString(toWallet.AssetID, coinIDs[0]), err)
+	}
+	if _, dynamic := toWallet.Wallet.(asset.DynamicSwapper); !dynamic {
+		t.metaData.RedemptionFeesPaid += fees
+		if err := t.db.UpdateOrderMetaData(t.ID(), t.metaData); err != nil {
+			t.dc.log.Errorf("Error updating order metadata for order %s: %v", t.ID(), err)
+		}
+	}
+	subject, details := t.formatDetails(TopicRedemptionResubmitted, match.token(), makeOrderToken(t.token()))
+	t.notify(newMatchNote(TopicRedemptionResubmitted, subject, details, db.WarningLevel, t, match))
+	return false, nil
+}
+
 // dropBeatenRedemption takes the maker's match back to where our own swap can be
 // refunded, as the taker's refund has beaten our redemption. The match is revoked,
 // as nothing is left to settle with the server. The caller stores it.
@@ -3333,6 +3429,7 @@ func (t *trackedTrade) dropBeatenRedemption(match *matchTracker) {
 	t.dc.log.Warnf("The taker's refund has beaten our redemption %s of match %s. Our swap will be refunded after its lock time.",
 		coinIDString(t.wallets.toWallet.AssetID, proof.MakerRedeem), match)
 	proof.MakerRedeem = nil
+	proof.RedeemBeaten = false
 	proof.SelfRevoked = true
 	match.Status = order.TakerSwapCast
 	// The redemption has unlocked these. Our refund unlocks them again, and after

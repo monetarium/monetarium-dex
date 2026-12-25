@@ -643,6 +643,12 @@ type MatchProof struct {
 	// has no confirmation yet and may lose to the maker's redemption. It is not
 	// part of Encode: the DB stores it under a key of its own.
 	RefundUnconfirmed bool
+
+	// RedeemBeaten is true while our redemption on record cannot be mined any
+	// more, because the counterparty's refund of another match in the same
+	// transaction won, and this match has not been redeemed again. It is stored
+	// like RefundUnconfirmed.
+	RedeemBeaten bool
 }
 
 func boolByte(b bool) []byte {

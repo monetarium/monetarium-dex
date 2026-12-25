@@ -1845,7 +1845,13 @@ func (drv *tDriver) Open(cfg *asset.WalletConfig, logger dex.Logger, net dex.Net
 	return drv.wallet, nil
 }
 
+// tDecodeCoinID replaces the drivers' fixed string in a test that sets it.
+var tDecodeCoinID func(coinID []byte) (string, error)
+
 func (drv *tDriver) DecodeCoinID(coinID []byte) (string, error) {
+	if tDecodeCoinID != nil {
+		return tDecodeCoinID(coinID)
+	}
 	return drv.decodedCoinID, nil
 }
 
