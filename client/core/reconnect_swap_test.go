@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"decred.org/dcrdex/client/comms"
+	"decred.org/dcrdex/dex/encode"
 	"decred.org/dcrdex/dex/msgjson"
 	"decred.org/dcrdex/dex/order"
 )
@@ -198,6 +199,35 @@ func TestNoSwapAfterOldAnswer(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestSwapAfterLogout checks that a Login after a Logout logs in to the server
+// again, so that a match which this Login loads is confirmed and swapped. The
+// first Login has not loaded it, for want of a wallet.
+func TestSwapAfterLogout(t *testing.T) {
+	a := newTAudit(t, order.Maker, order.NewlyMatched)
+	a.allowSwap()
+	a.store(t)
+	c, dc := a.rig.core, a.rig.dc
+	auth(dc.acct)
+	dc.trades = make(map[order.OrderID]*trackedTrade)
+	xPriv, err := deriveBondXPriv(encode.RandomBytes(64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.loginMtx.Lock()
+	c.loggedIn, c.bondXPriv = true, xPriv
+	c.loginMtx.Unlock()
+	c.cfg.NoAutoWalletLock = true
+	if err := c.Logout(); err != nil {
+		t.Fatal(err)
+	}
+	auth(dc.acct) // the answer to a login from before the Logout
+	a.tracker = a.restart(t)
+	a.match = a.tracker.matches[a.match.MatchID]
+	a.answerConnect(t, false, true)
+	c.initializeDEXConnection(dc, a.rig.crypter)
+	a.checkSwap(t, "listed", 1, false)
 }
 
 // TestNoSwapForMatchMadeWhileAway checks that a match whose message is handled

@@ -5299,9 +5299,6 @@ func (c *Core) initializeDEXConnection(dc *dexConnection, crypter encrypt.Crypte
 		return // don't attempt authDEX for view-only conn
 	}
 
-	// Unlock before checking auth and continuing, because if the user
-	// logged out and didn't shut down, the account is still authed, but
-	// locked, and needs unlocked.
 	err := dc.acct.unlock(crypter)
 	if err != nil {
 		subject, details := c.formatDetails(TopicAccountUnlockError, dc.acct.host, err)
@@ -5334,10 +5331,6 @@ func (c *Core) initializeDEXConnection(dc *dexConnection, crypter encrypt.Crypte
 		}
 	}
 
-	if dc.acct.authed() { // should not be possible with newly idempotent login, but there's AccountImport...
-		return // authDEX already done
-	}
-
 	// Pending bonds will be handled by authDEX. Expired bonds will be
 	// refunded by rotateBonds.
 
@@ -5350,7 +5343,9 @@ func (c *Core) initializeDEXConnection(dc *dexConnection, crypter encrypt.Crypte
 		return
 	}
 
-	// Authenticate dex connection
+	// Authenticate dex connection, even if the account is authed, as it still is
+	// if the user logged out and didn't shut down: this Login may have loaded a
+	// match that waits for the server's answer.
 	connected := dc.lastConnectTime()
 	err = c.authDEX(dc)
 	if err != nil {
@@ -8713,8 +8708,7 @@ func (c *Core) handleReconnect(host string) {
 				// Skip the epoch re-check: without the trades negotiated, a
 				// status the server reports could retire a matched order.
 				loginFailed = true
-				// The login before the drop no longer holds, so the next one
-				// must not be skipped.
+				// The login before the drop no longer holds.
 				dc.acct.unAuth()
 				c.retryServerConfig(dc, connected, err)
 			}
