@@ -98,13 +98,14 @@ func (w *tSharedRedeemWallet) ConfirmRedemption(coinID dex.Bytes, r *asset.Redem
 // TestSharedRedeem checks that when one redemption of a transaction has lost to a
 // refund, the other match in it is redeemed again, alone and once.
 func TestSharedRedeem(t *testing.T) {
-	tDecodeCoinID = func(coinID []byte) (string, error) {
+	decode := func(coinID []byte) (string, error) {
 		if len(coinID) != 36 {
 			return "", errors.New("bad coin")
 		}
 		return fmt.Sprintf("%x:%d", coinID[:32], coinID[35]), nil
 	}
-	defer func() { tDecodeCoinID = nil }()
+	tDecodeCoinID.Store(&decode)
+	defer tDecodeCoinID.Store(nil)
 
 	for _, tt := range []struct {
 		name                string

@@ -1845,12 +1845,13 @@ func (drv *tDriver) Open(cfg *asset.WalletConfig, logger dex.Logger, net dex.Net
 	return drv.wallet, nil
 }
 
-// tDecodeCoinID replaces the drivers' fixed string in a test that sets it.
-var tDecodeCoinID func(coinID []byte) (string, error)
+// tDecodeCoinID replaces the drivers' fixed string in a test that sets it. Atomic,
+// as a goroutine of an earlier test may still be logging a coin.
+var tDecodeCoinID atomic.Pointer[func(coinID []byte) (string, error)]
 
 func (drv *tDriver) DecodeCoinID(coinID []byte) (string, error) {
-	if tDecodeCoinID != nil {
-		return tDecodeCoinID(coinID)
+	if decode := tDecodeCoinID.Load(); decode != nil {
+		return (*decode)(coinID)
 	}
 	return drv.decodedCoinID, nil
 }
