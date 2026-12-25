@@ -55,7 +55,7 @@ func newTAudit(t *testing.T, side order.MatchSide, status order.MatchStatus) *tA
 	tracker := newTrackedTrade(dbOrder, preImg, rig.dc, rig.core.lockTimeTaker, rig.core.lockTimeMaker,
 		rig.db, rig.queue, walletSet, nil, rig.core.notify, rig.core.formatDetails)
 	tracker.redeemFeeSuggestion.stamp = time.Now() // no fee_rate request for the redeem
-	tracker.metaData.ChangeCoin = []byte(change.id)
+	tracker.metaData.ChangeCoin = change.id
 	tracker.coins[hex.EncodeToString(change.id)] = change
 	tracker.change, tracker.changeLocked = change, true
 	rig.dc.trades[tracker.ID()] = tracker
@@ -411,7 +411,7 @@ func TestTwoAuditsAtOnce(t *testing.T) {
 			loid := a.tracker.ID()
 			byMessage := func() {
 				audit := &msgjson.Audit{OrderID: loid[:], MatchID: a.match.MatchID[:], Time: uint64(time.Now().UnixMilli()),
-					CoinID: msgjson.Bytes(a.coinID), Contract: msgjson.Bytes(a.contract)}
+					CoinID: a.coinID, Contract: a.contract}
 				sign(tDexPriv, audit)
 				msg, _ := msgjson.NewRequest(1, msgjson.AuditRoute, audit)
 				if err := handleAuditRoute(a.rig.core, a.rig.dc, msg); err != nil {
@@ -423,7 +423,7 @@ func TestTwoAuditsAtOnce(t *testing.T) {
 				defer a.tracker.mtx.Unlock()
 				a.rig.core.resolveConflictWithServerData(a.rig.dc, a.tracker, a.match, &msgjson.MatchStatusResult{
 					MatchID: a.match.MatchID[:], Status: uint8(order.MakerSwapCast), Active: true,
-					MakerSwap: msgjson.Bytes(a.coinID), MakerContract: msgjson.Bytes(a.contract)})
+					MakerSwap: a.coinID, MakerContract: a.contract})
 			}
 			first, second := byStatus, byMessage
 			if statusFirst {
