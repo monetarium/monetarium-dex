@@ -7229,10 +7229,10 @@ func (dcr *ExchangeWallet) TxHistory(n int, refID *string, past bool) ([]*asset.
 // contract has passed, the contract is looked at in each new block, as the
 // transaction may have lost to a refund, which the wallet does not pick up on.
 // In both situations the error is asset.ErrSwapRefunded if the contract was
-// refunded. The wallet is then told to abandon the transaction, as it refuses
-// another redeem of a contract while it has one. This method should not be run
-// for the same redemption concurrently as it need to watch a new redeem
-// transaction before finishing.
+// refunded. In the second one the wallet is first told to abandon the
+// transaction, as it refuses another redeem of a contract while it has one. This
+// method should not be run for the same redemption concurrently as it need to
+// watch a new redeem transaction before finishing.
 func (dcr *ExchangeWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Redemption, feeSuggestion uint64) (*asset.ConfirmRedemptionStatus, error) {
 	txHash, _, err := decodeCoinID(coinID)
 	if err != nil {

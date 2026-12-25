@@ -248,9 +248,10 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 		r.contractChecks[outPt] = check
 	}()
 
-	// Blocks can be stamped out of order, so one block that is not after the lock
-	// time does not end the walk. Where lock times are compared with the median
-	// time, no refund is below medianTimeBlocks such blocks in a row.
+	// Blocks can be stamped out of order, and some chains, such as ZEC and DOGE,
+	// compare a lock time with the stamp of the block itself, which can be
+	// maxFutureBlockTime ahead. So only medianTimeBlocks blocks in a row stamped
+	// before that margin end the walk.
 	var blocks []*chainhash.Hash // highest first
 	for early := 0; height >= 0 && early < medianTimeBlocks; height-- {
 		if len(blocks) > 0 && blockHash.IsEqual(check.noRefund) {
@@ -260,11 +261,13 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 		if err != nil {
 			return fmt.Errorf("getBlockHeader error for block %s: %w", blockHash, err)
 		}
-		if len(blocks) > 0 && hdr.Time <= lockTime.Unix() {
-			early++
-		} else {
-			early = 0
+		if len(blocks) == 0 || hdr.Time > lockTime.Unix() {
 			blocks = append(blocks, blockHash)
+		}
+		if hdr.Time > lockTime.Add(-maxFutureBlockTime).Unix() {
+			early = 0
+		} else {
+			early++
 		}
 		blockHash, err = chainhash.NewHashFromStr(hdr.PreviousBlockHash)
 		if err != nil {

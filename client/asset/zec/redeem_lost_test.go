@@ -111,6 +111,11 @@ func TestConfirmLostRedeemSpent(t *testing.T) {
 		if st, err := confirm(tErr); err != nil || st.Confs != 0 {
 			t.Errorf("%d confirmations, block not read: error %v, status %+v", confs, err, st)
 		}
+		cl.queueResponse("gettransaction", walletTx)
+		cl.queueResponse("gettxout", nil)
+		if st, err := w.ConfirmRedemption(btc.ToCoinID(tTxHash, 1), redemption, 0); err != nil || st.Confs != 0 || len(cl.responses["gettxout"]) != 1 {
+			t.Errorf("%d confirmations, no new block: error %v, status %+v", confs, err, st)
+		}
 		txOutInBlocks = &btcjson.GetTxOutResult{Confirmations: 6}
 		if st, err := confirm(blockHex(t, redeem)); err != nil || st.Confs != 0 {
 			t.Errorf("%d confirmations, spent in the mempool: error %v, status %+v", confs, err, st)

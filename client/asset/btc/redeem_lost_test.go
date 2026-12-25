@@ -237,8 +237,10 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 				if st, err = wallet.ConfirmRedemption(lostID, redemption, 0); err != nil || st.Confs != 0 {
 					t.Fatalf("no new block: error %v, status %+v", err, st)
 				}
-				_, block := node.addRawTx(tipHeight+1, dummyTx())
+				delete(node.mainchain, tipHeight) // another block at the same height
+				hash, block := node.addRawTx(tipHeight, dummyTx())
 				block.Header.Timestamp = time.Now()
+				node.getCFilterScripts[*hash] = [][]byte{pkScript}
 				if st, err = wallet.ConfirmRedemption(lostID, redemption, 0); !errors.Is(err, asset.ErrSwapRefunded) {
 					t.Fatalf("new block: error %v, status %+v", err, st)
 				}
@@ -367,5 +369,58 @@ func TestConflictedWalletTx(t *testing.T) {
 	}
 	if confs, _, err := wallet.node.SwapConfirmations(tTxHash, 0, nil, time.Time{}); !errors.Is(err, errTxConflicted) {
 		t.Fatalf("error %v, %d confirmations", err, confs)
+	}
+}
+
+// TestCheckRedeemedEarlyBlocks checks which blocks stamped before the lock time
+// end the search for a refund.
+func TestCheckRedeemedEarlyBlocks(t *testing.T) {
+	repeat := func(n int, stamp time.Duration) (stamps []time.Duration) {
+		for i := 0; i < n; i++ {
+			stamps = append(stamps, stamp)
+		}
+		return
+	}
+	early := func(n int) []time.Duration { return repeat(n, -maxFutureBlockTime-time.Minute) }
+	for _, tt := range []struct {
+		name         string
+		above        []time.Duration // stamps of the blocks above the refund's, from the lock time
+		wantRedeemed bool
+	}{
+		{name: "none"},
+		// ZEC and DOGE compare a lock time with the stamp of the block itself, which
+		// can be that far ahead.
+		{name: "refund's block stamped ahead", above: repeat(30, -maxFutureBlockTime+time.Minute)},
+		{name: "10 early", above: early(10)},
+		{name: "20 early, not in a row", above: append(append(early(10), time.Minute), early(10)...)},
+		{name: "11 early", above: early(11), wantRedeemed: true}, // no chain has this
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			wallet, node, shutdown := tNewWallet(true, walletTypeRPC)
+			shutdown()
+			_, _, pkScript, contract, _, _, lockTime := makeSwapContract(true, -10*time.Hour)
+			in := wire.NewTxIn(wire.NewOutPoint(tTxHash, 1), nil, nil)
+			in.Witness = dexbtc.RefundP2WSHContract(contract, randBytes(73), randBytes(33))
+			refund := makeRawTx([]dex.Bytes{randBytes(22)}, []*wire.TxIn{in})
+			refund.LockTime = uint32(lockTime.Unix())
+			var height int64
+			addTx := func(tx *wire.MsgTx, stamp time.Duration) {
+				height++
+				_, block := node.addRawTx(height, tx)
+				block.Header.Timestamp = lockTime.Add(stamp)
+			}
+			for i := 0; i < 12; i++ {
+				addTx(dummyTx(), -3*time.Hour)
+			}
+			addTx(refund, time.Second)
+			for _, stamp := range tt.above {
+				addTx(dummyTx(), stamp)
+			}
+			addTx(dummyTx(), time.Hour)
+			err := wallet.rf.CheckRedeemed(tCtx, NewOutPoint(tTxHash, 1), pkScript, lockTime)
+			if tt.wantRedeemed != (err == nil) || !tt.wantRedeemed && !errors.Is(err, asset.ErrSwapRefunded) {
+				t.Fatalf("error %v", err)
+			}
+		})
 	}
 }

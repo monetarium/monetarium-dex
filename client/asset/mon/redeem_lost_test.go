@@ -228,6 +228,37 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 			if tt.wantRefunded && len(wallet.mempoolRedeems) != 0 {
 				t.Fatal("the redeem of a refunded contract is still watched")
 			}
+			if tt.unmined && tt.wantRefunded { // the redeem covers a second contract
+				secret := randBytes(32)
+				secretHash := sha256.Sum256(secret)
+				contract, _ := dexmon.MakeContract(addr, addr, secretHash[:], lockTime.Unix(), tChainParams)
+				scriptAddr, _ := stdaddr.NewAddressScriptHashV0(contract, tChainParams)
+				_, pkScript := scriptAddr.PaymentScript()
+				contractTx := newTx(&wire.OutPoint{Index: 99}, nil, pkScript)
+				contractHash := contractTx.TxHash()
+				chain.addRawTx(15, contractTx)
+				if !spv {
+					node.txOutRes[newOutPoint(&contractHash, 0)] = &chainjson.GetTxOutResult{
+						Confirmations: 26, Value: 5, ScriptPubKey: chainjson.ScriptPubKeyResult{Hex: hex.EncodeToString(pkScript)}}
+				}
+				wallet.mempoolRedeems[secretHash] = &mempoolRedeem{txHash: *tTxHash, firstSeen: time.Now()}
+				st, err := wallet.ConfirmRedemption(lostID, &asset.Redemption{
+					Spends: &asset.AuditInfo{
+						Coin:       newOutput(&contractHash, 0, 5e8, wire.TxTreeRegular),
+						Contract:   contract,
+						Recipient:  addr,
+						Expiration: lockTime,
+						SecretHash: secretHash[:],
+					},
+					Secret: secret,
+				}, 0)
+				if err != nil || node.sentRawTx == nil || len(node.sentRawTx.TxIn) != 1 || node.sentRawTx.TxIn[0].PreviousOutPoint.Hash != contractHash {
+					t.Fatalf("second contract not redeemed on its own: error %v, status %+v", err, st)
+				}
+				if watched := wallet.mempoolRedeems[secretHash]; watched == nil || watched.txHash != node.sentRawTx.TxHash() {
+					t.Fatalf("second contract: watching %+v", watched)
+				}
+			}
 			if err != nil {
 				return
 			}
