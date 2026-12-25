@@ -195,15 +195,18 @@ func TestSpentSwapRefund(t *testing.T) {
 		name        string
 		since       time.Duration // our wallet says so
 		unspent     bool
+		confs       int32 // of our swap
 		change      func(a *tAudit)
 		ends, noted bool
 	}{
-		{name: "first answer", noted: true},
-		{name: "for less than a day", since: 23 * hour, noted: true},
-		{name: "for a day", since: 25 * hour, noted: true, ends: true},
-		{name: "wallet not synced", since: 25 * hour, change: unsynced, noted: true},
-		{name: "wallet locked", since: 25 * hour, change: func(a *tAudit) { a.tracker.wallets.fromWallet.Lock(time.Second) }},
-		{name: "contract not found", since: 25 * hour, unspent: true},
+		{name: "first answer", confs: 1, noted: true},
+		{name: "for less than a day", since: 23 * hour, confs: 1, noted: true},
+		{name: "for a day", since: 25 * hour, confs: 1, noted: true, ends: true},
+		{name: "wallet not synced", since: 25 * hour, confs: 1, change: unsynced, noted: true},
+		{name: "wallet locked", since: 25 * hour, confs: 1, change: func(a *tAudit) { a.tracker.wallets.fromWallet.Lock(time.Second) }},
+		{name: "contract not found", since: 25 * hour, confs: 1, unspent: true},
+		{name: "swap never mined", since: 25 * hour},
+		{name: "swap in conflict", since: 25 * hour, confs: -1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			a := newTAudit(t, order.Maker, order.MatchComplete)
@@ -212,6 +215,7 @@ func TestSpentSwapRefund(t *testing.T) {
 			a.tick(t)
 			a.from.contractExpired, a.from.refundErr = true, asset.CoinNotFoundError
 			swap := []byte(a.match.MetaData.Proof.MakerSwap)
+			a.from.setConfs(swap, uint32(tt.confs), nil)
 			if !tt.unspent {
 				a.tracker.wallets.fromWallet.Wallet = &tSpentRater{&tSpentWallet{TXCWallet: a.from, spent: swap}}
 			}

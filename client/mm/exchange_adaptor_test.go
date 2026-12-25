@@ -5680,11 +5680,16 @@ func TestDroppedRedeem(t *testing.T) {
 	a := &core.Match{Side: order.Maker, Status: order.MatchComplete, Redeem: redeemA, Qty: 100, Rate: 1e8}
 	b := &core.Match{Side: order.Maker, Status: order.MatchComplete, Redeem: redeemB, Qty: 100, Rate: 1e8}
 	o := &core.Order{BaseID: 42, Sell: true, Qty: 200, Status: order.OrderStatusExecuted, Matches: []*core.Match{a, b}}
-	for _, want := range []uint64{100, 50} {
+	for i, want := range []uint64{100, 100, 50} {
+		switch i {
+		case 1: // b is not redeemed again yet
+			a.Redeem, a.Status = nil, order.TakerSwapCast
+		case 2:
+			b.Redeem = again
+		}
 		p.updateState(o, getTx, 0, 0)
 		if pending := p.currentState().dexBalanceEffects.Pending[0]; pending != want {
-			t.Errorf("%d pending, want %d", pending, want)
+			t.Errorf("step %d: %d pending, want %d", i, pending, want)
 		}
-		a.Redeem, a.Status, b.Redeem = nil, order.TakerSwapCast, again
 	}
 }

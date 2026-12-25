@@ -2982,6 +2982,7 @@ func (c *Core) redeemMatchGroup(t *trackedTrade, matches []*matchTracker, errs *
 	// `redeem` request at a later time if sending it now fails.
 	for i, match := range matches {
 		proof := &match.MetaData.Proof
+		proof.RedeemBeaten = false
 		coinID := []byte(coinIDs[i])
 		if match.Side == order.Taker {
 			// The match won't be retired before the redeem request succeeds
@@ -3868,9 +3869,12 @@ func (t *trackedTrade) makerSwapSpent(ctx context.Context, match *matchTracker, 
 	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
 	defer cancel()
 	wallet := t.wallets.fromWallet
-	_, spent, err := wallet.swapConfirmations(ctx, swapCoinID, match.MetaData.Proof.ContractData, match.MetaData.Stamp)
-	if err != nil || !spent {
-		return false // an SPV wallet may only have failed to find it
+	confs, spent, err := wallet.swapConfirmations(ctx, swapCoinID, match.MetaData.Proof.ContractData, match.MetaData.Stamp)
+	// An SPV wallet may only have failed to find it. One over RPC also calls a swap
+	// spent that has left the mempool unmined, with no confirmations or, if it
+	// conflicts with another transaction, a negative number of them.
+	if err != nil || !spent || int32(confs) <= 0 {
+		return false
 	}
 	match.delayTicks(time.Minute * 5)
 	if match.spentSince.IsZero() {

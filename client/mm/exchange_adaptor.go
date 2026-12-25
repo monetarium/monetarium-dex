@@ -2722,6 +2722,11 @@ func (p *pendingDEXOrder) updateState(o *core.Order, getTx func(uint32, string) 
 		for coinID, txID := range coinIDToTxID {
 			if tx := txs[txID]; !coinIDs[coinID] && (tx == nil || !tx.Confirmed) {
 				delete(txs, txID)
+			}
+		}
+		// Another match may still have a coin in that transaction: look it up again.
+		for coinID, txID := range coinIDToTxID {
+			if txs[txID] == nil {
 				delete(coinIDToTxID, coinID)
 			}
 		}

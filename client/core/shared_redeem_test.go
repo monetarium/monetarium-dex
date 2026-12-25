@@ -206,3 +206,25 @@ func TestSharedRedeem(t *testing.T) {
 		}
 	}
 }
+
+// TestLostMarkedRedeem checks that a match marked for another redemption is
+// redeemed once if the wallet reports the one on record as lost.
+func TestLostMarkedRedeem(t *testing.T) {
+	a := newTAudit(t, order.Taker, order.MatchComplete)
+	a.match.MetaData.Proof.RedeemBeaten = true
+	a.tracker.wallets.toWallet.Wallet = &tSpentWallet{TXCWallet: a.to, spent: a.coinID}
+	a.to.confirmRedemptionErr = asset.ErrTxLost
+	a.rig.core.tick(a.tracker)
+	if a.match.Status != order.MakerRedeemed {
+		t.Fatalf("%v after the redemption is lost", a.match.Status)
+	}
+	a.tracker.wallets.toWallet.Wallet = a.to // their contract is not spent
+	a.to.confirmRedemptionErr = nil
+	a.to.confirmRedemptionResult = &asset.ConfirmRedemptionStatus{Req: 1, CoinID: encode.RandomBytes(36)}
+	for range 3 {
+		a.rig.core.tick(a.tracker)
+	}
+	if a.to.redeemCounter != 1 {
+		t.Errorf("redeemed %d times in %v, want 1", a.to.redeemCounter, a.match.Status)
+	}
+}
