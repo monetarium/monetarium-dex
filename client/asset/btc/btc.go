@@ -6563,16 +6563,21 @@ func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Red
 	// mempool for a long amount of time, possibly requiring some action by
 	// us to get it unstuck.
 	if err == nil {
-		// The wallet can keep a redeem that lost to a refund.
+		// The wallet can keep a redeem that lost to a refund or to another redeem.
 		if redemption.Spends != nil && confs > 0 {
 			btc.rf.ForgetContract(redemption.Spends.Coin.ID())
 		} else if redemption.Spends != nil && time.Now().After(redemption.Spends.Expiration) && btc.rf.CheckDue(redemption.Spends.Coin.ID()) {
-			_, err := btc.contractRedeemed(redemption.Spends)
+			redeemed, err := btc.contractRedeemed(redemption.Spends)
 			if errors.Is(err, asset.ErrSwapRefunded) {
 				return nil, fmt.Errorf("redemption transaction %s is not mined: %w", txHash, err)
 			}
 			if err != nil {
 				btc.log.Debugf("Contract of unmined redemption transaction %s not checked: %v", txHash, err)
+			}
+			if redeemed { // only we can redeem it
+				btc.rf.ForgetContract(redemption.Spends.Coin.ID())
+				btc.log.Warnf("Contract %s was redeemed, but the wallet has redemption transaction %s as unmined.", redemption.Spends.Coin, txHash)
+				confs = requiredRedeemConfirms
 			}
 		}
 		return &asset.ConfirmRedemptionStatus{

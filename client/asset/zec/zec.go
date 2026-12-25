@@ -1587,16 +1587,21 @@ func (w *zecWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Redemp
 		if tx.Confirmations < 0 {
 			tx.Confirmations = 0
 		}
-		// The wallet can keep a redeem that lost to a refund.
+		// The wallet can keep a redeem that lost to a refund or to another redeem.
 		if redemption.Spends != nil && tx.Confirmations > 0 {
 			w.rf.ForgetContract(redemption.Spends.Coin.ID())
 		} else if redemption.Spends != nil && time.Now().After(redemption.Spends.Expiration) && w.rf.CheckDue(redemption.Spends.Coin.ID()) {
-			_, err := w.contractRedeemed(redemption.Spends)
+			redeemed, err := w.contractRedeemed(redemption.Spends)
 			if errors.Is(err, asset.ErrSwapRefunded) {
 				return nil, fmt.Errorf("redemption transaction %s is not mined: %w", txHash, err)
 			}
 			if err != nil {
 				w.log.Debugf("Contract of unmined redemption transaction %s not checked: %v", txHash, err)
+			}
+			if redeemed { // only we can redeem it
+				w.rf.ForgetContract(redemption.Spends.Coin.ID())
+				w.log.Warnf("Contract %s was redeemed, but the wallet has redemption transaction %s as unmined.", redemption.Spends.Coin, txHash)
+				tx.Confirmations = requiredRedeemConfirms
 			}
 		}
 		return &asset.ConfirmRedemptionStatus{

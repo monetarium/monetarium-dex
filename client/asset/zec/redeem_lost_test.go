@@ -105,11 +105,17 @@ func TestConfirmLostRedeemSpent(t *testing.T) {
 		if st, err := confirm(blockHex(t, refund)); !errors.Is(err, asset.ErrSwapRefunded) {
 			t.Errorf("%d confirmations, refunded: error %v, status %+v", confs, err, st)
 		}
-		for name, getBlock := range map[string]any{"redeemed by another": blockHex(t, redeem), "block not read": tErr} {
-			if st, err := confirm(getBlock); err != nil || st.Confs != 0 {
-				t.Errorf("%d confirmations, %s: error %v, status %+v", confs, name, err, st)
-			}
+		if st, err := confirm(blockHex(t, redeem)); err != nil || st.Confs != st.Req {
+			t.Errorf("%d confirmations, redeemed by another: error %v, status %+v", confs, err, st)
 		}
+		if st, err := confirm(tErr); err != nil || st.Confs != 0 {
+			t.Errorf("%d confirmations, block not read: error %v, status %+v", confs, err, st)
+		}
+		txOutInBlocks = &btcjson.GetTxOutResult{Confirmations: 6}
+		if st, err := confirm(blockHex(t, redeem)); err != nil || st.Confs != 0 {
+			t.Errorf("%d confirmations, spent in the mempool: error %v, status %+v", confs, err, st)
+		}
+		txOutInBlocks = nil
 		redemption.Spends.Expiration = time.Now().Add(time.Hour)
 		if st, err := confirm(blockHex(t, refund)); err != nil || st.Confs != 0 || len(cl.responses["gettxout"]) != 2 {
 			t.Errorf("%d confirmations, lock time ahead: error %v, status %+v", confs, err, st)

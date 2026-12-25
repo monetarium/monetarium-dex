@@ -48,6 +48,7 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 		earlyHeight    int64  // this block is stamped before the lock time
 		noAudit        bool
 		wallet         string // still has the redeem: "unmined" or "conflicted"
+		ownContract    bool
 		canceled       bool
 		wantSent       bool
 		wantUnmined    bool // the redeem, with no confirmations
@@ -107,13 +108,19 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 		{name: "unmined, stopped", wallet: "unmined", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
 			spender: "refund", spentHeight: 20, canceled: true, wantUnmined: true},
 		{name: "unmined, redeemed by another", wallet: "unmined", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
-			spender: "redeem", spentHeight: 20, wantUnmined: true},
+			spender: "redeem", spentHeight: 20, wantConfirmed: true},
+		{name: "unmined, redeemed by another in the last block", wallet: "unmined", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
+			spender: "redeem", spentHeight: tipHeight, wantUnmined: true},
+		{name: "unmined, redeem in the mempool", wallet: "unmined", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
+			spender: "redeem", mempool: "spender", wantUnmined: true},
+		{name: "unmined, both sides in the wallet", wallet: "unmined", ownContract: true, contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
+			spender: "redeem", mempool: "spender", wantUnmined: true},
 		{name: "unmined, unspent", wallet: "unmined", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10), wantUnmined: true},
 		{name: "unmined, no audit", wallet: "unmined", contractHeight: 10, noAudit: true, wantUnmined: true},
 		{name: "conflicted, refunded", wallet: "conflicted", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
 			spender: "refund", spentHeight: 20, wantRefunded: true},
 		{name: "conflicted, redeemed by another", wallet: "conflicted", contractHeight: 10, lockTime: 20*time.Hour - blockAge(10),
-			spender: "redeem", spentHeight: 20, wantUnmined: true},
+			spender: "redeem", spentHeight: 20, wantConfirmed: true},
 		// No refund is mined before the lock time, so this is not looked at.
 		{name: "conflicted, lock time ahead", wallet: "conflicted", contractHeight: 35, lockTime: time.Hour,
 			spender: "refund", spentHeight: 37, wantUnmined: true},
@@ -203,6 +210,10 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 			case tt.wallet != "":
 				node.getTransactionMap[tTxID] = &GetTransactionResult{Bytes: txB}
 			}
+			if tt.ownContract { // no credit for the contract's output
+				contractB, _ := serializeMsgTx(contractTx)
+				node.getTransactionMap[contractHash.String()] = &GetTransactionResult{Bytes: contractB, Confirmations: 31, BlockHash: node.mainchain[tt.contractHeight].String()}
+			}
 			if tt.canceled {
 				ctx, cancel := context.WithCancel(tCtx)
 				cancel()
@@ -240,6 +251,9 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 					t.Fatalf("one block later: error %v, status %+v", err, st)
 				}
 			}
+			if tt.wantConfirmed && st.Confs != st.Req {
+				t.Fatalf("%d of %d confirmations", st.Confs, st.Req)
+			}
 			if tt.wantConfirmed && len(wallet.rf.contractChecks) != 0 {
 				t.Fatal("a redeemed contract is still remembered")
 			}
@@ -249,9 +263,6 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 				if st, err = wallet.ConfirmRedemption(lostID, redemption, 0); err != nil || st.Confs == 0 || len(wallet.rf.contractChecks) != 0 {
 					t.Fatalf("mined: error %v, status %+v, %d contracts remembered", err, st, len(wallet.rf.contractChecks))
 				}
-			}
-			if tt.wantConfirmed && st.Confs != st.Req {
-				t.Fatalf("%d of %d confirmations", st.Confs, st.Req)
 			}
 		})
 	}
