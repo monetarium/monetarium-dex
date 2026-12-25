@@ -79,10 +79,14 @@ type matchTracker struct {
 	// trying to redeem this match. If suspectRedeem is true, the match will not
 	// be grouped when attempting future redemptions.
 	suspectRedeem bool
-	// refundErr will be set to true if we attempt a refund and get a
-	// CoinNotFoundError, indicating there is nothing to refund and the
-	// counterparty redemption search should be attempted. Prevents retries.
-	refundErr   error
+	// refundErr is set if we attempt a refund as the taker, get a
+	// CoinNotFoundError, and our wallet says that our swap is mined and spent:
+	// there is nothing to refund, and the counterparty redemption search should
+	// be attempted. Prevents retries.
+	refundErr error
+	// nextRefund is when a refund is tried again after our wallet has not found
+	// our swap. Guarded by the trade's tickLock.
+	nextRefund  time.Time
 	prefix      *order.Prefix
 	trade       *order.Trade
 	counterSwap *asset.AuditInfo
@@ -2100,10 +2104,7 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 		if !refundable || t.wallets.fromWallet.checkPeersAndSyncStatus() != nil {
 			match.spentSince = time.Time{} // the wallet cannot tell
 		}
-		if refundable {
-			if delayed, _ := match.exceptions(); delayed && !match.spentSince.IsZero() {
-				return nil // spent, look again later
-			}
+		if refundable && time.Now().After(match.nextRefund) {
 			c.log.Debugf("Refundable match %s for order %v (%v)", match, t.ID(), side)
 			refunds = append(refunds, match)
 			return nil
@@ -3792,19 +3793,24 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 			// CRITICAL - Refund must indicate if the swap is spent (i.e.
 			// redeemed already) so that as taker we will start the
 			// auto-redemption path.
-			if errors.Is(err, asset.CoinNotFoundError) && match.Side == order.Taker {
+			notFound := errors.Is(err, asset.CoinNotFoundError)
+			if notFound {
+				match.nextRefund = time.Now().Add(time.Minute * 5)
+			}
+			if notFound && match.Side == order.Taker {
 				if again { // the refund on record may have been mined after all
 					match.delayTicks(time.Minute * 5)
-				} else {
+				} else if t.swapSpent(c.ctx, match, swapCoinID) {
 					match.refundErr = err
 				}
 				// Could not find the contract coin, which means it has been
-				// spent. Unless the locktime is expired, we would have already
-				// started FindRedemption for this contract.
-				c.log.Debugf("Failed to refund %s contract %s, already redeemed. Beginning find redemption.",
+				// spent, unless it was never mined. Unless the locktime is
+				// expired, we would have already started FindRedemption for this
+				// contract.
+				c.log.Debugf("Failed to refund %s contract %s, not found. Beginning find redemption.",
 					symbol, swapCoinString)
 				t.findMakersRedemption(c.ctx, match)
-			} else if errors.Is(err, asset.CoinNotFoundError) && t.makerSwapSpent(c.ctx, match, swapCoinID) {
+			} else if notFound && t.makerSwapSpent(c.ctx, match, swapCoinID) {
 				if time.Since(match.spentSince) > refundWatchTime {
 					c.log.Errorf("Swap %s of match %s stays spent, and not by a refund on record. Giving up.", swapCoinString, match)
 					unlockReserves(match)
@@ -3856,33 +3862,35 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 	return refundedQty, errs.ifAny()
 }
 
-// makerSwapSpent is true if we are the maker and our wallet says that our swap is
-// spent, though we have no refund of it on record. It tells the user once and
-// delays the next attempt to refund it.
+// swapSpent is true if our wallet says that our swap is mined and spent. A wallet
+// that does not find the swap to refund it may only have failed to: an SPV wallet
+// may have missed it, and one over RPC also calls a swap spent that has left the
+// mempool unmined, with no confirmations or, if it conflicts with another
+// transaction, a negative number of them.
+//
+// This method MUST be called with the trackedTrade mutex lock held.
+func (t *trackedTrade) swapSpent(ctx context.Context, match *matchTracker, swapCoinID dex.Bytes) bool {
+	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	confs, spent, err := t.wallets.fromWallet.swapConfirmations(ctx, swapCoinID, match.MetaData.Proof.ContractData, match.MetaData.Stamp)
+	return err == nil && spent && int32(confs) > 0
+}
+
+// makerSwapSpent is true if our wallet says that our swap as the maker is spent,
+// though we have no refund of it on record. It tells the user once.
 //
 // This method modifies match fields and MUST be called with the trackedTrade
 // mutex lock held for writes, and with tickLock.
 func (t *trackedTrade) makerSwapSpent(ctx context.Context, match *matchTracker, swapCoinID dex.Bytes) bool {
-	if match.Side != order.Maker {
+	if !t.swapSpent(ctx, match, swapCoinID) {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
-	defer cancel()
-	wallet := t.wallets.fromWallet
-	confs, spent, err := wallet.swapConfirmations(ctx, swapCoinID, match.MetaData.Proof.ContractData, match.MetaData.Stamp)
-	// An SPV wallet may only have failed to find it. One over RPC also calls a swap
-	// spent that has left the mempool unmined, with no confirmations or, if it
-	// conflicts with another transaction, a negative number of them.
-	if err != nil || !spent || int32(confs) <= 0 {
-		return false
-	}
-	match.delayTicks(time.Minute * 5)
 	if match.spentSince.IsZero() {
 		match.spentSince = time.Now()
 	}
 	if !match.spentNoted {
 		match.spentNoted = true
-		ticker := strings.ToUpper(wallet.Symbol)
+		ticker := strings.ToUpper(t.wallets.fromWallet.Symbol)
 		subject, details := t.formatDetails(TopicSwapSpent, ticker, makeOrderToken(t.token()), ticker)
 		t.notify(newOrderNote(TopicSwapSpent, subject, details, db.ErrorLevel, t.coreOrderInternal()))
 	}
