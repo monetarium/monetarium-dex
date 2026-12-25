@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -187,6 +188,8 @@ func TestRedeemAfterRefund(t *testing.T) {
 // nothing is redeemed.
 func TestRefundConfirmed(t *testing.T) {
 	a, w := newTRefund(t, true)
+	notes := a.rig.core.NotificationFeed()
+	defer notes.ReturnFeed()
 	proof := &a.match.MetaData.Proof
 	if a.tracker.changeLocked || len(a.from.returnedCoins) != 1 {
 		t.Error("the order's change coin is still locked")
@@ -205,6 +208,8 @@ func TestRefundConfirmed(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		a.tick(t)
 	}
+	a.from.setConfs(a.from.refundCoin, math.MaxUint32, nil) // -1: in conflict with another transaction
+	a.tick(t)
 	if !proof.RefundUnconfirmed || !a.tracker.isActive() || a.to.redeemCounter != 0 || w.searches.Load() != 1 {
 		t.Errorf("before the confirmation: watched %t, active %t, %d redemptions, %d searches",
 			proof.RefundUnconfirmed, a.tracker.isActive(), a.to.redeemCounter, w.searches.Load())
@@ -216,6 +221,11 @@ func TestRefundConfirmed(t *testing.T) {
 	if proof.RefundUnconfirmed || a.tracker.isActive() || a.to.redeemCounter != 0 || len(proof.RefundCoin) == 0 {
 		t.Errorf("after the confirmation: watched %t, active %t, %d redemptions, refund %x",
 			proof.RefundUnconfirmed, a.tracker.isActive(), a.to.redeemCounter, proof.RefundCoin)
+	}
+	for len(notes.C) > 0 {
+		if note := <-notes.C; note.Topic() == TopicRefundNotConfirmed {
+			t.Errorf("told of a confirmed refund: %s", note.Details())
+		}
 	}
 }
 

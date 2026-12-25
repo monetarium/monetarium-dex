@@ -32,11 +32,13 @@ type tSharedRedeemWallet struct {
 	*TXCWallet
 	keepsDead        bool
 	coinA, coinB     dex.Bytes // contracts
+	secret           dex.Bytes
 	redeemA          dex.Bytes
 	spentB           bool // refunded too
 	inMempool        int  // looks that find an unmined refund of b, which then goes
 	told             bool
 	failures         int  // of Redeem
+	unconfirmed      int  // looks that find core's own redeem of b without confirmations
 	byCore, byItself int  // redeems of b
 	unmined          bool // the contract was just seen as spent
 	newRedeem        dex.Bytes
@@ -46,7 +48,7 @@ func (w *tSharedRedeemWallet) SwapConfirmations(ctx context.Context, coinID, _ d
 	if w.told && w.inMempool > 0 {
 		w.inMempool--
 		w.unmined = true
-	} else if !bytes.Equal(coinID, w.coinA) && !w.spentB && w.newRedeem == nil {
+	} else if !bytes.Equal(coinID, w.coinA) && !w.spentB && (w.newRedeem == nil || w.unconfirmed > 0) {
 		return 1, false, nil
 	}
 	if w.keepsDead {
@@ -59,6 +61,9 @@ func (w *tSharedRedeemWallet) Redeem(form *asset.RedeemForm) ([]dex.Bytes, asset
 	w.unmined = false
 	if !w.told || len(form.Redemptions) != 1 || !bytes.Equal(form.Redemptions[0].Spends.Coin.ID(), w.coinB) || w.spentB || w.newRedeem != nil {
 		return nil, nil, 0, errors.New("double spend")
+	}
+	if !bytes.Equal(form.Redemptions[0].Secret, w.secret) {
+		return nil, nil, 0, errors.New("wrong secret")
 	}
 	if w.failures > 0 {
 		w.failures--
@@ -78,6 +83,8 @@ func (w *tSharedRedeemWallet) ConfirmRedemption(coinID dex.Bytes, r *asset.Redem
 	case bytes.Equal(contract, w.coinA):
 		w.told = true
 		return nil, asset.ErrSwapRefunded
+	case w.newRedeem != nil && bytes.Equal(coinID, w.newRedeem) && w.unconfirmed > 0:
+		w.unconfirmed--
 	case w.newRedeem != nil && bytes.Equal(coinID, w.newRedeem):
 		return &asset.ConfirmRedemptionStatus{Confs: 1, Req: 1, CoinID: coinID}, nil
 	case contract == nil:
@@ -111,6 +118,7 @@ func TestSharedRedeem(t *testing.T) {
 		name                string
 		otherTx, spentB     bool
 		failures, inMempool int
+		unconfirmed         int
 		late                bool // within the maker's margin of the taker's lock time
 	}{
 		{name: "same transaction"},
@@ -119,6 +127,7 @@ func TestSharedRedeem(t *testing.T) {
 		{name: "spent too", spentB: true},
 		{name: "not sent at first", failures: 1},
 		{name: "refund never mined", inMempool: 1},
+		{name: "slowly confirmed", unconfirmed: 2},
 	} {
 		for _, side := range []order.MatchSide{order.Maker, order.Taker} {
 			for i := range 4 {
@@ -128,7 +137,11 @@ func TestSharedRedeem(t *testing.T) {
 					if tt.late {
 						a.to.contractLockTime = time.Now().Add(time.Second)
 					}
-					w := &tSharedRedeemWallet{TXCWallet: a.to, keepsDead: keepsDead, coinA: a.coinID, coinB: encode.RandomBytes(36), failures: tt.failures, inMempool: tt.inMempool, spentB: tt.spentB}
+					w := &tSharedRedeemWallet{TXCWallet: a.to, keepsDead: keepsDead, coinA: a.coinID, coinB: encode.RandomBytes(36),
+						secret: a.match.MetaData.Proof.Secret, failures: tt.failures, inMempool: tt.inMempool, unconfirmed: tt.unconfirmed, spentB: tt.spentB}
+					if len(w.secret) == 0 {
+						t.Fatal("no secret to redeem with")
+					}
 					a.tracker.wallets.toWallet.Wallet = w
 
 					b := &matchTracker{prefix: a.match.prefix, trade: a.match.trade}
