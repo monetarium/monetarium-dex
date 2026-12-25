@@ -419,10 +419,15 @@ step 1's refusal names a screen that is not there.
   at the price limit too, for a market buy as the most "You give" can be, for a market sell as the
   least "You get" can be if the order fills in full; all before fees; with the swap and redeem fee
   estimates (`PreOrder`, given the order `Trade` gets,
-  [`client/core/core.go:5776`][dex:client/core/core.go:5776]). Next to "You give" only, for buy and
-  sell, limit and market, step 4's "≈ $…": the BTC or LTC a buy gives times that coin's USD rate,
-  the VAR a sell gives times the order's price and the quote coin's USD rate, for a market order
-  both from the estimate. "You get" and the fees get none.
+  [`client/core/core.go:5776`][dex:client/core/core.go:5776]). When the swap estimate comes back
+  empty, the form asks again with the split option on, for the estimate only; the order itself goes
+  out without it, as its funding makes that split by itself. Core returns neither an estimate nor an
+  error for a BTC or LTC buy that only a split can fund beside the bond reserve (`PreSwap`,
+  [`client/asset/btc/btc.go:2118-2123`][dex:client/asset/btc/btc.go:2118-2123]). If the second
+  answer is empty too, the estimate has failed: the form never shows it as a fee of 0. Next to "You
+  give" only, for buy and sell, limit and market, step 4's "≈ $…": the BTC or LTC a buy gives times
+  that coin's USD rate, the VAR a sell gives times the order's price and the quote coin's USD rate,
+  for a market order both from the estimate. "You get" and the fees get none.
 - **Confirm.** A dialog repeats "You give", with its "≈ $…", "You get" and the fees as the form
   shows them, for a market order also its price limit and "If the price moves before the order is
   matched, it may fill at a worse price, but never past the price limit, or fill in part or not at
@@ -470,8 +475,9 @@ step 1's refusal names a screen that is not there.
   lots. Then the book moves between the dialog and the order: with one of the 2 lots moved past the
   price limit, a market buy fills 1 lot; with both moved past it, a market sell fills none and its
   coins are unlocked. Neither is booked. An immediate limit buy below the best ask shows the message
-  for nothing matched, and its History row reads "No match". After Skarb's lock following a send
-  from the trading account, an order with the passphrase given in the dialog succeeds.
+  for nothing matched, and its History row reads "No match". A BTC buy by a wallet with a bond
+  reserve and one large coin shows a swap fee above 0 and can be sent. After Skarb's lock following
+  a send from the trading account, an order with the passphrase given in the dialog succeeds.
 
 ## Step 7. My orders and history, with the swap state
 
@@ -721,5 +727,6 @@ Coinpaprika's two "LTC" entries, fetched on 2026-11-29.
 [dex:client/core/core.go:5776]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/core.go#L5776
 [dex:client/core/trade.go:833-841]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/trade.go#L833-L841
 [skarb:libwallet/trading_matches_dex.go:59-70]: https://github.com/monetarium/skarb-wallet/blob/852b339a0c08a2f40a32b442c22eb48a7b5d872c/libwallet/trading_matches_dex.go#L59-L70
+[dex:client/asset/btc/btc.go:2118-2123]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/asset/btc/btc.go#L2118-L2123
 [dex:client/asset/btc/btc.go:2510-2520]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/asset/btc/btc.go#L2510-L2520
 [dex:client/asset/mon/mon.go:165-174]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/asset/mon/mon.go#L165-L174
