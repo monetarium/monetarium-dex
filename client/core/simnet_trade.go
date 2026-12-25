@@ -774,7 +774,7 @@ func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error
 		matchIDs = append(matchIDs, otherMatch.MatchID)
 	}
 
-	// The maker redeems on its side, past its core, which would refuse to so late.
+	// The maker redeems on its side, past its core, whose wallets are disabled.
 	makerTracker, err := maker.findOrder(makerOrder)
 	if err != nil {
 		return err
@@ -944,13 +944,20 @@ func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error
 			return fmt.Errorf("the taker's other match: refunded: %t, redeemed: %t", len(refund) != 0, len(redeem) != 0)
 		}
 
-		if err := s.checkAndWaitForRefunds(s.ctx, maker, makerOrder); err != nil {
-			return err
-		}
-		if refund, _ := proofCoins(makerTracker, makerMatch); len(refund) == 0 {
+		// Not checkAndWaitForRefunds, which checks nothing if the client has refunded
+		// and dropped the order already.
+		if !tryUntil(s.ctx, 3*time.Minute, func() bool {
+			base.mineBlocks(s.ctx, 1)
+			time.Sleep(2 * time.Second * sleepFactor)
+			refund, _ := proofCoins(makerTracker, makerMatch)
+			return len(refund) != 0
+		}) {
 			return errors.New("the maker has not refunded")
 		}
-		return nil
+		base.mineBlocks(s.ctx, 1)
+		s.waitALittleBit()
+		maker.expectBalanceDiffs = map[uint32]int64{s.base.id: int64(qty), s.quote.id: 0}
+		return s.assertBalanceChanges(maker, true)
 	}
 	taker.expectBalanceDiffs[s.base.id] += int64(qty)
 	if err := s.assertBalanceChanges(taker, false); err != nil {

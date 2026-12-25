@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # step8: the step 8 trade tests on all three VAR markets, no load.
+        # step8: step 8's --all trade tests on all three VAR markets, no load.
         # load: step 9, the trade tests and TestLargeSwapUnderLoad under SKA1 and VAR load.
         run: [step8, load]
     env:
