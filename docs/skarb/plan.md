@@ -136,11 +136,11 @@ type.
 
 ## Step 4. The maker's redeem margin, `client/core`
 
-Item 15's maker case. The maker redeems the taker's contract first, and core stops it only once
-the local clock has passed that contract's lock time (DEX
+Item 15's maker case. The maker redeems the taker's contract first, and before this step core
+stopped it only once the local clock had passed that contract's lock time (DEX
 [`client/core/trade.go:1159-1164`][dex:client/core/trade.go:1159-1164],
-[`:1644-1650`][dex:client/core/trade.go:1644-1650]). A redeem sent just before then reveals the
-secret, and on Bitcoin or Litecoin the taker's refund can replace it while it is unconfirmed.
+[`:1644-1650`][dex:client/core/trade.go:1644-1650]). A redeem sent just before then revealed the
+secret, and on Bitcoin or Litecoin the taker's refund could replace it while it was unconfirmed.
 
 The change, in the maker branch of `isRedeemable`
 ([`:1626-1650`][dex:client/core/trade.go:1626-1650]): the maker treats the taker's contract as
