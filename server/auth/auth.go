@@ -1712,8 +1712,59 @@ func (auth *AuthManager) handleConnect(conn comms.Link, msg *msgjson.Message) *m
 		"bond tier = %v, score = %v",
 		user, conn.Addr(), len(msgOrderStatuses), len(msgMatches), client.tier, bondTier, score)
 	auth.addClient(client)
+	auth.sendMissedRevokes(user, matches)
 
 	return nil
+}
+
+// sendMissedRevokes sends a revoke_match for each of the user's matches that was
+// revoked since it was read as active for the connect response. The user was no
+// client yet, so the message sent then may have reached nobody.
+func (auth *AuthManager) sendMissedRevokes(user account.AccountID, matches []*db.MatchData) {
+	type market struct{ base, quote uint32 }
+	matchIDs := make(map[market][]order.MatchID)
+	matchData := make(map[order.MatchID]*db.MatchData, len(matches))
+	for _, match := range matches {
+		mkt := market{match.Base, match.Quote}
+		matchIDs[mkt] = append(matchIDs[mkt], match.ID)
+		matchData[match.ID] = match
+	}
+
+	sendRevoke := func(matchID order.MatchID, oid order.OrderID) {
+		rev := &msgjson.RevokeMatch{
+			OrderID: oid[:],
+			MatchID: matchID[:],
+		}
+		auth.Sign(rev)
+		ntfn, err := msgjson.NewNotification(msgjson.RevokeMatchRoute, rev)
+		if err != nil {
+			log.Errorf("Failed to create '%s' notification for user %v, match %v: %v",
+				msgjson.RevokeMatchRoute, user, matchID, err)
+			return
+		}
+		auth.Notify(user, ntfn)
+	}
+
+	for mkt, ids := range matchIDs {
+		statuses, err := auth.storage.MatchStatuses(user, mkt.base, mkt.quote, ids)
+		if err != nil {
+			log.Errorf("MatchStatuses error after login: acct = %v, base = %d, quote = %d, matchIDs = %v: %v",
+				user, mkt.base, mkt.quote, ids, err)
+			continue
+		}
+		for _, status := range statuses {
+			if status.Active || status.Status >= order.MatchComplete {
+				continue // a completed match is inactive too
+			}
+			match := matchData[status.ID]
+			if match.MakerAcct == user {
+				sendRevoke(match.ID, match.Maker)
+			}
+			if match.TakerAcct == user {
+				sendRevoke(match.ID, match.Taker)
+			}
+		}
+	}
 }
 
 func (auth *AuthManager) loadRecentFinishedOrders(aid account.AccountID, N int) (*latestOrders, error) {

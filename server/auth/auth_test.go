@@ -64,6 +64,8 @@ type TStorage struct {
 	payErr              error
 	bonds               []*db.Bond
 	ratio               ratioData
+	// If set, this stands in for MatchStatuses.
+	matchStatusesByMkt func(aid account.AccountID, base, quote uint32, matchIDs []order.MatchID) ([]*db.MatchStatus, error)
 }
 
 func (s *TStorage) AccountInfo(account.AccountID) (*db.Account, error) {
@@ -113,6 +115,9 @@ func (s *TStorage) AllActiveUserMatches(account.AccountID) ([]*db.MatchData, err
 	return s.matches, nil
 }
 func (s *TStorage) MatchStatuses(aid account.AccountID, base, quote uint32, matchIDs []order.MatchID) ([]*db.MatchStatus, error) {
+	if s.matchStatusesByMkt != nil {
+		return s.matchStatusesByMkt(aid, base, quote, matchIDs)
+	}
 	return s.matchStatuses, nil
 }
 func (s *TStorage) CreateAccount(acct *account.Account, assetID uint32, addr string) error {
@@ -1412,6 +1417,7 @@ func TestMatchStatus(t *testing.T) {
 	rig.signer.sig = user.randomSignature()
 	connectUser(t, user)
 
+	defer func() { rig.storage.matchStatuses = nil }()
 	rig.storage.matchStatuses = []*db.MatchStatus{{
 		Status:    order.MakerSwapCast,
 		IsTaker:   true,
