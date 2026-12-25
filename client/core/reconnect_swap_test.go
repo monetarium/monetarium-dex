@@ -73,21 +73,30 @@ func (a *tAudit) checkSwap(t *testing.T, when string, swaps int, revoked bool) {
 // goes out until a login has shown that the server still has the match: it may
 // have been revoked meanwhile. The match is swapped if the server lists it, and
 // revoked if not. The taker's audit of the maker's contract passes while the
-// server is away.
+// server is away, or before that.
 func TestNoSwapBeforeLogin(t *testing.T) {
-	for _, side := range []order.MatchSide{order.Maker, order.Taker} {
+	for _, name := range []string{"Maker", "Taker", "Taker audited before"} {
+		side, auditedBefore := order.Taker, name == "Taker audited before"
+		if name == "Maker" {
+			side = order.Maker
+		}
 		for _, restart := range []bool{false, true} {
 			for _, listed := range []bool{true, false} {
 				for _, refused := range []bool{false, true} { // the first login
-					t.Run(fmt.Sprintf("%v/restart=%t/listed=%t/refused=%t", side, restart, listed, refused), func(t *testing.T) {
+					t.Run(fmt.Sprintf("%s/restart=%t/listed=%t/refused=%t", name, restart, listed, refused), func(t *testing.T) {
 						a := newTAudit(t, side, order.NewlyMatched)
 						a.allowSwap()
+						if auditedBefore {
+							a.audit(t, false)
+						}
 						login := func(refused bool) { a.reconnect(t, refused, listed) }
 						if restart {
 							a.store(t)
 							a.tracker = a.restart(t)
 							a.match = a.tracker.matches[a.match.MatchID]
-							a.match.counterSwap = nil
+							if !auditedBefore {
+								a.match.counterSwap = nil
+							}
 							login = func(refused bool) {
 								a.answerConnect(t, refused, listed)
 								a.rig.core.initializeDEXConnection(a.rig.dc, a.rig.crypter)
@@ -96,7 +105,9 @@ func TestNoSwapBeforeLogin(t *testing.T) {
 							a.rig.core.handleConnectEvent(a.rig.dc, comms.Disconnected)
 						}
 						if side == order.Taker {
-							a.audit(t, false)
+							if !auditedBefore {
+								a.audit(t, false)
+							}
 							if a.match.Status != order.MakerSwapCast {
 								t.Fatalf("the audit does not pass: %s", a.state())
 							}
@@ -120,19 +131,20 @@ func TestNoSwapBeforeLogin(t *testing.T) {
 }
 
 // tLoginFailsConn is a server connection whose first login times out and whose
-// second one meets an internal error of the server.
+// second one meets an internal error of the server, or the other way round.
 type tLoginFailsConn struct {
 	*TWebsocket
-	logins atomic.Int32
+	errorFirst bool
+	logins     atomic.Int32
 }
 
 func (conn *tLoginFailsConn) RequestWithTimeout(msg *msgjson.Message, f func(*msgjson.Message), timeout time.Duration, expire func()) error {
 	if msg.Route == msgjson.ConnectRoute {
-		switch conn.logins.Add(1) {
-		case 1:
-			expire()
-			return nil
-		case 2:
+		if n := conn.logins.Add(1); n <= 2 {
+			if (n == 1) != conn.errorFirst {
+				expire()
+				return nil
+			}
 			resp, _ := msgjson.NewResponse(msg.ID, nil, msgjson.NewError(msgjson.RPCInternalError, "DB error"))
 			f(resp)
 			return nil
@@ -149,25 +161,27 @@ func TestSwapAfterFailedLogin(t *testing.T) {
 	defer func(d time.Duration) { configRetryDelay = d }(configRetryDelay)
 	configRetryDelay = 10 * time.Millisecond
 	for _, atLogin := range []bool{false, true} {
-		t.Run(fmt.Sprintf("at login=%t", atLogin), func(t *testing.T) {
-			a := newTAudit(t, order.Maker, order.NewlyMatched)
-			a.allowSwap()
-			conn := &tLoginFailsConn{TWebsocket: a.rig.ws}
-			a.rig.dc.WsConn = conn
-			a.rig.core.handleConnectEvent(a.rig.dc, comms.Disconnected)
-			a.rig.queueConfig() // for the second and the third login
-			a.rig.queueConfig()
-			if atLogin {
-				a.answerConnect(t, false, true)
-				a.rig.core.handleConnectEvent(a.rig.dc, comms.Connected)
-				a.rig.core.initializeDEXConnection(a.rig.dc, a.rig.crypter)
-			} else {
-				a.reconnect(t, false, true)
-			}
-			if !a.tickUntil(t, func() bool { return a.from.swapCounter == 1 }) {
-				t.Fatalf("no swap after %d logins: %s", conn.logins.Load(), a.state())
-			}
-		})
+		for _, errorFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("at login=%t/error first=%t", atLogin, errorFirst), func(t *testing.T) {
+				a := newTAudit(t, order.Maker, order.NewlyMatched)
+				a.allowSwap()
+				conn := &tLoginFailsConn{TWebsocket: a.rig.ws, errorFirst: errorFirst}
+				a.rig.dc.WsConn = conn
+				a.rig.core.handleConnectEvent(a.rig.dc, comms.Disconnected)
+				a.rig.queueConfig() // for the second and the third login
+				a.rig.queueConfig()
+				if atLogin {
+					a.answerConnect(t, false, true)
+					a.rig.core.handleConnectEvent(a.rig.dc, comms.Connected)
+					a.rig.core.initializeDEXConnection(a.rig.dc, a.rig.crypter)
+				} else {
+					a.reconnect(t, false, true)
+				}
+				if !a.tickUntil(t, func() bool { return a.from.swapCounter == 1 }) {
+					t.Fatalf("no swap after %d logins: %s", conn.logins.Load(), a.state())
+				}
+			})
+		}
 	}
 }
 
@@ -175,11 +189,18 @@ func TestSwapAfterFailedLogin(t *testing.T) {
 // match, known or new to us, if the connection was lost before the answer was
 // handled, whether it is up again or not.
 func TestNoSwapAfterOldAnswer(t *testing.T) {
-	for _, known := range []bool{true, false} {
+	for _, name := range []string{"Maker", "Taker", "new match"} {
+		side, known := order.Maker, name != "new match"
+		if name == "Taker" {
+			side = order.Taker
+		}
 		for _, upAgain := range []bool{true, false} {
-			t.Run(fmt.Sprintf("known=%t/up again=%t", known, upAgain), func(t *testing.T) {
-				a := newTAudit(t, order.Maker, order.NewlyMatched)
+			t.Run(fmt.Sprintf("%s/up again=%t", name, upAgain), func(t *testing.T) {
+				a := newTAudit(t, side, order.NewlyMatched)
 				a.allowSwap()
+				if side == order.Taker {
+					a.audit(t, false)
+				}
 				if !known {
 					delete(a.tracker.matches, a.match.MatchID)
 				}
@@ -233,27 +254,32 @@ func TestSwapAfterLogout(t *testing.T) {
 // TestNoSwapForMatchMadeWhileAway checks that a match whose message is handled
 // after the connection is lost waits for the login too.
 func TestNoSwapForMatchMadeWhileAway(t *testing.T) {
-	for _, listed := range []bool{true, false} {
-		t.Run(fmt.Sprintf("listed=%t", listed), func(t *testing.T) {
-			a := newTAudit(t, order.Maker, order.NewlyMatched)
-			a.allowSwap()
-			m, oid := a.match, a.tracker.ID()
-			delete(a.tracker.matches, m.MatchID)
-			a.rig.core.handleConnectEvent(a.rig.dc, comms.Disconnected)
-			if err := takeMatches(a, true, &msgjson.Match{OrderID: oid[:], MatchID: m.MatchID[:], Quantity: m.Quantity,
-				Rate: m.Rate, Address: m.Address, Side: uint8(m.Side), ServerTime: m.MetaData.Stamp, FeeRateBase: tMaxFeeRate}); err != nil {
-				t.Fatal(err)
-			}
-			a.match = a.tracker.matches[m.MatchID]
-			a.reconnect(t, true, false)
-			a.checkSwap(t, "after a refused login", 0, false)
-			a.reconnect(t, false, listed)
-			if listed {
-				a.checkSwap(t, "listed", 1, false)
-			} else {
-				a.checkSwap(t, "not listed", 0, true)
-			}
-		})
+	for _, side := range []order.MatchSide{order.Maker, order.Taker} {
+		for _, listed := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%v/listed=%t", side, listed), func(t *testing.T) {
+				a := newTAudit(t, side, order.NewlyMatched)
+				a.allowSwap()
+				m, oid := a.match, a.tracker.ID()
+				delete(a.tracker.matches, m.MatchID)
+				a.rig.core.handleConnectEvent(a.rig.dc, comms.Disconnected)
+				if err := takeMatches(a, true, &msgjson.Match{OrderID: oid[:], MatchID: m.MatchID[:], Quantity: m.Quantity,
+					Rate: m.Rate, Address: m.Address, Side: uint8(m.Side), ServerTime: m.MetaData.Stamp, FeeRateBase: tMaxFeeRate}); err != nil {
+					t.Fatal(err)
+				}
+				a.match = a.tracker.matches[m.MatchID]
+				if side == order.Taker {
+					a.audit(t, false)
+				}
+				a.reconnect(t, true, false)
+				a.checkSwap(t, "after a refused login", 0, false)
+				a.reconnect(t, false, listed)
+				if listed {
+					a.checkSwap(t, "listed", 1, false)
+				} else {
+					a.checkSwap(t, "not listed", 0, true)
+				}
+			})
+		}
 	}
 }
 
@@ -279,14 +305,21 @@ func TestGiveUpMatchBeforeLogin(t *testing.T) {
 // TestNoSwapWhenConnectionLostMeanwhile checks that a swap which the tick has
 // found ready does not go out if the connection was lost before it is sent.
 func TestNoSwapWhenConnectionLostMeanwhile(t *testing.T) {
-	a := newTAudit(t, order.Maker, order.NewlyMatched)
-	a.allowSwap()
-	a.rig.core.handleConnectEvent(a.rig.dc, comms.Disconnected)
-	a.rig.core.handleConnectEvent(a.rig.dc, comms.Connected)
-	a.tracker.mtx.Lock()
-	err := a.rig.core.swapMatches(a.tracker, []*matchTracker{a.match})
-	a.tracker.mtx.Unlock()
-	if err == nil || a.from.swapCounter != 0 {
-		t.Fatalf("%d swaps, error %v", a.from.swapCounter, err)
+	for _, side := range []order.MatchSide{order.Maker, order.Taker} {
+		t.Run(side.String(), func(t *testing.T) {
+			a := newTAudit(t, side, order.NewlyMatched)
+			a.allowSwap()
+			if side == order.Taker {
+				a.audit(t, false)
+			}
+			a.rig.core.handleConnectEvent(a.rig.dc, comms.Disconnected)
+			a.rig.core.handleConnectEvent(a.rig.dc, comms.Connected)
+			a.tracker.mtx.Lock()
+			err := a.rig.core.swapMatches(a.tracker, []*matchTracker{a.match})
+			a.tracker.mtx.Unlock()
+			if err == nil || a.from.swapCounter != 0 {
+				t.Fatalf("%d swaps, error %v", a.from.swapCounter, err)
+			}
+		})
 	}
 }
