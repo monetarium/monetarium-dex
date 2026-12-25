@@ -66,7 +66,8 @@ accepted risks below on 2026-11-26. SKA trading is a separate, later stage.
 
 Versions read, each citation linking to the file at that commit:
 
-- DEX = this repository, `main` at `49a91dc7`
+- DEX = this repository, `main` at `49a91dc7`; the maker's redeem margin in
+  `client/core/trade.go` at `fdc27ee7`
 - SKARB = `skarb-wallet` `3e8790cf` (main), which pins DCRDEX `v1.0.6` and replaces
   `monetarium-wallet` with a vendored copy, `v1.3.10` plus local changes
 - WAL = `monetarium-wallet` `42aa5102` (main) and tags `v1.3.14` and `v1.3.15`
@@ -233,13 +234,14 @@ Moved here from the PoC file; the number is kept.
   [`client/core/trade.go:2333-2339`][dex:client/core/trade.go:2333-2339]).
   - **The taker** redeems second. If Skarb does not run between the maker's redeem and the
     maker's lock time, the maker can redeem the taker's contract and then refund its own.
-  - **The maker** redeems first. Core does not send its first redeem once the taker's lock time has
-    passed (DEX [`client/core/trade.go:1644-1650`][dex:client/core/trade.go:1644-1650]); both sides
-    then refund, each after its own lock time ([`:1702-1740`][dex:client/core/trade.go:1702-1740]).
-    A redeem broadcast just before that lock time has revealed the secret. If it is still
-    unconfirmed when the chain's median time passes the lock time, and the chain's nodes let a later
-    spend replace it, the taker can refund its own contract in its place and redeem the maker's with
-    the secret. The Monetarium node refuses a second spend of a contract (NODE
+  - **The maker** redeems first. Core does not send its first redeem once less than 1/8 of the
+    taker's 8 hours is left to its lock time, 1 hour on mainnet (plan.md step 4, DEX
+    [`client/core/trade.go:1749-1778`][dex:client/core/trade.go:1749-1778]); both sides then refund,
+    each after its own lock time ([`:1702-1740`][dex:client/core/trade.go:1702-1740]). A redeem
+    broadcast before that has revealed the secret. If it is still unconfirmed when the chain's
+    median time passes the lock time, and the chain's nodes let a later spend replace it, the taker
+    can refund its own contract in its place and redeem the maker's with the secret. The Monetarium
+    node refuses a second spend of a contract (NODE
     [`internal/mempool/mempool.go:1055-1058`][node:internal/mempool/mempool.go:1055-1058]), so this
     concerns a maker redeeming a BTC or LTC contract.
 
@@ -315,7 +317,7 @@ Moved here from the PoC file; the number is kept.
 [dex:client/core/core.go:7752]: https://github.com/monetarium/monetarium-dex/blob/49a91dc7b1d64a28bd35f6da020a5dd70fded300/client/core/core.go#L7752
 [dex:client/core/trade.go:2333-2339]: https://github.com/monetarium/monetarium-dex/blob/49a91dc7b1d64a28bd35f6da020a5dd70fded300/client/core/trade.go#L2333-L2339
 [dex:client/core/wallet.go:167-169]: https://github.com/monetarium/monetarium-dex/blob/49a91dc7b1d64a28bd35f6da020a5dd70fded300/client/core/wallet.go#L167-L169
-[dex:client/core/trade.go:1644-1650]: https://github.com/monetarium/monetarium-dex/blob/49a91dc7b1d64a28bd35f6da020a5dd70fded300/client/core/trade.go#L1644-L1650
+[dex:client/core/trade.go:1749-1778]: https://github.com/monetarium/monetarium-dex/blob/fdc27ee7f996cd5f657009cc487e0c68a2f6a462/client/core/trade.go#L1749-L1778
 [dex:client/core/trade.go:1702-1740]: https://github.com/monetarium/monetarium-dex/blob/49a91dc7b1d64a28bd35f6da020a5dd70fded300/client/core/trade.go#L1702-L1740
 [dex:client/core/trade.go:2059]: https://github.com/monetarium/monetarium-dex/blob/49a91dc7b1d64a28bd35f6da020a5dd70fded300/client/core/trade.go#L2059
 [dex:client/core/trade.go:2084]: https://github.com/monetarium/monetarium-dex/blob/49a91dc7b1d64a28bd35f6da020a5dd70fded300/client/core/trade.go#L2084
