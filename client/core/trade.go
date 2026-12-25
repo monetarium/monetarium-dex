@@ -154,10 +154,10 @@ type matchTracker struct {
 	// attempted for a match. Typically, the Timer comes from an AfterFunc that
 	// itself nils the tickGovernor. Guarded by exceptionMtx.
 	tickGovernor *time.Timer
-	// checkServerRevoke is set to make sure that a taker will not prematurely
-	// send an initialization until it is confirmed with the server (see
-	// authDEX) that the match is not revoked. This should be set on reconnect
-	// for all taker matches in MakerSwapCast. Guarded by exceptionMtx.
+	// checkServerRevoke is set to make sure that we will not send our swap until
+	// it is confirmed with the server (see authDEX) that the match is not
+	// revoked. It is set for every match when the connection is lost, and when
+	// the match is loaded. Guarded by exceptionMtx.
 	checkServerRevoke bool
 }
 
@@ -891,6 +891,8 @@ func (t *trackedTrade) negotiate(msgMatches []*msgjson.Match) error {
 			MetaMatch:       *t.makeMetaMatch(msgMatch),
 			counterConfirms: -1, // initially unknown, log first check
 			lastExpireDur:   365 * 24 * time.Hour,
+			// With the connection down, handleConnectEvent may have run already.
+			checkServerRevoke: t.dc.status() != comms.Connected,
 		}
 		match.Status = order.NewlyMatched // these must be new matches
 		newTrackers = append(newTrackers, match)
@@ -1476,9 +1478,8 @@ func (t *trackedTrade) isSwappable(ctx context.Context, match *matchTracker) (re
 		// 	match, match.swapErr, match.MetaData.Proof.IsRevoked())
 		return false, false
 	}
-	if ticksGoverned, checkServerRevoke := match.exceptions(); ticksGoverned || checkServerRevoke {
-		// t.dc.log.Tracef("Match %s not swappable: metered = %t, checkServerRevoke = %v",
-		// 	match, ticksGoverned, checkServerRevoke)
+	if ticksGoverned, _ := match.exceptions(); ticksGoverned {
+		// t.dc.log.Tracef("Match %s not swappable: metered", match)
 		return false, false
 	}
 
@@ -1493,9 +1494,13 @@ func (t *trackedTrade) isSwappable(ctx context.Context, match *matchTracker) (re
 
 	defer func() {
 		// We should never try to init when the server is known to be down or
-		// lacks this market, but allow all the checks to run first for the sake
-		// of confirmation notifications and conditional self-revocation.
+		// lacks this market, or may have revoked the match while we were away,
+		// but allow all the checks to run first for the sake of confirmation
+		// notifications and conditional self-revocation.
 		ready = ready && !t.isSelfGoverned() && t.dc.status() == comms.Connected // NOTE: swapMatchGroup rechecks dc conn anyway
+		// Read after the status: it is set before a reconnect.
+		_, checkServerRevoke := match.exceptions()
+		ready = ready && !checkServerRevoke
 	}()
 
 	switch match.Status {
@@ -2446,9 +2451,10 @@ func (c *Core) swapMatches(t *trackedTrade, matches []*matchTracker) error {
 	for _, m := range matches {
 		// The last check before a swap goes out, whatever led here: the match may
 		// have been revoked since tick looked, and one swap is all it ever gets.
-		if proof := &m.MetaData.Proof; proof.IsRevoked() || len(proof.ContractData) != 0 {
-			errs.add("no swap for match %s in status %s: revoked = %t, already swapped = %t",
-				m, m.Status, proof.IsRevoked(), len(proof.ContractData) != 0)
+		_, checkServerRevoke := m.exceptions()
+		if proof := &m.MetaData.Proof; proof.IsRevoked() || len(proof.ContractData) != 0 || checkServerRevoke {
+			errs.add("no swap for match %s in status %s: revoked = %t, already swapped = %t, to be confirmed by the server = %t",
+				m, m.Status, proof.IsRevoked(), len(proof.ContractData) != 0, checkServerRevoke)
 			continue
 		}
 		if m.suspectSwap {
