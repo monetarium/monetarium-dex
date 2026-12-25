@@ -3238,13 +3238,14 @@ func (c *Core) confirmRedemption(t *trackedTrade, match *matchTracker) (bool, er
 		subject, details := t.formatDetails(TopicSwapRefunded, match.token(), makeOrderToken(t.token()))
 		note := newMatchNote(TopicSwapRefunded, subject, details, db.ErrorLevel, t, match)
 		t.notify(note)
-		t.markBeatenRedemptions(match, redeemCoinID)
+		stored := append(t.markBeatenRedemptions(match, redeemCoinID), &match.MetaMatch)
 		if match.Side == order.Maker {
 			t.dropBeatenRedemption(match)
 		} else {
 			match.Status = order.MatchConfirmed // the maker has redeemed our swap
 		}
-		err := t.db.UpdateMatch(&match.MetaMatch)
+		// Together: only this match tells that the others are beaten.
+		err := t.db.UpdateOrderAndMatches(t.ID(), t.metaData, stored)
 		if err != nil {
 			t.dc.log.Errorf("Failed to update match in db %v", err)
 		}
@@ -3348,12 +3349,12 @@ func (t *trackedTrade) redeemTx(coinID []byte) string {
 }
 
 // markBeatenRedemptions marks the other matches redeemed in the transaction of a
-// match's beaten redemption, which is not mined for them either. It is stored
-// before the beaten match is, which is what tells of it.
+// match's beaten redemption, which is not mined for them either, and returns them
+// for the caller to store.
 //
 // This method modifies match fields and MUST be called with the trackedTrade
 // mutex lock held for writes.
-func (t *trackedTrade) markBeatenRedemptions(beaten *matchTracker, coinID []byte) {
+func (t *trackedTrade) markBeatenRedemptions(beaten *matchTracker, coinID []byte) (marked []*db.MetaMatch) {
 	tx := t.redeemTx(coinID)
 	for _, match := range t.matches {
 		proof := &match.MetaData.Proof
@@ -3366,10 +3367,9 @@ func (t *trackedTrade) markBeatenRedemptions(beaten *matchTracker, coinID []byte
 		}
 		t.dc.log.Warnf("Redemption %s of match %s was beaten with the one of match %s, redeeming it again.", tx, match, beaten)
 		proof.RedeemBeaten = true
-		if err := t.db.UpdateMatch(&match.MetaMatch); err != nil {
-			t.dc.log.Errorf("Failed to update match in db: %v", err)
-		}
+		marked = append(marked, &match.MetaMatch)
 	}
+	return marked
 }
 
 // redeemAgain redeems a RedeemBeaten match on its own, however close the lock
@@ -3387,6 +3387,9 @@ func (c *Core) redeemAgain(t *trackedTrade, match *matchTracker) (spent bool, er
 	ctx, cancel := context.WithTimeout(c.ctx, 40*time.Second)
 	defer cancel()
 	_, spent, err = toWallet.swapConfirmations(ctx, match.counterSwap.Coin.ID(), match.counterSwap.Contract, match.MetaData.Stamp)
+	if errors.Is(err, asset.CoinNotFoundError) { // an RPC wallet's answer for a spent contract that is not its own
+		return true, nil
+	}
 	if err != nil || spent {
 		return spent, err
 	}

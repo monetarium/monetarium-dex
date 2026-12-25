@@ -5654,3 +5654,37 @@ func TestDroppedRefund(t *testing.T) {
 		match.Refund, match.Redeem, match.Status = nil, redeem, order.MatchConfirmed
 	}
 }
+
+// TestDroppedRedeem checks that a redemption of two matches that was beaten is not
+// pending for good, next to the one that redeems the other match again.
+func TestDroppedRedeem(t *testing.T) {
+	p := &pendingDEXOrder{
+		swaps: make(map[string]*asset.WalletTransaction), swapCoinIDToTxID: make(map[string]string),
+		redeems: make(map[string]*asset.WalletTransaction), redeemCoinIDToTxID: make(map[string]string),
+		refunds: make(map[string]*asset.WalletTransaction), refundCoinIDToTxID: make(map[string]string),
+	}
+	coin := func(b byte) *core.Coin { return core.NewCoin(0, append(make([]byte, 35), b)) }
+	redeemA, redeemB, again := coin(1), coin(2), coin(3)
+	shared := &asset.WalletTransaction{ID: "shared", Amount: 100}
+	txs := map[string]*asset.WalletTransaction{
+		redeemA.ID.String(): shared,
+		redeemB.ID.String(): shared,
+		again.ID.String():   {ID: "again", Amount: 50},
+	}
+	getTx := func(_ uint32, id string) (*asset.WalletTransaction, error) {
+		if tx := txs[id]; tx != nil {
+			return tx, nil
+		}
+		return nil, asset.CoinNotFoundError
+	}
+	a := &core.Match{Side: order.Maker, Status: order.MatchComplete, Redeem: redeemA, Qty: 100, Rate: 1e8}
+	b := &core.Match{Side: order.Maker, Status: order.MatchComplete, Redeem: redeemB, Qty: 100, Rate: 1e8}
+	o := &core.Order{BaseID: 42, Sell: true, Qty: 200, Status: order.OrderStatusExecuted, Matches: []*core.Match{a, b}}
+	for _, want := range []uint64{100, 50} {
+		p.updateState(o, getTx, 0, 0)
+		if pending := p.currentState().dexBalanceEffects.Pending[0]; pending != want {
+			t.Errorf("%d pending, want %d", pending, want)
+		}
+		a.Redeem, a.Status, b.Redeem = nil, order.TakerSwapCast, again
+	}
+}

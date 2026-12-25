@@ -26,7 +26,8 @@ func tTxCoin(tx byte, vin byte) dex.Bytes { return append(bytes.Repeat([]byte{tx
 // and b, and a's refund has won. Until it has told of that, it refuses another
 // redeem. From then on it does not know the transaction, and asked about b it
 // redeems it again on its own, as VAR's does. If it keepsDead, it goes on to say
-// that the transaction has no confirmations, as BTC's does.
+// that the transaction has no confirmations, and does not find a spent contract,
+// as BTC's over RPC does.
 type tSharedRedeemWallet struct {
 	*TXCWallet
 	keepsDead        bool
@@ -45,9 +46,13 @@ func (w *tSharedRedeemWallet) SwapConfirmations(ctx context.Context, coinID, _ d
 	if w.told && w.inMempool > 0 {
 		w.inMempool--
 		w.unmined = true
-		return 1, true, nil
+	} else if !bytes.Equal(coinID, w.coinA) && !w.spentB && w.newRedeem == nil {
+		return 1, false, nil
 	}
-	return 1, bytes.Equal(coinID, w.coinA) || w.spentB || w.newRedeem != nil, nil
+	if w.keepsDead {
+		return 0, false, asset.CoinNotFoundError
+	}
+	return 1, true, nil
 }
 
 func (w *tSharedRedeemWallet) Redeem(form *asset.RedeemForm) ([]dex.Bytes, asset.Coin, uint64, error) {
@@ -65,13 +70,18 @@ func (w *tSharedRedeemWallet) Redeem(form *asset.RedeemForm) ([]dex.Bytes, asset
 }
 
 func (w *tSharedRedeemWallet) ConfirmRedemption(coinID dex.Bytes, r *asset.Redemption, _ uint64) (*asset.ConfirmRedemptionStatus, error) {
-	contract := r.Spends.Coin.ID()
+	var contract dex.Bytes
+	if r.Spends != nil {
+		contract = r.Spends.Coin.ID()
+	}
 	switch {
 	case bytes.Equal(contract, w.coinA):
 		w.told = true
 		return nil, asset.ErrSwapRefunded
 	case w.newRedeem != nil && bytes.Equal(coinID, w.newRedeem):
 		return &asset.ConfirmRedemptionStatus{Confs: 1, Req: 1, CoinID: coinID}, nil
+	case contract == nil:
+		return nil, errors.New("the contract is not audited")
 	case w.told && w.spentB:
 		return nil, asset.ErrSwapRefunded
 	case w.told && w.keepsDead:
@@ -163,6 +173,8 @@ func TestSharedRedeem(t *testing.T) {
 						if b = a.tracker.matches[b.MatchID]; b == nil {
 							t.Fatal("the other match is not loaded after a restart")
 						}
+						b.counterSwap = nil // not audited yet
+						a.tick(t)
 						b.counterSwap = &info
 					}
 					for range 4 {
