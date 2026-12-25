@@ -47,6 +47,7 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 		behind         bool   // our tip is one block behind the chain
 		disapproved    bool   // the last block disapproves the one before it
 		unmined        bool   // the wallet still has the redeem
+		abandonErr     error
 		wantSent       bool
 		wantConfs      uint64
 		wantRefunded   bool
@@ -78,6 +79,7 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 		{name: "wallet error", contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: 20, contractErr: errors.New("test error"), wantErr: true},
 
 		{name: "unmined, refunded", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: 20, wantRefunded: true},
+		{name: "unmined, refunded, redeem not abandoned", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: 20, abandonErr: errors.New("test error")},
 		{name: "unmined, refunded in the last block", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: tipHeight},
 		{name: "unmined, refund disapproved", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: tipHeight - 1, disapproved: true},
 		{name: "unmined, refund in the mempool", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund"},
@@ -168,13 +170,19 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 			node.walletTxFn = func() (*walletjson.GetTransactionResult, error) { // neither the redeem nor the contract
 				return nil, dcrjson.NewRPCError(dcrjson.ErrRPCNoTxInfo, "no wallet transaction")
 			}
-			if tt.unmined {
-				notFound := node.walletTxFn
+			notFound := node.walletTxFn
+			stillUnmined := func() { // for one ConfirmRedemption
 				txB, _ := newTx(&wire.OutPoint{}, nil, tP2PKHScript).Bytes()
 				node.walletTxFn = func() (*walletjson.GetTransactionResult, error) {
 					node.walletTxFn = notFound // for the contract
 					return &walletjson.GetTransactionResult{Hex: hex.EncodeToString(txB)}, nil
 				}
+			}
+			if tt.unmined {
+				stillUnmined()
+			}
+			if tt.abandonErr != nil {
+				node.rawErr[methodAbandonTransaction] = tt.abandonErr
 			}
 			node.txOutErr = tt.contractErr
 			if !spv && tt.spentHeight == 0 { // a full node knows the output, until a block spends it
@@ -209,6 +217,14 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 			if sent := node.sentRawTx != nil; sent != tt.wantSent {
 				t.Fatalf("sent again: %t, status %+v", sent, st)
 			}
+			// The VAR wallet refuses another redeem of a contract while it has one.
+			wantAbandoned := ""
+			if tt.unmined && tt.wantRefunded {
+				wantAbandoned = tTxHash.String()
+			}
+			if node.abandonedTx != wantAbandoned {
+				t.Fatalf("abandoned %q, want %q", node.abandonedTx, wantAbandoned)
+			}
 			if tt.wantRefunded && len(wallet.mempoolRedeems) != 0 {
 				t.Fatal("the redeem of a refunded contract is still watched")
 			}
@@ -216,6 +232,20 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 				return
 			}
 			if tt.unmined {
+				if tt.abandonErr != nil { // tried again with a new block
+					delete(node.rawErr, methodAbandonTransaction)
+					stillUnmined()
+					if st, err := wallet.ConfirmRedemption(lostID, redemption, 0); err != nil || st.Confs != 0 || node.abandonedTx != "" {
+						t.Fatalf("no new block: error %v, status %+v", err, st)
+					}
+					hash, _ := chain.addRawTx(tipHeight+1, newTx(&wire.OutPoint{}, nil, tP2PKHScript))
+					wallet.currentTip.Store(&block{hash: hash, height: tipHeight + 1})
+					stillUnmined()
+					if st, err := wallet.ConfirmRedemption(lostID, redemption, 0); !errors.Is(err, asset.ErrSwapRefunded) || node.abandonedTx != tTxHash.String() || len(wallet.mempoolRedeems) != 0 {
+						t.Fatalf("new block: error %v, status %+v, abandoned %q", err, st, node.abandonedTx)
+					}
+					return
+				}
 				if st.Confs != 0 || !bytes.Equal(st.CoinID, lostID) {
 					t.Fatalf("status %+v, want the redeem as unmined", st)
 				}
@@ -254,5 +284,14 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 				t.Fatalf("third redeem: error %v, status %+v", err, st)
 			}
 		})
+	}
+}
+
+// TestAbandonTransactionSPV checks that the native wallet is told to abandon a
+// transaction.
+func TestAbandonTransactionSPV(t *testing.T) {
+	w, dcrw := tNewSpvWallet()
+	if err := Wallet(w).AbandonTransaction(tCtx, tTxHash); err != nil || dcrw.abandonedTx != tTxHash {
+		t.Fatalf("error %v, abandoned %v", err, dcrw.abandonedTx)
 	}
 }

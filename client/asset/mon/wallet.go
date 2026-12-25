@@ -129,6 +129,9 @@ type Wallet interface {
 	// SendRawTransaction broadcasts the provided transaction to the Decred
 	// network.
 	SendRawTransaction(ctx context.Context, tx *wire.MsgTx, allowHighFees bool) (*chainhash.Hash, error)
+	// AbandonTransaction removes an unmined transaction, and those that spend
+	// it, from the wallet.
+	AbandonTransaction(ctx context.Context, txHash *chainhash.Hash) error
 	// GetBlockHeader generates a *BlockHeader for the specified block hash. The
 	// returned block header is a wire.BlockHeader with the addition of the
 	// block's median time.

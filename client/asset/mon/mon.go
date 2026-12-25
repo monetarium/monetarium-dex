@@ -7229,8 +7229,10 @@ func (dcr *ExchangeWallet) TxHistory(n int, refID *string, past bool) ([]*asset.
 // contract has passed, the contract is looked at in each new block, as the
 // transaction may have lost to a refund, which the wallet does not pick up on.
 // In both situations the error is asset.ErrSwapRefunded if the contract was
-// refunded. This method should not be run for the same redemption concurrently as
-// it need to watch a new redeem transaction before finishing.
+// refunded. The wallet is then told to abandon the transaction, as it refuses
+// another redeem of a contract while it has one. This method should not be run
+// for the same redemption concurrently as it need to watch a new redeem
+// transaction before finishing.
 func (dcr *ExchangeWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Redemption, feeSuggestion uint64) (*asset.ConfirmRedemptionStatus, error) {
 	txHash, _, err := decodeCoinID(coinID)
 	if err != nil {
@@ -7300,10 +7302,13 @@ func (dcr *ExchangeWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset
 		if tx.Confirmations == 0 && time.Now().After(redemption.Spends.Expiration) && dcr.contractCheckDue(secretHash) {
 			_, _, _, err := dcr.contractSpender(redemption.Spends)
 			if errors.Is(err, asset.ErrSwapRefunded) {
-				deleteMempoolRedeem = true
-				return nil, fmt.Errorf("redemption transaction %s is not mined: %w", txHash, err)
-			}
-			if err != nil {
+				abandonErr := dcr.wallet.AbandonTransaction(dcr.ctx, txHash)
+				if abandonErr == nil {
+					deleteMempoolRedeem = true
+					return nil, fmt.Errorf("redemption transaction %s is not mined: %w", txHash, err)
+				}
+				dcr.log.Errorf("Contract of redemption transaction %s was refunded, but the transaction cannot be abandoned: %v", txHash, abandonErr)
+			} else if err != nil {
 				dcr.log.Debugf("Contract of unmined redemption transaction %s not checked: %v", txHash, err)
 			}
 		}

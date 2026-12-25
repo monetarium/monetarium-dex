@@ -218,6 +218,7 @@ type tRPCClient struct {
 	privWIF         *dcrutil.WIF
 	privWIFErr      error
 	walletTxFn      func() (*walletjson.GetTransactionResult, error)
+	abandonedTx     string
 	lockErr         error
 	passErr         error
 	disconnected    bool
@@ -605,6 +606,8 @@ func (c *tRPCClient) RawRequest(_ context.Context, method string, params []json.
 	}
 
 	switch method {
+	case methodAbandonTransaction:
+		return nil, json.Unmarshal(params[0], &c.abandonedTx)
 	case methodGetPeerInfo:
 		return json.Marshal([]*walletjson.GetPeerInfoResult{
 			{
