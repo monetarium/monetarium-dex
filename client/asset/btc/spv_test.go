@@ -422,7 +422,9 @@ func (c *tNeutrinoClient) GetCFilter(blockHash chainhash.Hash, filterType wire.F
 
 func (c *tNeutrinoClient) GetBlock(blockHash chainhash.Hash, options ...neutrino.QueryOption) (*btcutil.Block, error) {
 	blk := c.getBlock(blockHash)
-	if blk == nil {
+	c.blockchainMtx.RLock()
+	defer c.blockchainMtx.RUnlock()
+	if blk == nil || blockHash == c.noBlock {
 		return nil, fmt.Errorf("no (test) block %s", blockHash)
 	}
 	return btcutil.NewBlock(blk.msgBlock), nil
