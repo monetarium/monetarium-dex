@@ -420,9 +420,9 @@ step 1's refusal names a screen that is not there.
   least "You get" can be if the order fills in full; all before fees; with the swap and redeem fee
   estimates (`PreOrder`, given the order `Trade` gets,
   [`client/core/core.go:5776`][dex:client/core/core.go:5776]). When the swap estimate comes back
-  empty, the form asks again with the split option on, for the estimate only; the order itself goes
-  out without it, as its funding makes that split by itself. Core returns neither an estimate nor an
-  error for a BTC or LTC buy that only a split can fund beside the bond reserve (`PreSwap`,
+  empty, the form asks again with the split option on, and the order goes out with that option too.
+  Core returns neither an estimate nor an error for a BTC or LTC buy that only a split can fund
+  beside the bond reserve (`PreSwap`,
   [`client/asset/btc/btc.go:2118-2123`][dex:client/asset/btc/btc.go:2118-2123]). If the second
   answer is empty too, the estimate has failed: the form never shows it as a fee of 0. Next to "You
   give" only, for buy and sell, limit and market, step 4's "≈ $…": the BTC or LTC a buy gives times
@@ -437,8 +437,8 @@ step 1's refusal names a screen that is not there.
   [`:2261-2264`][dex:client/core/core.go:2261-2264]), and Skarb's lock after a send locks the
   trading account (plan.md step 5). CP also asked each time (CP
   [`ui/page/dcrdex/market.go:1679-1716`][cp:ui/page/dcrdex/market.go:1679-1716]). Core's refusal, if
-  any, shows in the dialog. The quantity and the price passed to `Trade` are the ones the dialog was
-  opened with, not recomputed from the book.
+  any, shows in the dialog. The quantity, the price and the split option passed to `Trade` are the
+  ones the dialog was opened with, not recomputed from the book.
 - **Nothing matched.** On core's `NoMatch` note, sent for a market order or a limit order with
   Immediate ticked, Skarb shows "Nothing matched at your price. The order has ended and its coins
   are free again." Not that nothing was spent: core can fund an order through a split transaction,
@@ -475,9 +475,10 @@ step 1's refusal names a screen that is not there.
   lots. Then the book moves between the dialog and the order: with one of the 2 lots moved past the
   price limit, a market buy fills 1 lot; with both moved past it, a market sell fills none and its
   coins are unlocked. Neither is booked. An immediate limit buy below the best ask shows the message
-  for nothing matched, and its History row reads "No match". A BTC buy by a wallet with a bond
-  reserve and one large coin shows a swap fee above 0 and can be sent. After Skarb's lock following
-  a send from the trading account, an order with the passphrase given in the dialog succeeds.
+  for nothing matched, and its History row reads "No match". A BTC buy of the largest count `MaxBuy`
+  offers, by a wallet with a bond reserve and one coin, shows a swap fee above 0 and `Trade` takes
+  it. After Skarb's lock following a send from the trading account, an order with the passphrase
+  given in the dialog succeeds.
 
 ## Step 7. My orders and history, with the swap state
 
