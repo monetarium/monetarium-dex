@@ -83,6 +83,12 @@ cd ${NODES_ROOT} && tmux new-session -d -s $SESSION $SHELL
 # programs. I would use them here, but bitcoind seems to have some issues
 # reading from the file when using regtest.
 
+# The rate the daemons run with. DGB's nodes do not relay it.
+FALLBACK_FEE="fallbackfee=0.00001"
+if [ "$SYMBOL" = "dgb" ]; then
+  FALLBACK_FEE=
+fi
+
 cat > "${ALPHA_DIR}/alpha.conf" <<EOF
 rpcuser=user
 rpcpassword=pass
@@ -91,6 +97,7 @@ txindex=1
 port=${ALPHA_LISTEN_PORT}
 regtest=1
 rpcport=${ALPHA_RPC_PORT}
+${FALLBACK_FEE}
 EOF
 
 cat > "${BETA_DIR}/beta.conf" <<EOF
@@ -100,6 +107,7 @@ datadir=${BETA_DIR}
 txindex=1
 regtest=1
 rpcport=${BETA_RPC_PORT}
+${FALLBACK_FEE}
 EOF
 
 ################################################################################

@@ -220,6 +220,10 @@ const (
 	ErrSwapNotInitiated = dex.ErrorKind("swap not yet initiated")
 
 	CoinNotFoundError = dex.ErrorKind("coin not found")
+	// ErrInvalidTxData is returned from AuditContract by the btc driver and its
+	// clones, zec and mon when the provided txData is not the transaction the
+	// coin ID names, or lacks the output. The same data fails every time.
+	ErrInvalidTxData = dex.ErrorKind("invalid contract tx data")
 	// ErrTxRejected is returned when a transaction was rejected. This
 	// generally would indicate either an internal wallet error, or potentially
 	// a user using multiple instances of the wallet simultaneously. As such

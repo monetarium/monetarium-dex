@@ -1364,7 +1364,7 @@ func TestFeeRateCeiling(t *testing.T) {
 		t.Errorf("batch redeem: fee %d atoms for %d bytes, want at least 600 atoms/B", fee, size)
 	}
 
-	// Refund at highRate from its caller.
+	// Refund at a network rate of highRate.
 	p2sh, _ := stdaddr.NewAddressScriptHashV0(contract, tChainParams)
 	_, contractScript := p2sh.PaymentScript()
 	tipHash, _ := node.getBestBlock()

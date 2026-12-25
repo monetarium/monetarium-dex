@@ -4198,10 +4198,13 @@ func (btc *baseWallet) AuditContract(coinID, contract, txData dex.Bytes, rebroad
 	} else {
 		tx, err = btc.deserializeTx(txData)
 		if err != nil {
-			return nil, fmt.Errorf("coin not found, and error encountered decoding tx data: %v", err)
+			return nil, fmt.Errorf("%w: decoding error: %v", asset.ErrInvalidTxData, err)
+		}
+		if checkHash := btc.hashTx(tx); *checkHash != *txHash {
+			return nil, fmt.Errorf("%w: expected hash %s, got %s", asset.ErrInvalidTxData, txHash, checkHash)
 		}
 		if len(tx.TxOut) <= int(vout) {
-			return nil, fmt.Errorf("specified output %d not found in decoded tx %s", vout, txHash)
+			return nil, fmt.Errorf("%w: specified output %d not found in decoded tx %s", asset.ErrInvalidTxData, vout, txHash)
 		}
 		txOut = tx.TxOut[vout]
 	}
@@ -4311,7 +4314,9 @@ func (btc *intermediaryWallet) FindRedemption(ctx context.Context, coinID, _ dex
 // wallet does not store it, even though it was known when the init transaction
 // was created. The client should store this information for persistence across
 // sessions.
-func (btc *baseWallet) Refund(coinID, contract dex.Bytes, feeRate uint64) (dex.Bytes, error) {
+// The fee rate is the wallet's own estimate, whatever rate is provided. Without
+// an estimate it is the fallback, halved until the contract can pay it.
+func (btc *baseWallet) Refund(coinID, contract dex.Bytes, _ uint64) (dex.Bytes, error) {
 	txHash, vout, err := decodeCoinID(coinID)
 	if err != nil {
 		return nil, err
@@ -4322,8 +4327,10 @@ func (btc *baseWallet) Refund(coinID, contract dex.Bytes, feeRate uint64) (dex.B
 		return nil, fmt.Errorf("error parsing pubkey script: %w", err)
 	}
 
-	if feeRate == 0 {
-		feeRate = btc.targetFeeRateWithFallback(2, 0)
+	rate, err := btc.feeRate(2)
+	noEstimate := err != nil || rate == 0
+	if noEstimate {
+		rate = btc.fallbackFeeRate()
 	}
 
 	// TODO: I'd recommend not passing a pkScript without a limited startTime
@@ -4341,7 +4348,18 @@ func (btc *baseWallet) Refund(coinID, contract dex.Bytes, feeRate uint64) (dex.B
 	if utxo == nil {
 		return nil, asset.CoinNotFoundError // spent
 	}
-	msgTx, err := btc.refundTx(txHash, vout, contract, uint64(utxo.Value), nil, feeRate)
+	var refundAddr btcutil.Address // nil has refundTx request one
+	if noEstimate {                // one address for all tries
+		refundAddr, err = btc.node.ExternalAddress()
+		if err != nil {
+			return nil, fmt.Errorf("error getting new address from the wallet: %w", err)
+		}
+	}
+	msgTx, err := btc.refundTx(txHash, vout, contract, uint64(utxo.Value), refundAddr, rate)
+	for noEstimate && errors.Is(err, errRefundTooSmall) && rate > 1 {
+		rate /= 2
+		msgTx, err = btc.refundTx(txHash, vout, contract, uint64(utxo.Value), refundAddr, rate)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("error creating refund tx: %w", err)
 	}
@@ -4364,6 +4382,10 @@ func (btc *baseWallet) Refund(coinID, contract dex.Bytes, feeRate uint64) (dex.B
 
 	return ToCoinID(refundHash, 0), nil
 }
+
+// errRefundTooSmall is returned from refundTx when the contract is too small to
+// pay the fee rate.
+var errRefundTooSmall = errors.New("contract too small for the fee rate")
 
 // refundTx creates and signs a contract`s refund transaction. If refundAddr is
 // not supplied, one will be requested from the wallet.
@@ -4397,7 +4419,7 @@ func (btc *baseWallet) refundTx(txHash *chainhash.Hash, vout uint32, contract de
 
 	fee := feeRate * size // TODO: use btc.FeeRate in caller and fallback to nfo.MaxFeeRate
 	if fee > val {
-		return nil, fmt.Errorf("refund tx not worth the fees")
+		return nil, fmt.Errorf("%w: refund tx not worth the fees", errRefundTooSmall)
 	}
 	if refundAddr == nil {
 		refundAddr, err = btc.node.ExternalAddress()
@@ -4412,7 +4434,7 @@ func (btc *baseWallet) refundTx(txHash *chainhash.Hash, vout uint32, contract de
 	txOut := wire.NewTxOut(int64(val-fee), pkScript)
 	// One last check for dust.
 	if btc.IsDust(txOut, feeRate) {
-		return nil, fmt.Errorf("refund output is dust")
+		return nil, fmt.Errorf("%w: refund output is dust", errRefundTooSmall)
 	}
 	msgTx.AddTxOut(txOut)
 
@@ -5640,10 +5662,13 @@ out:
 // BondsFeeBuffer suggests how much extra may be required for the transaction
 // fees part of required bond reserves when bond rotation is enabled. The
 // provided fee rate may be zero, in which case the wallet will use it's own
-// estimate or fallback value.
+// estimate or fallback value. One at or over the wallet's limit gives the
+// fallback, as it does in MakeBondTx.
 func (btc *baseWallet) BondsFeeBuffer(feeRate uint64) uint64 {
 	if feeRate == 0 {
 		feeRate = btc.targetFeeRateWithFallback(1, 0)
+	} else {
+		feeRate = btc.feeRateWithFallback(feeRate)
 	}
 	feeRate *= 2 // double the current fee rate estimate so this fee buffer does not get stale too quickly
 	return bondsFeeBuffer(btc.segwit, feeRate)
@@ -6520,7 +6545,9 @@ func msgTxFromBytes(txB []byte) (*wire.MsgTx, error) {
 // this is very straightforward. However, with fluxuating fees, there's the
 // possibility that the tx is never mined and eventually purged from the
 // mempool. In that case we use the provided fee suggestion to create and send
-// a new redeem transaction, returning the new transactions hash.
+// a new redeem transaction, returning the new transactions hash. If the contract
+// was refunded instead, the error is asset.ErrSwapRefunded. If another redeem of
+// ours took the contract, this one may be reported as confirmed.
 func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Redemption, feeSuggestion uint64) (*asset.ConfirmRedemptionStatus, error) {
 	txHash, _, err := decodeCoinID(coinID)
 	if err != nil {
@@ -6528,12 +6555,34 @@ func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Red
 	}
 
 	_, confs, err := btc.rawWalletTx(txHash)
+	if errors.Is(err, errTxConflicted) {
+		confs, err = 0, nil
+	}
 	// redemption transaction found, return its confirms.
 	//
 	// TODO: Investigate the case where this redeem has been sitting in the
 	// mempool for a long amount of time, possibly requiring some action by
 	// us to get it unstuck.
 	if err == nil {
+		// The wallet can keep a redeem that lost to a refund or to another redeem.
+		// The Electrum wallet has no RedemptionFinder to look for that.
+		canCheck := redemption.Spends != nil && btc.rf != nil
+		if canCheck && confs > 0 {
+			btc.rf.ForgetContract(redemption.Spends.Coin.ID())
+		} else if canCheck && time.Now().After(redemption.Spends.Expiration) && btc.rf.CheckDue(redemption.Spends.Coin.ID()) {
+			redeemed, err := btc.contractRedeemed(redemption.Spends)
+			if errors.Is(err, asset.ErrSwapRefunded) {
+				return nil, fmt.Errorf("redemption transaction %s is not mined: %w", txHash, err)
+			}
+			if err != nil {
+				btc.log.Debugf("Contract of unmined redemption transaction %s not checked: %v", txHash, err)
+			}
+			if redeemed { // only we can redeem it
+				btc.rf.ForgetContract(redemption.Spends.Coin.ID())
+				btc.log.Warnf("Contract %s was redeemed, but the wallet has redemption transaction %s as unmined.", redemption.Spends.Coin, txHash)
+				confs = requiredRedeemConfirms
+			}
+		}
 		return &asset.ConfirmRedemptionStatus{
 			Confs:  uint64(confs),
 			Req:    requiredRedeemConfirms,
@@ -6541,33 +6590,25 @@ func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Red
 		}, nil
 	}
 
-	if !errors.Is(err, WalletTransactionNotFound) {
+	if !errors.Is(err, asset.CoinNotFoundError) {
 		return nil, fmt.Errorf("problem searching for redemption transaction %s: %w", txHash, err)
 	}
 
+	if redemption.Spends == nil { // core has not audited the contract since a restart
+		return nil, fmt.Errorf("error finding redemption transaction %s, and its contract is not audited: %w", txHash, err)
+	}
+
 	// Redemption transaction is missing from the point of view of our node!
-	// Unlikely, but possible it was redeemed by another transaction. Check
-	// if the contract is still an unspent output.
+	// Unlikely, but possible it was redeemed by another transaction, or
+	// refunded. Check if the contract is still an unspent output.
 
-	pkScript, err := btc.scriptHashScript(redemption.Spends.Contract)
+	redeemed, err := btc.contractRedeemed(redemption.Spends)
 	if err != nil {
-		return nil, fmt.Errorf("error creating contract script: %w", err)
+		return nil, fmt.Errorf("redemption transaction %s not found: %w", txHash, err)
 	}
-
-	swapHash, vout, err := decodeCoinID(redemption.Spends.Coin.ID())
-	if err != nil {
-		return nil, err
-	}
-
-	utxo, _, err := btc.node.GetTxOut(swapHash, vout, pkScript, time.Now().Add(-ContractSearchLimit))
-	if err != nil {
-		return nil, fmt.Errorf("error finding unspent contract %s with swap hash %v vout %d: %w", redemption.Spends.Coin.ID(), swapHash, vout, err)
-	}
-	if utxo == nil {
-		// TODO: Spent, but by who. Find the spending tx.
-		btc.log.Warnf("Contract coin %v with swap hash %v vout %d spent by someone but not sure who.", redemption.Spends.Coin.ID(), swapHash, vout)
-		// Incorrect, but we will be in a loop of erroring if we don't
-		// return something.
+	if redeemed {
+		btc.rf.ForgetContract(redemption.Spends.Coin.ID())
+		btc.log.Warnf("Contract %s was redeemed, but the wallet does not know redemption transaction %s.", redemption.Spends.Coin, txHash)
 		return &asset.ConfirmRedemptionStatus{
 			Confs:  requiredRedeemConfirms,
 			Req:    requiredRedeemConfirms,
@@ -6586,13 +6627,54 @@ func (btc *baseWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Red
 	}
 	_, coin, _, err := btc.Redeem(form)
 	if err != nil {
-		return nil, fmt.Errorf("unable to re-redeem %s with swap hash %v vout %d: %w", redemption.Spends.Coin.ID(), swapHash, vout, err)
+		return nil, fmt.Errorf("unable to re-redeem %s: %w", redemption.Spends.Coin, err)
 	}
 	return &asset.ConfirmRedemptionStatus{
 		Confs:  0,
 		Req:    requiredRedeemConfirms,
 		CoinID: coin.ID(),
 	}, nil
+}
+
+// contractRedeemed is true if the contract was redeemed in a block, and false if
+// it is unspent. The error is asset.ErrSwapRefunded if it was refunded, and
+// another one while that is not certain.
+func (btc *baseWallet) contractRedeemed(contract *asset.AuditInfo) (bool, error) {
+	pkScript, err := btc.scriptHashScript(contract.Contract)
+	if err != nil {
+		return false, fmt.Errorf("error creating contract script: %w", err)
+	}
+
+	swapHash, vout, err := decodeCoinID(contract.Coin.ID())
+	if err != nil {
+		return false, err
+	}
+
+	// An SPV scan must start before the contract's block. Count back from the
+	// lock time, but not from a future one: the counterparty chose it.
+	searchFrom := time.Now()
+	if contract.Expiration.Before(searchFrom) {
+		searchFrom = contract.Expiration
+	}
+	utxo, _, err := btc.node.GetTxOut(swapHash, vout, pkScript, searchFrom.Add(-ContractSearchLimit))
+	if err != nil {
+		return false, fmt.Errorf("error finding unspent contract %s: %w", contract.Coin, err)
+	}
+	if utxo != nil {
+		return false, nil
+	}
+
+	switch node := btc.node.(type) {
+	case *spvWallet: // it only knows spends in blocks
+	case *rpcClient:
+		err = CheckSpentInBlock(btc.ctx, node, swapHash, vout)
+	default:
+		err = fmt.Errorf("contract %s is spent, maybe not in a block", contract.Coin)
+	}
+	if err == nil {
+		err = btc.rf.CheckRedeemed(btc.ctx, NewOutPoint(swapHash, vout), pkScript, contract.Expiration)
+	}
+	return err == nil, err
 }
 
 type AddressRecycler struct {

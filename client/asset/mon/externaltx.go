@@ -14,6 +14,11 @@ import (
 	"github.com/monetarium/monetarium-node/wire"
 )
 
+// maxFutureBlockTime is how much further back than a tx's earliest time a scan
+// for it goes, as a block may be stamped before that time. The BTC scan has the
+// same margin.
+const maxFutureBlockTime = 2 * time.Hour
+
 type externalTx struct {
 	hash *chainhash.Hash
 
@@ -41,9 +46,9 @@ type outputSpenderFinder struct {
 // lookupTxOutWithBlockFilters returns confirmations and spend status of the
 // requested output. If the block containing the output is not yet known, a
 // a block filters scan is conducted to determine if the output is mined in a
-// block between the current best block and the block just before the provided
-// earliestTxTime. Returns asset.CoinNotFoundError if the block containing the
-// output is not found.
+// block between the current best block and the block maxFutureBlockTime before
+// the provided earliestTxTime. Returns asset.CoinNotFoundError if the block
+// containing the output is not found.
 func (dcr *ExchangeWallet) lookupTxOutWithBlockFilters(ctx context.Context, op outPoint, pkScript []byte, earliestTxTime time.Time) (uint32, bool, error) {
 	if len(pkScript) == 0 {
 		return 0, false, fmt.Errorf("cannot perform block filters lookup without a script")
@@ -147,10 +152,10 @@ func (dcr *ExchangeWallet) txBlockFromCache(ctx context.Context, tx *externalTx)
 }
 
 // scanFiltersForTxBlock attempts to find the block containing the provided tx
-// by scanning block filters from the current best block down to the block just
-// before earliestTxTime or the block that was last scanned, if there was a
-// previous scan. If the tx block is found, the block hash, height and the tx
-// outputs details are cached; and the block is returned.
+// by scanning block filters from the current best block down to the block
+// maxFutureBlockTime before earliestTxTime or the block that was last scanned, if
+// there was a previous scan. If the tx block is found, the block hash, height and
+// the tx outputs details are cached; and the block is returned.
 // The tx.blockMtx MUST be locked for writing.
 func (dcr *ExchangeWallet) scanFiltersForTxBlock(ctx context.Context, tx *externalTx, txScripts [][]byte, earliestTxTime time.Time) (*block, error) {
 	// Scan block filters in reverse from the current best block to the last
@@ -167,7 +172,8 @@ func (dcr *ExchangeWallet) scanFiltersForTxBlock(ctx context.Context, tx *extern
 	}
 
 	// Run cfilters scan in reverse from best block to lastScannedBlock or
-	// to block just before earliestTxTime.
+	// to the block maxFutureBlockTime before earliestTxTime.
+	earliestTxTime = earliestTxTime.Add(-maxFutureBlockTime)
 	currentTip := dcr.cachedBestBlock()
 	if lastScannedBlock == nil {
 		dcr.log.Debugf("Searching for tx %s in blocks between best block %d (%s) and the block just before %s.",

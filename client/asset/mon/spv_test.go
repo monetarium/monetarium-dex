@@ -37,6 +37,7 @@ import (
 
 type tDcrWallet struct {
 	spvSyncer
+	abandonedTx    *chainhash.Hash
 	knownAddr      wallet.KnownAddress
 	knownAddrErr   error
 	acctName       string // AccountName's answer, tAcctName if unset
@@ -407,6 +408,7 @@ func (w *tDcrWallet) TreasuryKeyPolicyForTicket(ticketHash *chainhash.Hash) map[
 }
 
 func (w *tDcrWallet) AbandonTransaction(ctx context.Context, hash *chainhash.Hash) error {
+	w.abandonedTx = hash
 	return nil
 }
 
