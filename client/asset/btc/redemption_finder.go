@@ -183,10 +183,38 @@ func (r *RedemptionFinder) FindRedemption(ctx context.Context, coinID dex.Bytes)
 	return nil, nil, err
 }
 
-// contractCheck is what CheckRedeemed remembers about a contract.
+// contractCheck is what is remembered about a contract that can be checked again
+// and again, until ForgetContract or a refund.
 type contractCheck struct {
-	noRefund  chainhash.Hash // no refund in this block or below it
-	failedTip chainhash.Hash // the last block when a check failed
+	tip      chainhash.Hash  // the last block at the last CheckDue
+	noRefund *chainhash.Hash // no refund in this block or below it
+}
+
+// CheckDue is true if there is a new last block since the last call for the
+// contract, so that a check can give another result.
+func (r *RedemptionFinder) CheckDue(coinID dex.Bytes) bool {
+	txHash, vout, err := decodeCoinID(coinID)
+	if err != nil {
+		return false
+	}
+	height, err := r.getBestBlockHeight()
+	if err != nil {
+		return false
+	}
+	tip, err := r.getBlockHash(int64(height))
+	if err != nil {
+		return false
+	}
+	outPt := NewOutPoint(txHash, vout)
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	check := r.contractChecks[outPt]
+	if check.tip == *tip {
+		return false
+	}
+	check.tip = *tip
+	r.contractChecks[outPt] = check
+	return true
 }
 
 // CheckRedeemed returns nil if a contract that is spent in a block was redeemed,
@@ -195,9 +223,8 @@ type contractCheck struct {
 // searched. A spender in none of them is a redeem. A spender in the last block is
 // an error, as a reorg could still make the contract redeemable.
 //
-// A contract can be checked again and again. Only the last block and those not
-// searched before are then read, all of them after a reorg, and after an error
-// none before there is a new block. ForgetContract ends this, as a refund does.
+// Another check of the contract only reads the last block and those not searched
+// before, or all of them after a reorg.
 func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pkScript []byte, lockTime time.Time) (err error) {
 	height, err := r.getBestBlockHeight()
 	if err != nil {
@@ -207,24 +234,16 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 	if err != nil {
 		return fmt.Errorf("getBlockHash error for height %d: %w", height, err)
 	}
-	tip := *blockHash
 
 	r.mtx.RLock()
 	check := r.contractChecks[outPt]
 	r.mtx.RUnlock()
-	if check.failedTip == tip {
-		return fmt.Errorf("contract %s was not resolved at block %s, waiting for the next one", outPt, tip)
-	}
 	defer func() {
 		r.mtx.Lock()
 		defer r.mtx.Unlock()
 		if errors.Is(err, asset.ErrSwapRefunded) {
 			delete(r.contractChecks, outPt)
 			return
-		}
-		check.failedTip = chainhash.Hash{}
-		if err != nil {
-			check.failedTip = tip
 		}
 		r.contractChecks[outPt] = check
 	}()
@@ -234,7 +253,7 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 	// time, no refund is below medianTimeBlocks such blocks in a row.
 	var blocks []*chainhash.Hash // highest first
 	for early := 0; height >= 0 && early < medianTimeBlocks; height-- {
-		if len(blocks) > 0 && *blockHash == check.noRefund {
+		if len(blocks) > 0 && blockHash.IsEqual(check.noRefund) {
 			break
 		}
 		hdr, _, err := r.getBlockHeader(blockHash)
@@ -275,7 +294,7 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 		}
 		if spend == nil {
 			if i > 0 {
-				check.noRefund = *blocks[i]
+				check.noRefund = blocks[i]
 			}
 			continue
 		}
@@ -286,13 +305,13 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 		if int64(spend.lockTime) >= lockTime.Unix() {
 			return asset.ErrSwapRefunded
 		}
-		check.noRefund = *blocks[1] // the highest one, and the contract is spent
+		check.noRefund = blocks[1] // the highest one, and the contract is spent
 		return nil
 	}
 	return nil
 }
 
-// ForgetContract removes what CheckRedeemed remembers about a contract.
+// ForgetContract removes what is remembered about a contract.
 func (r *RedemptionFinder) ForgetContract(coinID dex.Bytes) {
 	txHash, vout, err := decodeCoinID(coinID)
 	if err != nil {

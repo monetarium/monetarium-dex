@@ -607,6 +607,7 @@ type exchangeWalletConfig struct {
 type mempoolRedeem struct {
 	txHash    chainhash.Hash
 	firstSeen time.Time
+	checkedAt chainhash.Hash // the last block when the contract was last looked at
 }
 
 // vsp holds info needed for purchasing tickets from a vsp. PubKey is from the
@@ -7222,15 +7223,14 @@ func (dcr *ExchangeWallet) TxHistory(n int, refID *string, past bool) ([]*asset.
 // transaction. This is most likely because the fee was set too low and the tx
 // was removed from the mempool. In the case where it is not found, this will
 // send a new tx using the provided fee suggestion, or return an error if core
-// has not audited the contract since a restart. If the contract was refunded
-// instead, the error is asset.ErrSwapRefunded. The second situation
-// this watches for is a transaction that we can find but has been sitting in
-// the mempool for a long time. This has been observed with the wallet in SPV
-// mode and the transaction inputs having been spent by another transaction. The
-// wallet will not pick up on this so we could tell it to abandon the original
-// transaction and, again, send a new one using the provided feeSuggestion, but
-// only warning for now. This method should not be run for the same redemption
-// concurrently as it need to watch a new redeem transaction before finishing.
+// has not audited the contract since a restart. The second situation this
+// watches for is a transaction that we can find but has been sitting in the
+// mempool for a long time. That is only a warning, but once the lock time of the
+// contract has passed, the contract is looked at in each new block, as the
+// transaction may have lost to a refund, which the wallet does not pick up on.
+// In both situations the error is asset.ErrSwapRefunded if the contract was
+// refunded. This method should not be run for the same redemption concurrently as
+// it need to watch a new redeem transaction before finishing.
 func (dcr *ExchangeWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset.Redemption, feeSuggestion uint64) (*asset.ConfirmRedemptionStatus, error) {
 	txHash, _, err := decodeCoinID(coinID)
 	if err != nil {
@@ -7297,7 +7297,7 @@ func (dcr *ExchangeWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset
 			deleteMempoolRedeem = true
 		}
 		// The wallet can keep a redeem that lost to a refund.
-		if tx.Confirmations == 0 && time.Now().After(redemption.Spends.Expiration) {
+		if tx.Confirmations == 0 && time.Now().After(redemption.Spends.Expiration) && dcr.contractCheckDue(secretHash) {
 			_, _, _, err := dcr.contractSpender(redemption.Spends)
 			if errors.Is(err, asset.ErrSwapRefunded) {
 				deleteMempoolRedeem = true
@@ -7374,6 +7374,20 @@ func (dcr *ExchangeWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset
 		Req:    requiredRedeemConfirms,
 		CoinID: coinID,
 	}, nil
+}
+
+// contractCheckDue is true if there is a new last block since the last call for
+// the redeem watched with the secret hash.
+func (dcr *ExchangeWallet) contractCheckDue(secretHash [32]byte) bool {
+	tip := dcr.cachedBestBlock()
+	dcr.mempoolRedeemsMtx.Lock()
+	defer dcr.mempoolRedeemsMtx.Unlock()
+	mRedeem := dcr.mempoolRedeems[secretHash]
+	if mRedeem == nil || mRedeem.checkedAt == *tip.hash {
+		return false
+	}
+	mRedeem.checkedAt = *tip.hash
+	return true
 }
 
 // contractSpender returns the redeem of a contract and its confirmations, or no

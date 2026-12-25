@@ -219,6 +219,9 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 				if st.Confs != 0 || !bytes.Equal(st.CoinID, lostID) {
 					t.Fatalf("status %+v, want the redeem as unmined", st)
 				}
+				if len(wallet.mempoolRedeems) != 1 {
+					t.Fatal("the unmined redeem is not watched")
+				}
 				return
 			}
 			if st.Confs != tt.wantConfs {
