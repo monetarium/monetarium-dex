@@ -58,10 +58,10 @@ type FindRedemptionResult struct {
 
 // RedemptionFinder searches on-chain for the redemption of a swap transactions.
 type RedemptionFinder struct {
-	mtx         sync.RWMutex
-	log         dex.Logger
-	redemptions map[OutPoint]*FindRedemptionReq
-	noRefund    map[OutPoint]chainhash.Hash // see CheckRedeemed
+	mtx            sync.RWMutex
+	log            dex.Logger
+	redemptions    map[OutPoint]*FindRedemptionReq
+	contractChecks map[OutPoint]contractCheck
 
 	getWalletTransaction      func(txHash *chainhash.Hash) (*GetTransactionResult, error)
 	getBlockHeight            func(*chainhash.Hash) (int32, error)
@@ -101,7 +101,7 @@ func NewRedemptionFinder(
 		getBlockHash:              getBlockHash,
 		findRedemptionsInMempool:  findRedemptionsInMempool,
 		redemptions:               make(map[OutPoint]*FindRedemptionReq),
-		noRefund:                  make(map[OutPoint]chainhash.Hash),
+		contractChecks:            make(map[OutPoint]contractCheck),
 	}
 }
 
@@ -183,39 +183,58 @@ func (r *RedemptionFinder) FindRedemption(ctx context.Context, coinID dex.Bytes)
 	return nil, nil, err
 }
 
+// contractCheck is what CheckRedeemed remembers about a contract.
+type contractCheck struct {
+	noRefund  chainhash.Hash // no refund in this block or below it
+	failedTip chainhash.Hash // the last block when a check failed
+}
+
 // CheckRedeemed returns nil if a contract that is spent in a block was redeemed,
 // and asset.ErrSwapRefunded if it was refunded. A refund can only be in a block
 // stamped after the lock time, so only those blocks and the last one are
 // searched. A spender in none of them is a redeem. A spender in the last block is
 // an error, as a reorg could still make the contract redeemable.
 //
-// A later check of the contract stops at the highest block known to have no
-// refund in it or below it, unless a reorg removed that block. ForgetContract
-// ends this, as a refund does.
-func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pkScript []byte, lockTime time.Time) error {
-	r.mtx.RLock()
-	noRefund, checked := r.noRefund[outPt]
-	r.mtx.RUnlock()
-	setNoRefund := func(blockHash *chainhash.Hash) {
-		r.mtx.Lock()
-		r.noRefund[outPt] = *blockHash
-		r.mtx.Unlock()
-	}
-
+// A contract can be checked again and again. Only the last block and those not
+// searched before are then read, all of them after a reorg, and after an error
+// none before there is a new block. ForgetContract ends this, as a refund does.
+func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pkScript []byte, lockTime time.Time) (err error) {
 	height, err := r.getBestBlockHeight()
 	if err != nil {
 		return fmt.Errorf("getBestBlockHeight error: %w", err)
 	}
+	blockHash, err := r.getBlockHash(int64(height))
+	if err != nil {
+		return fmt.Errorf("getBlockHash error for height %d: %w", height, err)
+	}
+	tip := *blockHash
+
+	r.mtx.RLock()
+	check := r.contractChecks[outPt]
+	r.mtx.RUnlock()
+	if check.failedTip == tip {
+		return fmt.Errorf("contract %s was not resolved at block %s, waiting for the next one", outPt, tip)
+	}
+	defer func() {
+		r.mtx.Lock()
+		defer r.mtx.Unlock()
+		if errors.Is(err, asset.ErrSwapRefunded) {
+			delete(r.contractChecks, outPt)
+			return
+		}
+		check.failedTip = chainhash.Hash{}
+		if err != nil {
+			check.failedTip = tip
+		}
+		r.contractChecks[outPt] = check
+	}()
+
 	// Blocks can be stamped out of order, so one block that is not after the lock
 	// time does not end the walk. Where lock times are compared with the median
 	// time, no refund is below medianTimeBlocks such blocks in a row.
 	var blocks []*chainhash.Hash // highest first
 	for early := 0; height >= 0 && early < medianTimeBlocks; height-- {
-		blockHash, err := r.getBlockHash(int64(height))
-		if err != nil {
-			return fmt.Errorf("getBlockHash error for height %d: %w", height, err)
-		}
-		if checked && len(blocks) > 0 && *blockHash == noRefund {
+		if len(blocks) > 0 && *blockHash == check.noRefund {
 			break
 		}
 		hdr, _, err := r.getBlockHeader(blockHash)
@@ -224,10 +243,14 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 		}
 		if len(blocks) > 0 && hdr.Time <= lockTime.Unix() {
 			early++
-			continue
+		} else {
+			early = 0
+			blocks = append(blocks, blockHash)
 		}
-		early = 0
-		blocks = append(blocks, blockHash)
+		blockHash, err = chainhash.NewHashFromStr(hdr.PreviousBlockHash)
+		if err != nil {
+			return fmt.Errorf("error decoding block hash %q: %w", hdr.PreviousBlockHash, err)
+		}
 	}
 
 	req := &FindRedemptionReq{
@@ -252,7 +275,7 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 		}
 		if spend == nil {
 			if i > 0 {
-				setNoRefund(blocks[i])
+				check.noRefund = *blocks[i]
 			}
 			continue
 		}
@@ -261,10 +284,9 @@ func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pk
 		}
 		// The contract forces its lock time on a refund, and a redeem has none.
 		if int64(spend.lockTime) >= lockTime.Unix() {
-			r.ForgetContract(ToCoinID(&outPt.TxHash, outPt.Vout))
 			return asset.ErrSwapRefunded
 		}
-		setNoRefund(blocks[1]) // the highest one, and the contract is spent
+		check.noRefund = *blocks[1] // the highest one, and the contract is spent
 		return nil
 	}
 	return nil
@@ -277,7 +299,7 @@ func (r *RedemptionFinder) ForgetContract(coinID dex.Bytes) {
 		return
 	}
 	r.mtx.Lock()
-	delete(r.noRefund, NewOutPoint(txHash, vout))
+	delete(r.contractChecks, NewOutPoint(txHash, vout))
 	r.mtx.Unlock()
 }
 

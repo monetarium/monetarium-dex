@@ -305,7 +305,8 @@ func (c *tRPCClient) RawRequest(ctx context.Context, method string, args []json.
 			Hash:   block.msgBlock.BlockHash().String(),
 			Height: block.height,
 			// Confirmations: block.Confirmations,
-			Time: block.msgBlock.Header.Timestamp.Unix(),
+			Time:              block.msgBlock.Header.Timestamp.Unix(),
+			PreviousBlockHash: block.msgBlock.Header.PrevBlock.String(),
 		})
 	case "gettransaction":
 		if c.getTransactionErr != nil {

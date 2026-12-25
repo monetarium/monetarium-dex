@@ -411,7 +411,8 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 			Hash:   blkHash.String(),
 			Height: block.height,
 			// Confirmations: block.Confirmations,
-			Time: block.msgBlock.Header.Timestamp.Unix(),
+			Time:              block.msgBlock.Header.Timestamp.Unix(),
+			PreviousBlockHash: block.msgBlock.Header.PrevBlock.String(),
 		})
 	case methodLockUnspent:
 		if c.lockUnspentErr != nil {

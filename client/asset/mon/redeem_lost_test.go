@@ -83,6 +83,9 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 		{name: "unmined, refund in the mempool", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund"},
 		{name: "unmined, refund's block not read", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: 20, noBlock: 20},
 		{name: "unmined, redeemed by another", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "redeem", spentHeight: 12},
+		{name: "unmined, refunded in a block above our tip", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: tipHeight, behind: true},
+		// No refund is mined before the lock time, so this is not looked at.
+		{name: "unmined, lock time ahead", unmined: true, contractHeight: 30, lockTime: month, spender: "refund", spentHeight: 35},
 		{name: "unmined, unspent", unmined: true, contractHeight: 10, lockTime: pastLock},
 		{name: "unmined, wallet error", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: 20, contractErr: errors.New("test error")},
 	} {
