@@ -1299,17 +1299,17 @@ func TestHandleResponse(t *testing.T) {
 		0, func() { t.Log("expired (ok)") })
 	// Wait until response handler expires.
 	if waitFor(func() bool {
-		client.mtx.Lock()
-		defer client.mtx.Unlock()
+		client.reqMtx.Lock()
+		defer client.reqMtx.Unlock()
 		return len(client.respHandlers) == 0
 	}, 10*time.Second) {
 		t.Fatalf("expected 0 response handlers, found %d", len(client.respHandlers))
 	}
-	client.mtx.Lock()
+	client.reqMtx.Lock()
 	if client.respHandlers[newID] != nil {
 		t.Fatalf("response handler should have been expired")
 	}
-	client.mtx.Unlock()
+	client.reqMtx.Unlock()
 
 	// After logging a new request, there should still be exactly one response handler
 	// present. A short sleep is added to give a chance for clean-up running in a
@@ -1317,14 +1317,14 @@ func TestHandleResponse(t *testing.T) {
 	newID = comms.NextID()
 	client.logReq(newID, func(comms.Link, *msgjson.Message) {}, time.Hour, noop)
 	time.Sleep(time.Millisecond)
-	client.mtx.Lock()
+	client.reqMtx.Lock()
 	if len(client.respHandlers) != 1 {
 		t.Fatalf("expected 1 response handler, found %d", len(client.respHandlers))
 	}
 	if client.respHandlers[newID] == nil {
 		t.Fatalf("wrong response handler left after cleanup cycle")
 	}
-	client.mtx.Unlock()
+	client.reqMtx.Unlock()
 }
 
 func TestAuthManager_RecordCancel_RecordCompletedOrder(t *testing.T) {

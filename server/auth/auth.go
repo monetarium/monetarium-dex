@@ -109,17 +109,25 @@ type respHandler struct {
 	expire *time.Timer
 }
 
+// userRequests holds the response handlers of the requests sent to a user. When
+// the user logs in again, the new clientInfo shares it with the old one, which
+// running requests and their expirations still use.
+type userRequests struct {
+	reqMtx       sync.Mutex
+	respHandlers map[uint64]*respHandler
+}
+
 // clientInfo represents a DEX client, including account information and last
 // known comms.Link.
 type clientInfo struct {
 	acct *account.Account
 	conn comms.Link
+	*userRequests
 
-	mtx          sync.Mutex
-	respHandlers map[uint64]*respHandler
-	tier         int64
-	score        int32
-	bonds        []*db.Bond // only confirmed and active, not pending
+	mtx   sync.Mutex
+	tier  int64
+	score int32
+	bonds []*db.Bond // only confirmed and active, not pending
 }
 
 // not thread-safe
@@ -173,8 +181,8 @@ func (client *clientInfo) pruneBonds(lockTimeThresh int64) (pruned []*db.Bond, b
 }
 
 func (client *clientInfo) rmHandler(id uint64) bool {
-	client.mtx.Lock()
-	defer client.mtx.Unlock()
+	client.reqMtx.Lock()
+	defer client.reqMtx.Unlock()
 	_, found := client.respHandlers[id]
 	if found {
 		delete(client.respHandlers, id)
@@ -184,8 +192,8 @@ func (client *clientInfo) rmHandler(id uint64) bool {
 
 // logReq associates the specified response handler with the message ID.
 func (client *clientInfo) logReq(id uint64, f func(comms.Link, *msgjson.Message), expireTime time.Duration, expire func()) {
-	client.mtx.Lock()
-	defer client.mtx.Unlock()
+	client.reqMtx.Lock()
+	defer client.reqMtx.Unlock()
 	doExpire := func() {
 		// Delete the response handler, and call the provided expire function if
 		// (*clientInfo).respHandler has not already retrieved the handler
@@ -204,8 +212,8 @@ func (client *clientInfo) logReq(id uint64, f func(comms.Link, *msgjson.Message)
 // handler is found, it is also deleted from the map before being returned, and
 // the expiration Timer is stopped.
 func (client *clientInfo) respHandler(id uint64) *respHandler {
-	client.mtx.Lock()
-	defer client.mtx.Unlock()
+	client.reqMtx.Lock()
+	defer client.reqMtx.Unlock()
 
 	handler := client.respHandlers[id]
 	if handler == nil {
@@ -1533,12 +1541,9 @@ func (auth *AuthManager) handleConnect(conn comms.Link, msg *msgjson.Message) *m
 	}
 
 	// Check to see if there is already an existing client for this account.
-	respHandlers := make(map[uint64]*respHandler)
-	oldClient := auth.user(acctInfo.ID)
-	if oldClient != nil {
-		oldClient.mtx.Lock()
-		respHandlers = oldClient.respHandlers
-		oldClient.mtx.Unlock()
+	reqs := &userRequests{respHandlers: make(map[uint64]*respHandler)}
+	if oldClient := auth.user(acctInfo.ID); oldClient != nil {
+		reqs = oldClient.userRequests
 	}
 
 	// Compute the user's score, loading the preimage/order/match outcomes.
@@ -1569,7 +1574,7 @@ func (auth *AuthManager) handleConnect(conn comms.Link, msg *msgjson.Message) *m
 	client := &clientInfo{
 		acct:         acctInfo,
 		conn:         conn,
-		respHandlers: respHandlers,
+		userRequests: reqs,
 	}
 
 	// Get the list of active orders for this user.
