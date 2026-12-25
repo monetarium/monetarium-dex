@@ -125,18 +125,16 @@ func SimTests() []string {
 		"makerghost",
 		"orderstatus",
 		"resendpending",
+		"refundwon",
 	}
 }
 
-// SlowSimTests are the tests that --all leaves out. refundlost and refundlostoff
-// take 2 to 13 minutes for each role, as the client may wait ten minutes for its
-// next search. refundwon leaves the maker with two matches that the server counts
-// as not redeemed: with the penalties of the tests in --all, the client could lose
-// its tier. Run them by name on varbtc and varltc before a wallet takes a new
-// version of this repository.
+// SlowSimTests are the tests that --all leaves out. They take 2 to 13 minutes for
+// each role, as the client may wait ten minutes for its next search. Run them by
+// name on varbtc and varltc before a wallet pins a newer commit of this
+// repository.
 func SlowSimTests() []string {
 	return []string{
-		"refundwon",
 		"refundlost",
 		"refundlostoff",
 	}
@@ -621,8 +619,9 @@ func (client *simulationClient) quoteNode() string {
 // other again, alone, and the taker must find that.
 //
 // It needs a BTC or LTC quote wallet on each node, the default RPC wallets or
-// --quote1type spv with --quote2node beta. No other miner may run on the quote
-// chain (NOMINER=1 for its harness).
+// --quote1type spv with --quote2node beta. Without, the test that --all runs is
+// skipped and the others fail. No other miner may run on the quote chain
+// (NOMINER=1 for its harness).
 func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error) {
 	maker, taker := s.client1, s.client2
 	if !s.client1IsMaker {
@@ -630,8 +629,13 @@ func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error
 	}
 	makerNode, takerNode := maker.quoteNode(), taker.quoteNode()
 	if s.quote.id != btc.BipID && s.quote.id != ltc.BipID || makerNode == "" || takerNode == "" || makerNode == takerNode {
-		return fmt.Errorf("the refund race needs a btc or ltc quote wallet on each node, not %s on %q and %q",
+		err := fmt.Errorf("the refund race needs a btc or ltc quote wallet on each node, not %s on %q and %q",
 			s.quote.symbol, makerNode, takerNode)
+		if redemptionWins {
+			return err
+		}
+		s.log.Infof("SKIPPED: %v", err)
+		return nil
 	}
 	maker.isSeller, taker.isSeller = true, false
 	beaten := maker
@@ -671,10 +675,14 @@ func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error
 		return nil
 	}
 
-	// The maker does nothing by itself once its swap is out.
+	// The maker does nothing by itself once its swap is out, and never tells the
+	// server of a redemption, which would pass the secret on to the taker.
 	maker.filteredConn.requestFilter.Store(func(route string) error {
-		if route == msgjson.InitRoute {
+		switch route {
+		case msgjson.InitRoute:
 			maker.disableWallets()
+		case msgjson.RedeemRoute:
+			return errors.New("held back by the test")
 		}
 		return nil
 	})
@@ -903,7 +911,7 @@ func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error
 		}
 
 		// The maker redeems the other swap again, and is paid for that one alone.
-		before := maker.balances[s.quote.id]
+		before := maker.balances
 		again := makerMatches[1]
 		if !tryUntil(s.ctx, 7*time.Minute, func() bool {
 			quote.mineBlocks(s.ctx, 1)
@@ -918,10 +926,12 @@ func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error
 		if err := s.updateBalances(maker); err != nil {
 			return err
 		}
-		got, want := float64(maker.balances[s.quote.id])-float64(before), float64(calc.BaseToQuote(rate, qty))
+		got, want := float64(maker.balances[s.quote.id])-float64(before[s.quote.id]), float64(calc.BaseToQuote(rate, qty))
 		if got < want*0.95 || got > want {
 			return fmt.Errorf("the maker is paid %.0f for the other swap, want up to %.0f", got, want)
 		}
+		// The maker's refund may be in the new balance already.
+		maker.balances[s.base.id] = before[s.base.id]
 		if !tryUntil(s.ctx, 13*time.Minute, func() bool { // as for the search above
 			base.mineBlocks(s.ctx, 1)
 			quote.mineBlocks(s.ctx, 1)

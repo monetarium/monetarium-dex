@@ -62,7 +62,7 @@ func run() error {
 	flag.BoolVar(&list, "list", false, "list available tests")
 	flag.BoolVar(&debug, "debug", false, "log at logging level debug")
 	flag.BoolVar(&trace, "trace", false, "log at logging level trace")
-	flag.BoolVar(&all, "all", false, "run all tests for the asset but those that --list marks. test names given with it are ignored")
+	flag.BoolVar(&all, "all", false, "run all tests for the asset but the slow ones, see --list. test names given with it are ignored")
 	flag.Var(&except, "except", "can only be used with the \"all\" flag and removes unwanted tests. multiple --except flags OK")
 	flag.BoolVar(&runOnce, "runonce", false, "some tests will run twice to swap maker/taker. Set to only run once. default is false")
 	flag.Parse()

@@ -233,16 +233,15 @@ Moved here from the PoC file; the number is kept.
   [`client/core/trade.go:2333-2339`][dex:client/core/trade.go:2333-2339]).
   - **The taker** redeems second. If Skarb does not run between the maker's redeem and the
     maker's lock time, the maker can redeem the taker's contract and then refund its own.
-  - **The maker** redeems first. Core does not redeem once the taker's lock time has passed
-    (DEX [`client/core/trade.go:1644-1650`][dex:client/core/trade.go:1644-1650]); both sides
-    then refund, each after its own lock time
-    ([`:1702-1740`][dex:client/core/trade.go:1702-1740]). A redeem broadcast just before that
-    lock time has revealed the secret. If it is still unconfirmed when the chain's median time
-    passes the lock time, and the chain's nodes let a later spend replace it, the taker can refund
-    its own contract in its place and redeem the maker's with the secret. The Monetarium node
-    refuses a second spend of a contract (NODE
-    [`internal/mempool/mempool.go:1055-1058`][node:internal/mempool/mempool.go:1055-1058]), so
-    this concerns a maker redeeming a BTC or LTC contract.
+  - **The maker** redeems first. Core does not send its first redeem once the taker's lock time has
+    passed (DEX [`client/core/trade.go:1644-1650`][dex:client/core/trade.go:1644-1650]); both sides
+    then refund, each after its own lock time ([`:1702-1740`][dex:client/core/trade.go:1702-1740]).
+    A redeem broadcast just before that lock time has revealed the secret. If it is still
+    unconfirmed when the chain's median time passes the lock time, and the chain's nodes let a later
+    spend replace it, the taker can refund its own contract in its place and redeem the maker's with
+    the secret. The Monetarium node refuses a second spend of a contract (NODE
+    [`internal/mempool/mempool.go:1055-1058`][node:internal/mempool/mempool.go:1055-1058]), so this
+    concerns a maker redeeming a BTC or LTC contract.
 
   Skarb has no background process, and core resumes its trades only at DEX login (DEX
   [`client/core/core.go:4669`][dex:client/core/core.go:4669]). So a swap step runs only while Skarb
@@ -256,10 +255,10 @@ Moved here from the PoC file; the number is kept.
   changed in Skarb shows only when core next unlocks the locked wallet: to place an order, at each
   login by Skarb's unlock after it, or to run a swap, redeem or refund, which uses the cached copy
   until Skarb has core reopen the wallet (plan.md step 5).
-- **What Skarb does:** while any match of this account is active (not complete, and for a taker's
-  refund, not yet confirmed), Skarb warns on quit, naming the swap and its deadline and asking to
-  confirm, gives the same warning when the user turns off the trading wallet's sync, which stops its
-  network backend (SKARB
+- **What Skarb does:** while any match of this account is active (neither complete nor refunded; a
+  taker's refund counts only once it is confirmed), Skarb warns on quit, naming the swap and its
+  deadline and asking to confirm, gives the same warning when the user turns off the trading
+  wallet's sync, which stops its network backend (SKARB
   [`ui/page/root/home_page.go:259-265`][skarb:ui/page/root/home_page.go:259-265],
   [`libwallet/assets/dcr/sync.go:346`][skarb:libwallet/assets/dcr/sync.go:346]), and holds an
   idle-sleep inhibitor on macOS, Windows and Linux. Its user-facing text says to keep the computer

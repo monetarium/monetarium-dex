@@ -493,9 +493,10 @@ step 1's refusal names a screen that is not there.
 
 **Tests:**
 
-- **`TestMatchStateLines`.** Each match status gives its words; a revoked match with a refund coin
-  reads refunded; on mainnet a maker's active match matched at T shows a redeem deadline of T + 7
-  hours and a refund time of T + 20 hours, a taker's T + 20 and T + 8 hours.
+- **`TestMatchStateLines`.** Each match status gives its words; a revoked match that is no longer
+  active and has a refund coin reads refunded; on mainnet a maker's active match matched at T shows
+  a redeem deadline of T + 7 hours and a refund time of T + 20 hours, a taker's T + 20 and T + 8
+  hours.
 - **`TestOrderLists`.** Booked orders and any order with an active match are open, an executed one
   reading Settling; canceled, revoked and executed orders with no active match are history.
 

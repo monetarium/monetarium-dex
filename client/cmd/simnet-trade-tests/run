@@ -140,7 +140,7 @@ varspvbtc - VAR SPV wallet and Bitcoin RPC wallet on VAR-BTC
 
 ---------------------
 
-One or more of the following tests can be run by specifying one or more -t flags. Default is ['success']. All tests for an asset pair but refundwon, refundlost and refundlostoff can be run with --all. When using --all, tests can be excluded with --except=test_name.
+One or more of the following tests can be run by specifying one or more -t flags. Default is ['success']. All tests for an asset pair but refundlost and refundlostoff, which are slow, can be run with --all. When using --all, tests can be excluded with --except=test_name.
 
 EOF
 
