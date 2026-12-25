@@ -219,6 +219,27 @@ func TestRefundConfirmed(t *testing.T) {
 	}
 }
 
+// TestRedemptionAfterConfirmedRefund checks that a search which reports a
+// redemption once our refund is confirmed changes nothing.
+func TestRedemptionAfterConfirmedRefund(t *testing.T) {
+	a, w := newTRefund(t, false)
+	a.from.setConfs(a.from.refundCoin, 1, nil)
+	if !a.tickUntil(t, func() bool { return !a.match.MetaData.Proof.RefundUnconfirmed }) {
+		t.Fatal("the refund is not confirmed")
+	}
+	before := a.state()
+	w.redeem()
+	a.tracker.mtx.Lock()
+	a.tracker.findMakersRedemption(a.rig.core.ctx, a.match)
+	a.tracker.mtx.Unlock()
+	if !a.tickUntil(t, func() bool { return a.match.cancelRedemptionSearch == nil }) {
+		t.Fatal("the search does not end")
+	}
+	if after := a.state(); after != before || a.to.redeemCounter != 0 || len(a.match.MetaData.Proof.RefundCoin) == 0 {
+		t.Errorf("%d redemptions, the match changed\nfrom %s\nto   %s", a.to.redeemCounter, before, after)
+	}
+}
+
 // TestRefundSearchInterval checks that ended searches are not repeated at every
 // tick.
 func TestRefundSearchInterval(t *testing.T) {
