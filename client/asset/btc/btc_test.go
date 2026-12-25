@@ -146,7 +146,8 @@ type testData struct {
 	// returned for all requests. Otherwise the tx id is looked up.
 	getTransactionMap map[string]*GetTransactionResult
 	getTransactionErr error
-	conflictedTx      string // has negative confirmations
+	conflictedTx      string
+	conflictedConfs   int64 // negative
 
 	getBlockchainInfoErr error
 	unlockErr            error
@@ -454,7 +455,7 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 			return nil, err
 		}
 		if txID == c.conflictedTx {
-			return json.RawMessage(`{"confirmations": -57}`), nil
+			return json.Marshal(map[string]int64{"confirmations": c.conflictedConfs})
 		}
 
 		var txData *GetTransactionResult

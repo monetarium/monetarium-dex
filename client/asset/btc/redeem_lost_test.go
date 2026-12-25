@@ -206,7 +206,7 @@ func testConfirmLostRedeem(t *testing.T, segwit bool, walletType string) {
 			txB, _ := serializeMsgTx(dummyTx())
 			switch {
 			case tt.wallet == "conflicted" && walletType == walletTypeRPC:
-				node.conflictedTx = tTxID
+				node.conflictedTx, node.conflictedConfs = tTxID, -1
 			case tt.wallet != "":
 				node.getTransactionMap[tTxID] = &GetTransactionResult{Bytes: txB}
 			}
@@ -364,11 +364,13 @@ func TestConflictedWalletTx(t *testing.T) {
 	wallet, node, shutdown := tNewWallet(true, walletTypeRPC)
 	defer shutdown()
 	node.conflictedTx, node.txOutRes = tTxID, nil
-	if tx, err := wallet.node.GetWalletTransaction(tTxHash); !errors.Is(err, errTxConflicted) || errors.Is(err, asset.CoinNotFoundError) {
-		t.Fatalf("error %v, transaction %+v", err, tx)
-	}
-	if confs, _, err := wallet.node.SwapConfirmations(tTxHash, 0, nil, time.Time{}); !errors.Is(err, errTxConflicted) {
-		t.Fatalf("error %v, %d confirmations", err, confs)
+	for _, node.conflictedConfs = range []int64{-1, -57} {
+		if tx, err := wallet.node.GetWalletTransaction(tTxHash); !errors.Is(err, errTxConflicted) || errors.Is(err, asset.CoinNotFoundError) {
+			t.Fatalf("error %v, transaction %+v", err, tx)
+		}
+		if confs, _, err := wallet.node.SwapConfirmations(tTxHash, 0, nil, time.Time{}); !errors.Is(err, errTxConflicted) {
+			t.Fatalf("error %v, %d confirmations", err, confs)
+		}
 	}
 }
 

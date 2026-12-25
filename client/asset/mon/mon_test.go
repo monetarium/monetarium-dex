@@ -606,7 +606,7 @@ func (c *tRPCClient) RawRequest(_ context.Context, method string, params []json.
 	}
 
 	switch method {
-	case methodAbandonTransaction:
+	case "abandontransaction": // as the wallet names it
 		return nil, json.Unmarshal(params[0], &c.abandonedTx)
 	case methodGetPeerInfo:
 		return json.Marshal([]*walletjson.GetPeerInfoResult{
