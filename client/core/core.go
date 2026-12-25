@@ -7617,10 +7617,6 @@ func (c *Core) dbTrackers(dc *dexConnection) (map[order.OrderID]*trackedTrade, e
 				}
 				continue
 			}
-			// Make sure that a taker will not prematurely send an
-			// initialization until it is confirmed with the server
-			// that the match is not revoked.
-			checkServerRevoke := dbMatch.Side == order.Taker && dbMatch.Status == order.MakerSwapCast
 			tracker.matches[dbMatch.MatchID] = &matchTracker{
 				prefix:    tracker.Prefix(),
 				trade:     tracker.Trade(),
@@ -7629,7 +7625,7 @@ func (c *Core) dbTrackers(dc *dexConnection) (map[order.OrderID]*trackedTrade, e
 				// confirms and own contract expiry.
 				counterConfirms:   -1,
 				lastExpireDur:     365 * 24 * time.Hour,
-				checkServerRevoke: checkServerRevoke,
+				checkServerRevoke: true,
 			}
 		}
 
@@ -8823,14 +8819,9 @@ func (c *Core) handleConnectEvent(dc *dexConnection, status comms.ConnectionStat
 
 			tracker.mtx.RLock()
 			for _, match := range tracker.matches {
-				// Make sure that a taker will not prematurely send an
-				// initialization until it is confirmed with the server
-				// that the match is not revoked.
-				if match.Side == order.Taker && match.Status == order.MakerSwapCast {
-					match.exceptionMtx.Lock()
-					match.checkServerRevoke = true
-					match.exceptionMtx.Unlock()
-				}
+				match.exceptionMtx.Lock()
+				match.checkServerRevoke = true
+				match.exceptionMtx.Unlock()
 			}
 			tracker.mtx.RUnlock()
 		}
