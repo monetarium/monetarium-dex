@@ -218,6 +218,7 @@ type tRPCClient struct {
 	privWIF         *dcrutil.WIF
 	privWIFErr      error
 	walletTxFn      func() (*walletjson.GetTransactionResult, error)
+	abandonedTx     string
 	lockErr         error
 	passErr         error
 	disconnected    bool
@@ -432,12 +433,20 @@ func (c *tRPCClient) GetBlockHeaderVerbose(_ context.Context, blockHash *chainha
 	if !found {
 		return nil, fmt.Errorf("no test block header found for %s", blockHash)
 	}
+	var nextHash string // empty string signals that it is tip
+	if next := c.blockchain.mainchain[int64(hdr.Height)+1]; next != nil {
+		nextHash = next.String()
+	}
+	var tipHeight int64
+	for height := range c.blockchain.mainchain {
+		tipHeight = max(tipHeight, height)
+	}
 	return &chainjson.GetBlockHeaderVerboseResult{
 		Height:        hdr.Height,
 		Hash:          blockHash.String(),
 		PreviousHash:  hdr.PrevBlock.String(),
-		Confirmations: 1,  // just not -1, which indicates side chain
-		NextHash:      "", // empty string signals that it is tip
+		Confirmations: tipHeight - int64(hdr.Height) + 1, // never -1, which indicates side chain
+		NextHash:      nextHash,
 	}, nil
 }
 
@@ -597,6 +606,8 @@ func (c *tRPCClient) RawRequest(_ context.Context, method string, params []json.
 	}
 
 	switch method {
+	case "abandontransaction": // as the wallet names it
+		return nil, json.Unmarshal(params[0], &c.abandonedTx)
 	case methodGetPeerInfo:
 		return json.Marshal([]*walletjson.GetPeerInfoResult{
 			{
@@ -4464,7 +4475,7 @@ func TestConfirmRedemption(t *testing.T) {
 		redemption: redemption,
 		wantConfs:  1, // one confirm because this tx is in the best block
 	}, {
-		name:   "ok and spent but we dont know who spent it",
+		name:   "ok and spent, audited secret hash not used",
 		coinID: coinID,
 		txRes:  txFn([]bool{true, false}),
 		redemption: func() *asset.Redemption {
@@ -4480,13 +4491,13 @@ func TestConfirmRedemption(t *testing.T) {
 				Secret: secret,
 			}
 		}(),
-		wantConfs: requiredRedeemConfirms,
+		wantConfs: 1,
 	}, {
-		name:       "get transaction error",
+		name:       "ok and spent, contract not in our wallet",
 		coinID:     coinID,
 		redemption: redemption,
 		txRes:      txFn([]bool{true, true}),
-		wantErr:    true,
+		wantConfs:  1,
 	}, {
 		name:       "decode coin error",
 		coinID:     nil,
@@ -4512,6 +4523,21 @@ func TestConfirmRedemption(t *testing.T) {
 			}
 		}(),
 		wantErr: true,
+	}, {
+		name:       "ok and found, contract not audited since a restart",
+		coinID:     coinID,
+		redemption: &asset.Redemption{Secret: secret},
+		txRes: func() (*walletjson.GetTransactionResult, error) {
+			b, err := spenderTx.Bytes()
+			return &walletjson.GetTransactionResult{Hex: hex.EncodeToString(b), Confirmations: 1}, err
+		},
+		wantConfs: 1,
+	}, {
+		name:       "not found, contract not audited since a restart",
+		coinID:     coinID,
+		redemption: &asset.Redemption{Secret: secret},
+		txRes:      txFn([]bool{true}),
+		wantErr:    true,
 	}}
 	for _, test := range tests {
 		node.walletTxFn = test.txRes
@@ -4536,6 +4562,9 @@ func TestConfirmRedemption(t *testing.T) {
 		}
 		if status.Confs != test.wantConfs {
 			t.Fatalf("%q: wanted %d confs but got %d", test.name, test.wantConfs, status.Confs)
+		}
+		if test.redemption.Spends == nil && len(wallet.mempoolRedeems) != 0 {
+			t.Fatalf("%q: redeem watched without its secret hash", test.name)
 		}
 	}
 }

@@ -106,15 +106,18 @@ type msgBlockWithHeight struct {
 }
 
 type testData struct {
-	walletCfg     *baseWalletConfig
-	badSendHash   *chainhash.Hash
-	sendErr       error
-	sentRawTx     *wire.MsgTx
-	txOutRes      *btcjson.GetTxOutResult
-	txOutErr      error
-	sigIncomplete bool
-	signFunc      func(*wire.MsgTx)
-	signMsgFunc   func([]json.RawMessage) (json.RawMessage, error)
+	walletCfg       *baseWalletConfig
+	badSendHash     *chainhash.Hash
+	sendErr         error
+	sentRawTx       *wire.MsgTx
+	txOutRes        *btcjson.GetTxOutResult
+	txOutInBlocks   *btcjson.GetTxOutResult // without the mempool
+	txOutInBlocksAt OutPoint
+	rawTxConfs      int64 // of any transaction, as with an index
+	txOutErr        error
+	sigIncomplete   bool
+	signFunc        func(*wire.MsgTx)
+	signMsgFunc     func([]json.RawMessage) (json.RawMessage, error)
 
 	blockchainMtx       sync.RWMutex
 	verboseBlocks       map[chainhash.Hash]*msgBlockWithHeight
@@ -143,6 +146,8 @@ type testData struct {
 	// returned for all requests. Otherwise the tx id is looked up.
 	getTransactionMap map[string]*GetTransactionResult
 	getTransactionErr error
+	conflictedTx      string
+	conflictedConfs   int64 // negative
 
 	getBlockchainInfoErr error
 	unlockErr            error
@@ -276,6 +281,12 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 		}
 		return json.Marshal(c.badSendHash.String())
 	case methodGetTxOut:
+		if string(params[2]) == "false" {
+			if op := c.txOutInBlocksAt; string(params[0]) != fmt.Sprintf("%q", op.TxHash) || string(params[1]) != fmt.Sprint(op.Vout) {
+				return encodeOrError(nil, c.txOutErr)
+			}
+			return encodeOrError(c.txOutInBlocks, c.txOutErr)
+		}
 		return encodeOrError(c.txOutRes, c.txOutErr)
 	case methodGetBestBlockHash:
 		c.blockchainMtx.RLock()
@@ -319,9 +330,15 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 		if err != nil {
 			return nil, err
 		}
+		if c.rawTxConfs > 0 {
+			return json.Marshal(map[string]int64{"confirmations": c.rawTxConfs})
+		}
 		msgTx := c.mempoolTxs[*txHash]
 		if msgTx == nil {
-			return nil, fmt.Errorf("transaction not found")
+			return nil, dcrjson.NewRPCError(dcrjson.RPCErrorCode(btcjson.ErrRPCNoTxInfo), "transaction not found")
+		}
+		if string(params[1]) == "1" { // no confirmations in the mempool
+			return json.Marshal(map[string]string{"txid": hashStr})
 		}
 		txB, _ := serializeMsgTx(msgTx)
 		return json.Marshal(hex.EncodeToString(txB))
@@ -395,7 +412,8 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 			Hash:   blkHash.String(),
 			Height: block.height,
 			// Confirmations: block.Confirmations,
-			// Time:          block.Time,
+			Time:              block.msgBlock.Header.Timestamp.Unix(),
+			PreviousBlockHash: block.msgBlock.Header.PrevBlock.String(),
 		})
 	case methodLockUnspent:
 		if c.lockUnspentErr != nil {
@@ -436,6 +454,9 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 		if err != nil {
 			return nil, err
 		}
+		if txID == c.conflictedTx {
+			return json.Marshal(map[string]int64{"confirmations": c.conflictedConfs})
+		}
 
 		var txData *GetTransactionResult
 		if c.getTransactionMap != nil {
@@ -444,7 +465,7 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 			}
 		}
 		if txData == nil {
-			return nil, WalletTransactionNotFound
+			return nil, dcrjson.NewRPCError(dcrjson.RPCErrorCode(btcjson.ErrRPCNoTxInfo), "Invalid or non-wallet transaction id")
 		}
 		return json.Marshal(txData)
 	case methodGetBlockchainInfo:
@@ -6172,7 +6193,8 @@ func TestReconfigure(t *testing.T) {
 func TestConfirmRedemption(t *testing.T) {
 	segwit := true
 	wallet, node, shutdown := tNewWallet(segwit, walletTypeRPC)
-	defer shutdown()
+	shutdown() // no block watcher
+	wallet.ctx = tCtx
 
 	swapVal := toSatoshi(5)
 
@@ -6219,7 +6241,7 @@ func TestConfirmRedemption(t *testing.T) {
 		redemption:           redemption,
 		getTransactionResult: new(GetTransactionResult),
 	}, {
-		name:       "ok spent by someone but not sure who",
+		name:       "ok redeemed, lock time ahead",
 		coinID:     coinID,
 		redemption: redemption,
 		wantConfs:  requiredRedeemConfirms,

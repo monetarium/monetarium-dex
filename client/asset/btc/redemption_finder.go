@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"decred.org/dcrdex/client/asset"
 	"decred.org/dcrdex/dex"
 	dexbtc "decred.org/dcrdex/dex/networks/btc"
 	"github.com/btcsuite/btcd/chaincfg"
@@ -51,14 +52,16 @@ func (req *FindRedemptionReq) PkScript() []byte {
 type FindRedemptionResult struct {
 	redemptionCoinID dex.Bytes
 	secret           dex.Bytes
+	lockTime         uint32 // of the spending transaction
 	err              error
 }
 
 // RedemptionFinder searches on-chain for the redemption of a swap transactions.
 type RedemptionFinder struct {
-	mtx         sync.RWMutex
-	log         dex.Logger
-	redemptions map[OutPoint]*FindRedemptionReq
+	mtx            sync.RWMutex
+	log            dex.Logger
+	redemptions    map[OutPoint]*FindRedemptionReq
+	contractChecks map[OutPoint]contractCheck
 
 	getWalletTransaction      func(txHash *chainhash.Hash) (*GetTransactionResult, error)
 	getBlockHeight            func(*chainhash.Hash) (int32, error)
@@ -98,6 +101,7 @@ func NewRedemptionFinder(
 		getBlockHash:              getBlockHash,
 		findRedemptionsInMempool:  findRedemptionsInMempool,
 		redemptions:               make(map[OutPoint]*FindRedemptionReq),
+		contractChecks:            make(map[OutPoint]contractCheck),
 	}
 }
 
@@ -177,6 +181,148 @@ func (r *RedemptionFinder) FindRedemption(ctx context.Context, coinID dex.Bytes)
 		return result.redemptionCoinID, result.secret, result.err
 	}
 	return nil, nil, err
+}
+
+// contractCheck is what is remembered about a contract that can be checked again
+// and again, until ForgetContract or a refund.
+type contractCheck struct {
+	tip      chainhash.Hash  // the last block at the last CheckDue
+	noRefund *chainhash.Hash // no refund in this block or below it
+}
+
+// CheckDue is true if there is a new last block since the last call for the
+// contract, so that a check can give another result.
+func (r *RedemptionFinder) CheckDue(coinID dex.Bytes) bool {
+	txHash, vout, err := decodeCoinID(coinID)
+	if err != nil {
+		return false
+	}
+	height, err := r.getBestBlockHeight()
+	if err != nil {
+		return false
+	}
+	tip, err := r.getBlockHash(int64(height))
+	if err != nil {
+		return false
+	}
+	outPt := NewOutPoint(txHash, vout)
+	r.mtx.Lock()
+	defer r.mtx.Unlock()
+	check := r.contractChecks[outPt]
+	if check.tip == *tip {
+		return false
+	}
+	check.tip = *tip
+	r.contractChecks[outPt] = check
+	return true
+}
+
+// CheckRedeemed returns nil if a contract that is spent in a block was redeemed,
+// and asset.ErrSwapRefunded if it was refunded. A refund can only be in a block
+// stamped after the lock time, so only those blocks and the last one are
+// searched. A spender in none of them is a redeem. A spender in the last block is
+// an error, as a reorg could still make the contract redeemable.
+//
+// Another check of the contract only reads the last block and those not searched
+// before, or all of them after a reorg.
+func (r *RedemptionFinder) CheckRedeemed(ctx context.Context, outPt OutPoint, pkScript []byte, lockTime time.Time) (err error) {
+	height, err := r.getBestBlockHeight()
+	if err != nil {
+		return fmt.Errorf("getBestBlockHeight error: %w", err)
+	}
+	blockHash, err := r.getBlockHash(int64(height))
+	if err != nil {
+		return fmt.Errorf("getBlockHash error for height %d: %w", height, err)
+	}
+
+	r.mtx.RLock()
+	check := r.contractChecks[outPt]
+	r.mtx.RUnlock()
+	defer func() {
+		r.mtx.Lock()
+		defer r.mtx.Unlock()
+		if errors.Is(err, asset.ErrSwapRefunded) {
+			delete(r.contractChecks, outPt)
+			return
+		}
+		r.contractChecks[outPt] = check
+	}()
+
+	// Blocks can be stamped out of order, and some chains, such as ZEC and DOGE,
+	// compare a lock time with the stamp of the block itself, which can be
+	// maxFutureBlockTime ahead. So only medianTimeBlocks blocks in a row stamped
+	// before that margin end the walk.
+	var blocks []*chainhash.Hash // highest first
+	for early := 0; height >= 0 && early < medianTimeBlocks; height-- {
+		if len(blocks) > 0 && blockHash.IsEqual(check.noRefund) {
+			break
+		}
+		hdr, _, err := r.getBlockHeader(blockHash)
+		if err != nil {
+			return fmt.Errorf("getBlockHeader error for block %s: %w", blockHash, err)
+		}
+		if len(blocks) == 0 || hdr.Time > lockTime.Unix() {
+			blocks = append(blocks, blockHash)
+		}
+		if hdr.Time > lockTime.Add(-maxFutureBlockTime).Unix() {
+			early = 0
+		} else {
+			early++
+		}
+		blockHash, err = chainhash.NewHashFromStr(hdr.PreviousBlockHash)
+		if err != nil {
+			return fmt.Errorf("error decoding block hash %q: %w", hdr.PreviousBlockHash, err)
+		}
+	}
+
+	req := &FindRedemptionReq{
+		outPt:        outPt,
+		resultChan:   make(chan *FindRedemptionResult, 1),
+		pkScript:     pkScript,
+		contractHash: dexbtc.ExtractScriptHash(pkScript),
+	}
+	for n := range blocks {
+		i := (len(blocks) - n) % len(blocks) // the last block, then from the lowest up
+		discovered, err := r.searchBlockForRedemptions(ctx, map[OutPoint]*FindRedemptionReq{outPt: req}, *blocks[i])
+		if err != nil {
+			return fmt.Errorf("error searching block %s: %w", blocks[i], err)
+		}
+		if ctx.Err() != nil { // the search may have stopped early
+			return ctx.Err()
+		}
+		spend := discovered[outPt]
+		select {
+		case spend = <-req.resultChan: // no secret found
+		default:
+		}
+		if spend == nil {
+			if i > 0 {
+				check.noRefund = blocks[i]
+			}
+			continue
+		}
+		if i == 0 {
+			return fmt.Errorf("contract %s is spent in the last block, waiting for one more", outPt)
+		}
+		// The contract forces its lock time on a refund, and a redeem has none.
+		if int64(spend.lockTime) >= lockTime.Unix() {
+			return asset.ErrSwapRefunded
+		}
+		check.noRefund = blocks[1] // the highest one, and the contract is spent
+		return nil
+	}
+	return nil
+}
+
+// ForgetContract removes what is remembered about a contract.
+func (r *RedemptionFinder) ForgetContract(coinID dex.Bytes) {
+	txHash, vout, err := decodeCoinID(coinID)
+	if err != nil {
+		return
+	}
+	r.mtx.Lock()
+	delete(r.contractChecks, NewOutPoint(txHash, vout))
+	r.mtx.Unlock()
 }
 
 func (r *RedemptionFinder) checkRedemptionBlockDetails(outPt OutPoint, blockHash *chainhash.Hash, pkScript []byte) (int32, error) {
@@ -542,13 +688,17 @@ func FindRedemptionsInTxWithHasher(ctx context.Context, segwit bool, reqs map[Ou
 				txHash := hashTx(msgTx)
 				secret, err := dexbtc.FindKeyPush(txIn.Witness, txIn.SignatureScript, req.contractHash[:], segwit, chainParams)
 				if err != nil {
-					req.fail("no secret extracted from redemption input %s:%d for swap output %s: %v",
-						txHash, vin, outPt, err)
+					req.sendResult(&FindRedemptionResult{
+						lockTime: msgTx.LockTime,
+						err: fmt.Errorf("no secret extracted from redemption input %s:%d for swap output %s: %v",
+							txHash, vin, outPt, err),
+					})
 					continue
 				}
 				discovered[outPt] = &FindRedemptionResult{
 					redemptionCoinID: ToCoinID(txHash, uint32(vin)),
 					secret:           secret,
+					lockTime:         msgTx.LockTime,
 				}
 			}
 		}

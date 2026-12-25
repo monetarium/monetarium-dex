@@ -55,28 +55,30 @@ func TestRedemptionSearchMissedBlock(t *testing.T) {
 		return secret, err
 	}
 
-	// A block with a header of zeros and a 36-byte solution.
-	blockHex := func(tx *dexzec.Tx) string {
-		txB, err := tx.Bytes()
-		if err != nil {
-			t.Fatal(err)
-		}
-		b := append(make([]byte, 140), 36)
-		b = append(append(b, make([]byte, 36)...), 1)
-		return hex.EncodeToString(append(b, txB...))
-	}
 	// The contract's block is read twice, then the redemption's fails.
-	cl.queueResponse("getblock", blockHex(contractTx))
-	cl.queueResponse("getblock", blockHex(contractTx))
+	cl.queueResponse("getblock", blockHex(t, contractTx))
+	cl.queueResponse("getblock", blockHex(t, contractTx))
 	cl.queueResponse("getblock", tErr)
 	cl.queueResponse("getrawmempool", []string{})
 	if _, err := find(); !errors.Is(err, tErr) {
 		t.Errorf("redemption's block not read: error %v", err)
 	}
-	cl.queueResponse("getblock", blockHex(contractTx))
-	cl.queueResponse("getblock", blockHex(contractTx))
-	cl.queueResponse("getblock", blockHex(redeemTx))
+	cl.queueResponse("getblock", blockHex(t, contractTx))
+	cl.queueResponse("getblock", blockHex(t, contractTx))
+	cl.queueResponse("getblock", blockHex(t, redeemTx))
 	if found, err := find(); err != nil || !bytes.Equal(found, secret) {
 		t.Errorf("new search: secret %x, error %v", found, err)
 	}
+}
+
+// blockHex is a block with a header of zeros and a 36-byte solution.
+func blockHex(t *testing.T, tx *dexzec.Tx) string {
+	t.Helper()
+	txB, err := tx.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := append(make([]byte, 140), 36)
+	b = append(append(b, make([]byte, 36)...), 1)
+	return hex.EncodeToString(append(b, txB...))
 }
