@@ -760,9 +760,9 @@ func (s *simulationTest) testRefundRace(redemptionWins, restart bool) (err error
 		if otherTracker, otherMatch, err = oneMatch(taker, takerOrders[1]); err != nil {
 			return err
 		}
-		otherTracker.mtx.Lock()
-		otherMatch.refundErr = errors.New("held back by the test")
-		otherTracker.mtx.Unlock()
+		otherTracker.tickLock.Lock()
+		otherMatch.nextRefund = time.Now().Add(time.Hour)
+		otherTracker.tickLock.Unlock()
 		matchIDs = append(matchIDs, otherMatch.MatchID)
 	}
 

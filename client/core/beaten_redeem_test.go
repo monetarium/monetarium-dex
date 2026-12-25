@@ -3,6 +3,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"decred.org/dcrdex/client/asset"
+	"decred.org/dcrdex/dex"
 	"decred.org/dcrdex/dex/encode"
 	"decred.org/dcrdex/dex/msgjson"
 	"decred.org/dcrdex/dex/order"
@@ -256,7 +258,7 @@ func TestSpentSwapRefund(t *testing.T) {
 			}
 			// The spending transaction is gone after a reorganization.
 			a.from.refundErr, a.from.refundCoin = nil, encode.RandomBytes(36)
-			a.match.delayTicks(0)
+			a.match.nextRefund = time.Time{}
 			if !a.tickUntil(t, func() bool { return len(a.match.MetaData.Proof.RefundCoin) != 0 }) {
 				t.Error("not refunded once the swap is unspent again")
 			}
@@ -268,3 +270,59 @@ func TestSpentSwapRefund(t *testing.T) {
 type tSpentRater struct{ *tSpentWallet }
 
 func (w *tSpentRater) FeeRate() uint64 { return tMaxFeeRate }
+
+// TestRefundOfUnminedSwap checks that a wallet that does not find our swap, since
+// it has left the mempool unmined or its spend has, does not end the attempts to
+// refund it. They are five minutes apart, and a taker looks for the maker's
+// redemption meanwhile, again when a search has failed.
+func TestRefundOfUnminedSwap(t *testing.T) {
+	for _, tt := range []struct {
+		side   order.MatchSide
+		status order.MatchStatus
+	}{
+		{order.Taker, order.TakerSwapCast},
+		{order.Maker, order.MakerSwapCast},
+	} {
+		a := newTAudit(t, tt.side, tt.status)
+		a.from.contractExpired, a.from.refundErr = true, asset.CoinNotFoundError
+		w := &tRefundCounter{tSpentRater: &tSpentRater{&tSpentWallet{TXCWallet: a.from}}}
+		if tt.side == order.Taker {
+			proof := &a.match.MetaData.Proof
+			w.spent, proof.SelfRevoked = dex.Bytes(proof.TakerSwap), true
+		}
+		a.tracker.wallets.fromWallet.Wallet = w
+		for i := 0; i < 3; i++ {
+			a.rig.core.tick(a.tracker) // returns the maker's refund error
+		}
+		searched := a.tickUntil(t, func() bool { return tt.side == order.Maker || w.searches.Load() > 1 })
+		if w.refunds != 1 || !searched {
+			t.Errorf("%s: %d attempts to refund, %d searches", tt.side, w.refunds, w.searches.Load())
+		}
+		if wait := time.Until(a.match.nextRefund); wait < 4*time.Minute || wait > 5*time.Minute {
+			t.Errorf("%s: the next attempt is in %s", tt.side, wait)
+		}
+		a.from.refundErr, a.from.refundCoin = nil, encode.RandomBytes(36) // mined
+		a.match.nextRefund = time.Now()
+		a.rig.core.tick(a.tracker)
+		if len(a.match.MetaData.Proof.RefundCoin) == 0 {
+			t.Errorf("%s: not refunded once the swap is mined", tt.side)
+		}
+	}
+}
+
+// tRefundCounter counts the attempts to refund and the searches for a redemption.
+type tRefundCounter struct {
+	*tSpentRater
+	refunds  int
+	searches atomic.Int32
+}
+
+func (w *tRefundCounter) Refund(coinID, contract dex.Bytes, feeRate uint64) (dex.Bytes, error) {
+	w.refunds++
+	return w.tSpentRater.Refund(coinID, contract, feeRate)
+}
+
+func (w *tRefundCounter) FindRedemption(context.Context, dex.Bytes, dex.Bytes) (coin, secret dex.Bytes, err error) {
+	w.searches.Add(1)
+	return nil, nil, errors.New("not found")
+}
