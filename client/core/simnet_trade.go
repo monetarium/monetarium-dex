@@ -1294,6 +1294,8 @@ Client 2 placing Order 3:
 	if err != nil {
 		return fmt.Errorf("client 2 initialize error: %w", err)
 	}
+	// initialize made a new connection, which the later tests' filters must be on.
+	s.client2.replaceConns()
 	// Reset loggedIn so Login re-runs resolveActiveTrades, which loads
 	// orders from the db into the new dexConnection created by initialize.
 	s.client2.core.loginMtx.Lock()
