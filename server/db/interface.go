@@ -272,6 +272,8 @@ type AccountArchiver interface {
 // of the full orders. The actual orders may be retrieved by ID.
 type MatchData struct {
 	ID        order.MatchID
+	Base      uint32 // Base and Quote are only set by AllActiveUserMatches
+	Quote     uint32
 	Taker     order.OrderID
 	TakerAcct account.AccountID
 	TakerAddr string

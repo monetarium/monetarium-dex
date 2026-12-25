@@ -1011,6 +1011,10 @@ func TestAllActiveUserMatches(t *testing.T) {
 					t.Errorf("Unknown match ID retrieved: %v.", match.ID)
 					continue
 				}
+				if maker := tt.wantMatch[loc].Maker; maker.BaseAsset != match.Base || maker.QuoteAsset != match.Quote {
+					t.Errorf("incorrect market. got %d-%d, want %d-%d",
+						match.Base, match.Quote, maker.BaseAsset, maker.QuoteAsset)
+				}
 				if tt.wantMatch[loc].FeeRateBase != match.BaseRate {
 					t.Errorf("incorrect base fee rate. got %d, want %d",
 						match.BaseRate, tt.wantMatch[loc].FeeRateBase)

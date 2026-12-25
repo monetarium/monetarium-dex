@@ -55,6 +55,7 @@ type TStorage struct {
 	matches             []*db.MatchData
 	matchStatuses       []*db.MatchStatus
 	userPreimageResults []*db.PreimageResult
+	preimageStatsErr    error
 	userMatchOutcomes   []*db.MatchOutcome
 	orderStatuses       []*db.OrderStatus
 	acctErr             error
@@ -64,6 +65,10 @@ type TStorage struct {
 	payErr              error
 	bonds               []*db.Bond
 	ratio               ratioData
+	// If set, the first runs in ActiveUserOrderStatuses, and the second stands
+	// in for MatchStatuses.
+	duringLogin        func() error
+	matchStatusesByMkt func(aid account.AccountID, base, quote uint32, matchIDs []order.MatchID) ([]*db.MatchStatus, error)
 }
 
 func (s *TStorage) AccountInfo(account.AccountID) (*db.Account, error) {
@@ -92,7 +97,7 @@ func (s *TStorage) UserMatchFails(aid account.AccountID, lastN int) ([]*db.Match
 	return nil, nil
 }
 func (s *TStorage) PreimageStats(user account.AccountID, lastN int) ([]*db.PreimageResult, error) {
-	return s.userPreimageResults, nil
+	return s.userPreimageResults, s.preimageStatsErr
 }
 func (s *TStorage) ForgiveMatchFail(mid order.MatchID) (bool, error) {
 	return false, nil
@@ -101,6 +106,11 @@ func (s *TStorage) UserOrderStatuses(aid account.AccountID, base, quote uint32, 
 	return s.orderStatuses, nil
 }
 func (s *TStorage) ActiveUserOrderStatuses(aid account.AccountID) ([]*db.OrderStatus, error) {
+	if s.duringLogin != nil {
+		if err := s.duringLogin(); err != nil {
+			return nil, err
+		}
+	}
 	var activeOrderStatuses []*db.OrderStatus
 	for _, orderStatus := range s.orderStatuses {
 		if orderStatus.Status == order.OrderStatusEpoch || orderStatus.Status == order.OrderStatusBooked {
@@ -113,6 +123,9 @@ func (s *TStorage) AllActiveUserMatches(account.AccountID) ([]*db.MatchData, err
 	return s.matches, nil
 }
 func (s *TStorage) MatchStatuses(aid account.AccountID, base, quote uint32, matchIDs []order.MatchID) ([]*db.MatchStatus, error) {
+	if s.matchStatusesByMkt != nil {
+		return s.matchStatusesByMkt(aid, base, quote, matchIDs)
+	}
 	return s.matchStatuses, nil
 }
 func (s *TStorage) CreateAccount(acct *account.Account, assetID uint32, addr string) error {
@@ -1412,6 +1425,7 @@ func TestMatchStatus(t *testing.T) {
 	rig.signer.sig = user.randomSignature()
 	connectUser(t, user)
 
+	defer func() { rig.storage.matchStatuses = nil }()
 	rig.storage.matchStatuses = []*db.MatchStatus{{
 		Status:    order.MakerSwapCast,
 		IsTaker:   true,
