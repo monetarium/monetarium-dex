@@ -3323,8 +3323,8 @@ func (c *Core) confirmRedemption(t *trackedTrade, match *matchTracker) (bool, er
 }
 
 // dropBeatenRedemption takes the maker's match back to where our own swap can be
-// refunded, as the taker's refund has beaten our redemption. The match is revoked
-// so that it is not redeemed again. The caller stores it.
+// refunded, as the taker's refund has beaten our redemption. The match is revoked,
+// as nothing is left to settle with the server. The caller stores it.
 //
 // This method modifies match fields and MUST be called with the trackedTrade
 // mutex lock held for writes.
@@ -3335,7 +3335,6 @@ func (t *trackedTrade) dropBeatenRedemption(match *matchTracker) {
 	proof.MakerRedeem = nil
 	proof.SelfRevoked = true
 	match.Status = order.TakerSwapCast
-	match.redemptionConfs = 0
 	// The redemption has unlocked these. Our refund unlocks them again, and after
 	// a restart they are locked for a match with this status.
 	if t.isMarketBuy() {
