@@ -265,6 +265,7 @@ type AuthManager struct {
 	matchOutcomes  map[account.AccountID]*latestMatchOutcomes
 	preimgOutcomes map[account.AccountID]*latestPreimageOutcomes
 	orderOutcomes  map[account.AccountID]*latestOrders // cancel/complete, was in clientInfo.recentOrders
+	logins         map[account.AccountID]int           // running logins, which keep the user's outcomes
 
 	txDataSources map[uint32]TxDataSource
 
@@ -446,6 +447,7 @@ func NewAuthManager(cfg *Config) *AuthManager {
 		matchOutcomes:    make(map[account.AccountID]*latestMatchOutcomes),
 		preimgOutcomes:   make(map[account.AccountID]*latestPreimageOutcomes),
 		orderOutcomes:    make(map[account.AccountID]*latestOrders),
+		logins:           make(map[account.AccountID]int),
 		txDataSources:    cfg.TxDataSources,
 	}
 
@@ -768,7 +770,7 @@ func (auth *AuthManager) integrateOutcomes(
 		piMissCount = preimgOutcomes.misses()
 		score += ViolationPreimageMiss.Score() * piMissCount
 	}
-	if !auth.freeCancels {
+	if !auth.freeCancels && orderOutcomes != nil {
 		totalOrds, cancels := orderOutcomes.counts() // completions := totalOrds - cancels
 		if totalOrds > auth.GraceLimit() {
 			cancelRate := float64(cancels) / float64(totalOrds)
@@ -1096,6 +1098,9 @@ func (auth *AuthManager) ForgiveMatchFail(user account.AccountID, mid order.Matc
 	// Reload outcomes from DB. NOTE: This does not use loadUserScore because we
 	// also need to update the matchOutcomes map if the user is online.
 	latestMatches, latestPreimageResults, latestFinished, err := auth.loadUserOutcomes(user)
+	if err != nil {
+		return
+	}
 	auth.violationMtx.Lock()
 	_, online := auth.matchOutcomes[user]
 	if online {
@@ -1357,10 +1362,34 @@ func (auth *AuthManager) removeClient(client *clientInfo) {
 	auth.unbookers[user] = time.AfterFunc(auth.miaUserTimeout, func() { auth.unbookUserOrders(user) })
 
 	auth.violationMtx.Lock()
+	if auth.logins[user] == 0 { // else loginDone deletes them
+		auth.deleteOutcomes(user)
+	}
+	auth.violationMtx.Unlock()
+}
+
+// deleteOutcomes must be called with the violationMtx locked.
+func (auth *AuthManager) deleteOutcomes(user account.AccountID) {
 	delete(auth.matchOutcomes, user)
 	delete(auth.preimgOutcomes, user)
 	delete(auth.orderOutcomes, user)
-	auth.violationMtx.Unlock()
+}
+
+// loginDone ends a login that was counted in the logins map. If it was the
+// user's last one running and left them offline, their outcomes are deleted.
+func (auth *AuthManager) loginDone(user account.AccountID) {
+	auth.connMtx.RLock()
+	defer auth.connMtx.RUnlock()
+	auth.violationMtx.Lock()
+	defer auth.violationMtx.Unlock()
+	auth.logins[user]--
+	if auth.logins[user] > 0 {
+		return
+	}
+	delete(auth.logins, user)
+	if auth.users[user] == nil {
+		auth.deleteOutcomes(user)
+	}
 }
 
 func matchStatusToViol(status order.MatchStatus) Violation {
@@ -1564,8 +1593,11 @@ func (auth *AuthManager) handleConnect(conn comms.Link, msg *msgjson.Message) *m
 	log.Debugf("User %v score = %d:%d (%d successes) - %d (violations) - %d (%d preimage misses) ",
 		user, score, successScore, successCount, -violationScore, -piMissScore, piMissCount)
 
-	// Make outcome entries for the user.
+	// Make outcome entries for the user. An old link that goes down during this
+	// login does not delete them.
 	auth.violationMtx.Lock()
+	auth.logins[user]++
+	defer auth.loginDone(user)
 	auth.matchOutcomes[user] = latestMatches
 	auth.preimgOutcomes[user] = latestPreimageResults
 	auth.orderOutcomes[user] = latestFinished
@@ -1712,9 +1744,39 @@ func (auth *AuthManager) handleConnect(conn comms.Link, msg *msgjson.Message) *m
 		"bond tier = %v, score = %v",
 		user, conn.Addr(), len(msgOrderStatuses), len(msgMatches), client.tier, bondTier, score)
 	auth.addClient(client)
+	auth.updateScore(client)
 	auth.sendMissedRevokes(user, matches)
 
 	return nil
+}
+
+// updateScore counts the outcomes that were recorded since the score of a new
+// client was computed. If they change it, the user is told, and penalized if it
+// lowers their tier below 1. A newer login of the user does this itself.
+func (auth *AuthManager) updateScore(client *clientInfo) {
+	user := client.acct.ID
+	if auth.user(user) != client {
+		return
+	}
+	client.mtx.Lock()
+	auth.violationMtx.Lock()
+	score := auth.userScore(user)
+	auth.violationMtx.Unlock()
+	rep := auth.userReputation(client.bondTier(), score)
+	wasTier, tier := client.tier, rep.EffectiveTier()
+	scoreChanged := client.score != score
+	client.tier, client.score = tier, score
+	client.mtx.Unlock()
+
+	const reason = "outcomes recorded during the login"
+	if tier < wasTier && tier < 1 {
+		auth.Penalize(user, account.FailureToAct, reason)
+	}
+	if tier != wasTier {
+		auth.sendTierChanged(user, rep, reason)
+	} else if scoreChanged {
+		auth.sendScoreChanged(user, rep)
+	}
 }
 
 // sendMissedRevokes sends a revoke_match for each of the user's matches that was
