@@ -204,6 +204,9 @@ func resolveMissedMakerAudit(dc *dexConnection, trade *trackedTrade, match *matc
 			dc.log.Errorf("auditContract error during match status resolution (revoking match). %s: %v", logID, err)
 			trade.mtx.Lock()
 			defer trade.mtx.Unlock()
+			if match.Status != order.NewlyMatched {
+				return // moved on by another audit meanwhile
+			}
 			match.MetaData.Proof.SelfRevoked = true
 			err = trade.db.UpdateMatch(&match.MetaMatch)
 			if err != nil {
@@ -247,6 +250,9 @@ func resolveMissedTakerAudit(dc *dexConnection, trade *trackedTrade, match *matc
 			dc.log.Errorf("auditContract error during match status resolution (revoking match). %s: %v", logID, err)
 			trade.mtx.Lock()
 			defer trade.mtx.Unlock()
+			if match.Status != order.MakerSwapCast {
+				return // moved on by another audit meanwhile
+			}
 			match.MetaData.Proof.SelfRevoked = true
 			err = trade.db.UpdateMatch(&match.MetaMatch)
 			if err != nil {

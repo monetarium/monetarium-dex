@@ -1744,3 +1744,111 @@ func TestPruneArchivedOrders(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestUpdateOrderAndMatches checks that an order's metadata and its matches are
+// stored together or not at all.
+func TestUpdateOrderAndMatches(t *testing.T) {
+	boltdb, shutdown := newTestDB(t)
+	defer shutdown()
+	ord := randOrderForMarket(1, 2)
+	md := &db.OrderMetaData{Status: order.OrderStatusBooked, Host: "dex.example", Proof: db.OrderProof{DEXSig: randBytes(73)}}
+	if err := boltdb.UpdateOrder(&db.MetaOrder{MetaData: md, Order: ord}); err != nil {
+		t.Fatal(err)
+	}
+	matches := make([]*db.MetaMatch, 2)
+	for i := range matches {
+		m := ordertest.RandomUserMatch()
+		m.OrderID, m.Status = ord.ID(), order.MakerSwapCast
+		matches[i] = &db.MetaMatch{MetaData: &db.MatchMetaData{DEX: md.Host, Base: 1, Quote: 2}, UserMatch: m}
+	}
+	md.ChangeCoin = randBytes(36)
+	for _, valid := range []bool{false, true} {
+		matches[1].MetaData.Quote = 1 // same as Base: refused
+		if valid {
+			matches[1].MetaData.Quote = 2
+		}
+		if err := boltdb.UpdateOrderAndMatches(ord.ID(), md, matches); (err == nil) != valid {
+			t.Fatalf("valid %t, error %v", valid, err)
+		}
+		mord, err := boltdb.Order(ord.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, err := boltdb.MatchesForOrder(ord.ID(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changeStored := bytes.Equal(mord.MetaData.ChangeCoin, md.ChangeCoin); changeStored != valid || (len(stored) == 2) != valid || !valid && len(stored) != 0 {
+			t.Fatalf("valid %t: change coin stored %t, %d matches stored", valid, changeStored, len(stored))
+		}
+	}
+	if err := boltdb.UpdateOrderAndMatches(ordertest.RandomOrderID(), md, matches); err == nil {
+		t.Fatal("no error for an unknown order")
+	}
+	boltdb.stopping = true // as Run sets it
+	if err := boltdb.UpdateOrderAndMatches(ord.ID(), md, matches); !errors.Is(err, errStopping) {
+		t.Fatalf("error %v once the DB stops, want %v", err, errStopping)
+	}
+}
+
+// TestRestoreMatchStatus checks the status that a match set back by a repeated
+// audit is loaded with, and that other matches keep theirs.
+func TestRestoreMatchStatus(t *testing.T) {
+	boltdb, shutdown := newTestDB(t)
+	defer shutdown()
+	id := []byte{1}
+	ours := db.MatchProof{ContractData: id, MakerSwap: id, TakerSwap: id}
+	makerRedeemed, bothRedeemed := ours, ours
+	makerRedeemed.MakerRedeem = id
+	bothRedeemed.MakerRedeem, bothRedeemed.TakerRedeem = id, id
+	for i, tt := range []struct {
+		side         order.MatchSide
+		stored, want order.MatchStatus
+		proof        db.MatchProof
+	}{
+		{order.Taker, order.MakerSwapCast, order.MakerSwapCast, db.MatchProof{MakerSwap: id}}, // our swap is not out
+		{order.Taker, order.MakerSwapCast, order.TakerSwapCast, ours},
+		{order.Taker, order.MakerSwapCast, order.MakerRedeemed, makerRedeemed},
+		{order.Taker, order.MakerSwapCast, order.MatchComplete, bothRedeemed},
+		{order.Taker, order.TakerSwapCast, order.TakerSwapCast, ours},
+		{order.Taker, order.MakerRedeemed, order.MakerRedeemed, makerRedeemed},
+		{order.Maker, order.MakerSwapCast, order.MakerSwapCast, ours},
+		{order.Maker, order.TakerSwapCast, order.TakerSwapCast, ours},
+		{order.Maker, order.TakerSwapCast, order.MakerRedeemed, makerRedeemed},
+		{order.Maker, order.MatchConfirmed, order.MatchConfirmed, makerRedeemed},
+	} {
+		m := ordertest.RandomUserMatch()
+		m.Side, m.Status = tt.side, tt.stored
+		if err := boltdb.UpdateMatch(&db.MetaMatch{MetaData: &db.MatchMetaData{DEX: "dex.example", Base: 1, Quote: 2, Proof: tt.proof}, UserMatch: m}); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := boltdb.MatchesForOrder(m.OrderID, true)
+		if err != nil || len(loaded) != 1 {
+			t.Fatalf("case %d: %d matches, error %v", i, len(loaded), err)
+		}
+		if loaded[0].Status != tt.want {
+			t.Errorf("case %d: %v in %v is loaded in %v, want %v", i, tt.side, tt.stored, loaded[0].Status, tt.want)
+		}
+	}
+}
+
+// TestUpdateArchivedMatch checks that a match that is active again leaves no
+// second record in the archive.
+func TestUpdateArchivedMatch(t *testing.T) {
+	boltdb, shutdown := newTestDB(t)
+	defer shutdown()
+	m := ordertest.RandomUserMatch()
+	m.Side, m.Status = order.Taker, order.MatchConfirmed
+	mm := &db.MetaMatch{MetaData: &db.MatchMetaData{DEX: "dex.example", Base: 1, Quote: 2}, UserMatch: m}
+	mm.MetaData.Proof.Auth.InitSig = []byte{1} // not a cancel match
+	for _, status := range []order.MatchStatus{order.MatchConfirmed, order.MatchComplete, order.MatchConfirmed} {
+		m.Status = status
+		if err := boltdb.UpdateMatch(mm); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := boltdb.MatchesForOrder(m.OrderID, true)
+		if err != nil || len(stored) != 1 || stored[0].Status != status {
+			t.Fatalf("%d records, error %v; want one in %v", len(stored), err, status)
+		}
+	}
+}

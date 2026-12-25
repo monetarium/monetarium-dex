@@ -1591,7 +1591,13 @@ func (db *BoltDB) ordersUpdate(f func(ob, archivedOB *bbolt.Bucket) error) error
 // matches bucket.
 func matchBucket(mb, archivedMB *bbolt.Bucket, metaID []byte, active bool) (*bbolt.Bucket, error) {
 	if active {
-		// Active match would be in active bucket if it was previously inserted.
+		// Active match would be in active bucket if it was previously inserted,
+		// unless it was archived in a status that has been restored since.
+		if archivedMB.Bucket(metaID) != nil {
+			if err := archivedMB.DeleteBucket(metaID); err != nil {
+				return nil, fmt.Errorf("unable to delete archived match bucket: %w", err)
+			}
+		}
 		return mb.CreateBucketIfNotExists(metaID) // might exist already
 	}
 
@@ -1623,6 +1629,37 @@ func matchBucket(mb, archivedMB *bbolt.Bucket, metaID []byte, active bool) (*bbo
 // UpdateMatch updates the match information in the database. Any existing
 // entry for the same match ID will be overwritten without indication.
 func (db *BoltDB) UpdateMatch(m *dexdb.MetaMatch) error {
+	return db.matchesUpdate(func(mb, archivedMB *bbolt.Bucket) error {
+		return updateMatch(mb, archivedMB, m)
+	})
+}
+
+// UpdateOrderAndMatches updates an order's metadata and matches in one
+// transaction.
+func (db *BoltDB) UpdateOrderAndMatches(oid order.OrderID, md *dexdb.OrderMetaData, matches []*dexdb.MetaMatch) error {
+	return db.Update(func(tx *bbolt.Tx) error {
+		ob, archivedOB := tx.Bucket(activeOrdersBucket), tx.Bucket(archivedOrdersBucket)
+		mb, archivedMB := tx.Bucket(activeMatchesBucket), tx.Bucket(archivedMatchesBucket)
+		if ob == nil || archivedOB == nil || mb == nil || archivedMB == nil {
+			return errors.New("failed to open the orders and matches buckets")
+		}
+		oBkt, err := updateOrderBucket(ob, archivedOB, oid, md.Status)
+		if err != nil {
+			return fmt.Errorf("UpdateOrderAndMatches: %w", err)
+		}
+		if err := updateOrderMetaData(oBkt, md); err != nil {
+			return err
+		}
+		for _, m := range matches {
+			if err := updateMatch(mb, archivedMB, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func updateMatch(mb, archivedMB *bbolt.Bucket, m *dexdb.MetaMatch) error {
 	match, md := m.UserMatch, m.MetaData
 	if md.Quote == md.Base {
 		return fmt.Errorf("quote and base asset cannot be the same")
@@ -1630,27 +1667,25 @@ func (db *BoltDB) UpdateMatch(m *dexdb.MetaMatch) error {
 	if md.DEX == "" {
 		return fmt.Errorf("empty DEX not allowed")
 	}
-	return db.matchesUpdate(func(mb, archivedMB *bbolt.Bucket) error {
-		metaID := m.MatchOrderUniqueID()
-		active := dexdb.MatchIsActive(m.UserMatch, &m.MetaData.Proof)
-		mBkt, err := matchBucket(mb, archivedMB, metaID, active)
-		if err != nil {
-			return err
-		}
+	metaID := m.MatchOrderUniqueID()
+	active := dexdb.MatchIsActive(m.UserMatch, &m.MetaData.Proof)
+	mBkt, err := matchBucket(mb, archivedMB, metaID, active)
+	if err != nil {
+		return err
+	}
 
-		return newBucketPutter(mBkt).
-			put(baseKey, uint32Bytes(md.Base)).
-			put(quoteKey, uint32Bytes(md.Quote)).
-			put(statusKey, []byte{byte(match.Status)}).
-			put(dexKey, []byte(md.DEX)).
-			put(updateTimeKey, uint64Bytes(timeNow())).
-			put(proofKey, md.Proof.Encode()).
-			put(orderIDKey, match.OrderID[:]).
-			put(matchIDKey, match.MatchID[:]).
-			put(matchKey, order.EncodeMatch(match)).
-			put(stampKey, uint64Bytes(md.Stamp)).
-			err()
-	})
+	return newBucketPutter(mBkt).
+		put(baseKey, uint32Bytes(md.Base)).
+		put(quoteKey, uint32Bytes(md.Quote)).
+		put(statusKey, []byte{byte(match.Status)}).
+		put(dexKey, []byte(md.DEX)).
+		put(updateTimeKey, uint64Bytes(timeNow())).
+		put(proofKey, md.Proof.Encode()).
+		put(orderIDKey, match.OrderID[:]).
+		put(matchIDKey, match.MatchID[:]).
+		put(matchKey, order.EncodeMatch(match)).
+		put(stampKey, uint64Bytes(md.Stamp)).
+		err()
 }
 
 // ActiveMatches retrieves the matches that are in an active state, which is
@@ -1774,10 +1809,12 @@ func loadMatchBucket(mBkt *bbolt.Bucket, excludeCancels bool) (*dexdb.MetaMatch,
 		return nil, fmt.Errorf("error decoding proof: %w", err)
 	}
 	// A cancel match for a taker (the cancel) order is complete with no
-	// InitSig. Unfortunately, the trade Address was historically set.
-	if excludeCancels && (len(proof.Auth.InitSig) == 0 && match.Status == order.MatchComplete) {
+	// InitSig and no contract of ours. Unfortunately, the trade Address was
+	// historically set.
+	if excludeCancels && dexdb.IsCancelMatch(match, proof) {
 		return nil, nil
 	}
+	restoreMatchStatus(match, proof)
 	return &dexdb.MetaMatch{
 		MetaData: &dexdb.MatchMetaData{
 			Proof: *proof,
@@ -1788,6 +1825,26 @@ func loadMatchBucket(mBkt *bbolt.Bucket, excludeCancels bool) (*dexdb.MetaMatch,
 		},
 		UserMatch: match,
 	}, nil
+}
+
+// restoreMatchStatus corrects the status of a match that a repeated audit of the
+// counterparty's contract has set back, as earlier versions allowed. What is on
+// record of our swap and of the redemptions tells how far the match had got.
+func restoreMatchStatus(match *order.UserMatch, proof *dexdb.MatchProof) {
+	switch {
+	case len(proof.ContractData) == 0:
+	case match.Side == order.Maker && match.Status == order.TakerSwapCast && len(proof.MakerRedeem) != 0:
+		match.Status = order.MakerRedeemed
+	case match.Side == order.Taker && match.Status == order.MakerSwapCast:
+		switch {
+		case len(proof.TakerRedeem) != 0:
+			match.Status = order.MatchComplete
+		case len(proof.MakerRedeem) != 0:
+			match.Status = order.MakerRedeemed
+		default:
+			match.Status = order.TakerSwapCast
+		}
+	}
 }
 
 // matchesView is a convenience function for reading from the match bucket.

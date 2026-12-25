@@ -1392,10 +1392,13 @@ func (t *trackedTrade) isSwappable(ctx context.Context, match *matchTracker) (re
 
 	switch match.Status {
 	case order.NewlyMatched:
-		return match.Side == order.Maker, false
+		return match.Side == order.Maker && len(match.MetaData.Proof.ContractData) == 0, false
 	case order.MakerSwapCast:
 		// Get the confirmation count on the maker's coin.
 		if match.Side == order.Taker {
+			if len(match.MetaData.Proof.ContractData) != 0 {
+				return false, false // our swap is out, whatever the status says
+			}
 			// If the maker is the counterparty, we can determine swappability
 			// based on the confirmations.
 			confs, req, changed, spent, expired, err := t.counterPartyConfirms(ctx, match, 0)
@@ -2292,6 +2295,13 @@ func (c *Core) swapMatches(t *trackedTrade, matches []*matchTracker) error {
 	groupables := make([]*matchTracker, 0, len(matches)) // Over-allocating if there are suspect matches
 	var suspects []*matchTracker
 	for _, m := range matches {
+		// The last check before a swap goes out, whatever led here: the match may
+		// have been revoked since tick looked, and one swap is all it ever gets.
+		if proof := &m.MetaData.Proof; proof.IsRevoked() || len(proof.ContractData) != 0 {
+			errs.add("no swap for match %s in status %s: revoked = %t, already swapped = %t",
+				m, m.Status, proof.IsRevoked(), len(proof.ContractData) != 0)
+			continue
+		}
 		if m.suspectSwap {
 			suspects = append(suspects, m)
 		} else {
@@ -2515,16 +2525,13 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 			coinIDString(fromWallet.AssetID, t.metaData.ChangeCoin), fromWallet.Symbol, t.ID())
 	}
 	t.change = change
-	err = t.db.UpdateOrderMetaData(t.ID(), t.metaData)
-	if err != nil {
-		c.log.Errorf("Error updating order metadata for order %s: %v", t.ID(), err)
-	}
 
 	// Process the swap for each match by updating the match with swap
 	// details and sending the `init` request to the DEX.
 	// Saving the swap details now makes it possible to resend the `init`
 	// request at a later time if sending it now fails OR to refund the
 	// swap after locktime expires if the trade does not progress as expected.
+	swapped := make([]*db.MetaMatch, len(receipts))
 	for i, receipt := range receipts {
 		match := matches[i]
 		coin := receipt.Coin()
@@ -2550,13 +2557,24 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 			proof.MakerSwap = coinID
 			match.Status = order.MakerSwapCast
 		}
+		swapped[i] = &match.MetaMatch
+	}
 
-		if err := t.db.UpdateMatch(&match.MetaMatch); err != nil {
-			errs.add("error storing swap details in database for match %s, coin %s: %v",
-				match, coinIDString(fromWallet.AssetID, coinID), err)
+	// Store the change coin and the swaps together: with the change coin alone,
+	// a restart would find the coins for a second swap and no first one.
+	if err := t.db.UpdateOrderAndMatches(t.ID(), t.metaData, swapped); err != nil {
+		c.log.Errorf("Error storing order %s with its swaps, storing the swaps alone: %v", t.ID(), err)
+		// The swaps are sent and must be on record, whatever is wrong with the order.
+		for i, m := range swapped {
+			if err := t.db.UpdateMatch(m); err != nil {
+				errs.add("error storing swap details in database for match %s, coin %s: %v",
+					m.MatchID, coinIDString(fromWallet.AssetID, receipts[i].Coin().ID()), err)
+			}
 		}
+	}
 
-		c.sendInitAsync(t, match, coin.ID(), contract)
+	for i, receipt := range receipts {
+		c.sendInitAsync(t, matches[i], receipt.Coin().ID(), receipt.Contract())
 	}
 }
 
@@ -3335,13 +3353,13 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 		var swapCoinID dex.Bytes
 		var matchFailureReason string
 		switch {
-		case match.Side == order.Maker && match.Status == order.MakerSwapCast:
+		case match.Side == order.Maker && match.Status <= order.MakerSwapCast:
 			swapCoinID = dex.Bytes(match.MetaData.Proof.MakerSwap)
 			matchFailureReason = "no valid counterswap received from Taker"
 		case match.Side == order.Maker && match.Status == order.TakerSwapCast && len(match.MetaData.Proof.MakerRedeem) == 0:
 			swapCoinID = dex.Bytes(match.MetaData.Proof.MakerSwap)
 			matchFailureReason = "unable to redeem Taker's swap"
-		case match.Side == order.Taker && match.Status == order.TakerSwapCast:
+		case match.Side == order.Taker && match.Status < order.MakerRedeemed:
 			swapCoinID = dex.Bytes(match.MetaData.Proof.TakerSwap)
 			matchFailureReason = "no valid redemption received from Maker"
 		default:
@@ -3446,12 +3464,15 @@ func (t *trackedTrade) processAuditMsg(msgID uint64, audit *msgjson.Audit) error
 			return
 		}
 
-		// The audit succeeded. Update and store match data.
+		// The audit succeeded. Update and store match data, unless this is a
+		// repeated audit or another contract has been audited since.
 		t.mtx.Lock()
 		auth := &match.MetaData.Proof.Auth
-		auth.AuditStamp, auth.AuditSig = audit.Time, audit.Sig
-		t.notify(newMatchNote(TopicAudit, "", "", db.Data, t, match))
-		err = t.db.UpdateMatch(&match.MetaMatch)
+		if len(auth.AuditSig) == 0 && bytes.Equal(match.MetaData.Proof.CounterContract, audit.Contract) {
+			auth.AuditStamp, auth.AuditSig = audit.Time, audit.Sig
+			t.notify(newMatchNote(TopicAudit, "", "", db.Data, t, match))
+			err = t.db.UpdateMatch(&match.MetaMatch)
+		}
 		t.mtx.Unlock()
 		if err != nil {
 			t.dc.log.Errorf("Error updating database for match %s: %v", match, err)
@@ -3596,9 +3617,31 @@ func (t *trackedTrade) auditContract(match *matchTracker, coinID, contract, txDa
 		return fmt.Errorf("lock time too early. Need %s, got %s", reqLockTime, auditInfo.Expiration)
 	}
 
+	// Not during a tick, which may be about to swap against the contract that it
+	// has just checked the confirmations of.
+	t.tickLock.Lock()
+	defer t.tickLock.Unlock()
 	t.mtx.Lock()
 	defer t.mtx.Unlock()
 	proof := &match.MetaData.Proof
+
+	// The search may have taken long, and audits may be repeated or run at once.
+	// An audit only moves the match forward. As taker, another contract may also
+	// replace the maker's first one as long as ours is not out.
+	expected, counterSwapID := order.NewlyMatched, proof.MakerSwap
+	if match.Side == order.Maker {
+		expected, counterSwapID = order.MakerSwapCast, proof.TakerSwap
+	}
+	if match.Status != expected {
+		if bytes.Equal(counterSwapID, coinID) && bytes.Equal(proof.CounterContract, contract) {
+			return nil // already audited
+		}
+		if match.Side == order.Maker || match.Status != order.MakerSwapCast || len(proof.ContractData) != 0 {
+			return fmt.Errorf("contract coin %v (%s) audited too late: match %s is in status %s with another contract",
+				contractID, contractSymb, match, match.Status)
+		}
+	}
+
 	if match.Side == order.Maker {
 		// Check that the secret hash is correct.
 		if !bytes.Equal(proof.SecretHash, auditInfo.SecretHash) {
@@ -3615,6 +3658,7 @@ func (t *trackedTrade) auditContract(match *matchTracker, coinID, contract, txDa
 	}
 	proof.CounterTxData = txData
 	proof.CounterContract = contract
+	proof.Auth.AuditStamp, proof.Auth.AuditSig = 0, nil // of another audit, if any
 	match.counterSwap = auditInfo
 
 	err = t.db.UpdateMatch(&match.MetaMatch)

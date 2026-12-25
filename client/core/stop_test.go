@@ -84,6 +84,10 @@ func (d *tStopDB) NextBondKeyIndex(uint32) (uint32, error) {
 func (d *tStopDB) AddBond(string, *db.Bond) error  { d.r.log(evStored); return nil }
 func (d *tStopDB) UpdateOrder(*db.MetaOrder) error { d.r.log(evStored); return nil }
 func (d *tStopDB) UpdateMatch(*db.MetaMatch) error { d.r.log(evStored); return nil }
+func (d *tStopDB) UpdateOrderAndMatches(order.OrderID, *db.OrderMetaData, []*db.MetaMatch) error {
+	d.r.log(evStored)
+	return nil
+}
 func (d *tStopDB) UpdateOrderMetaData(order.OrderID, *db.OrderMetaData) error {
 	d.r.log(evStored)
 	return nil
@@ -265,7 +269,7 @@ var tStopCalls = []struct {
 			r.core.schedTradeTick(trade)
 			return nil
 		}
-	}, true, []string{evSent, evStored, evStored}}, // the order's change coin and the match
+	}, true, []string{evSent, evStored}}, // the order's change coin and the match together
 	{"acceleration", func(t *testing.T, r *tStopRig) func() error {
 		trade := r.addTrade(t, order.MakerSwapCast)
 		return func() error {
