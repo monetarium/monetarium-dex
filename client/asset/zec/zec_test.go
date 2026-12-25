@@ -305,7 +305,8 @@ func (c *tRPCClient) RawRequest(ctx context.Context, method string, args []json.
 			Hash:   block.msgBlock.BlockHash().String(),
 			Height: block.height,
 			// Confirmations: block.Confirmations,
-			// Time:          block.Time,
+			Time:              block.msgBlock.Header.Timestamp.Unix(),
+			PreviousBlockHash: block.msgBlock.Header.PrevBlock.String(),
 		})
 	case "gettransaction":
 		if c.getTransactionErr != nil {
@@ -1395,8 +1396,9 @@ func TestPreSwap(t *testing.T) {
 
 func TestConfirmRedemption(t *testing.T) {
 	w, cl, shutdown := tNewWallet()
-	defer shutdown()
+	shutdown() // the block watcher reads the context
 	defer cl.checkEmptiness(t)
+	w.ctx = tCtx
 
 	swapVal := toZats(5)
 
@@ -1438,12 +1440,30 @@ func TestConfirmRedemption(t *testing.T) {
 
 	cl.queueResponse("gettransaction", tErr)
 	cl.queueResponse("gettxout", nil)
+	cl.queueResponse("gettxout", nil) // without the mempool
+	cl.queueResponse("getrawtransaction", dcrjson.NewRPCError(dcrjson.RPCErrorCode(btcjson.ErrRPCNoTxInfo), "no such mempool transaction"))
+	cl.queueResponse("getblock", blockHex(t, dummyTx())) // the last block
 	st, err = w.ConfirmRedemption(coinID, redemption, 0)
 	if err != nil {
 		t.Fatalf("ConfirmRedemption error for spent redemption: %v", err)
 	}
 	if st.Confs != requiredRedeemConfirms {
 		t.Fatalf("wrong confs for spent redemption: %d != %d", st.Confs, requiredRedeemConfirms)
+	}
+
+	// The contract is not audited since a restart.
+	notAudited := &asset.Redemption{Secret: secret}
+	cl.queueResponse("gettransaction", walletTx)
+	st, err = w.ConfirmRedemption(coinID, notAudited, 0)
+	if err != nil {
+		t.Fatalf("ConfirmRedemption error without an audit: %v", err)
+	}
+	if st.Confs != walletTx.Confirmations {
+		t.Fatalf("wrong confs without an audit, %d != %d", st.Confs, walletTx.Confirmations)
+	}
+	cl.queueResponse("gettransaction", tErr)
+	if _, err = w.ConfirmRedemption(coinID, notAudited, 0); !errors.Is(err, tErr) {
+		t.Fatalf("wrong error without an audit and the redeem: %v", err)
 	}
 
 	// Re-submission path is tested by TestRedemption

@@ -60,6 +60,7 @@ const (
 	methodSyncStatus         = "syncstatus"
 	methodGetPeerInfo        = "getpeerinfo"
 	methodWalletInfo         = "walletinfo"
+	methodAbandonTransaction = "abandontransaction"
 )
 
 // rpcWallet implements Wallet functionality using an rpc client to communicate
@@ -736,6 +737,12 @@ func (w *rpcWallet) SignRawTransaction(ctx context.Context, inTx *wire.MsgTx) (*
 func (w *rpcWallet) SendRawTransaction(ctx context.Context, tx *wire.MsgTx, allowHighFees bool) (*chainhash.Hash, error) {
 	hash, err := w.client().SendRawTransaction(ctx, tx, allowHighFees)
 	return hash, translateRPCCancelErr(err)
+}
+
+// AbandonTransaction removes an unmined transaction, and those that spend it,
+// from the wallet.
+func (w *rpcWallet) AbandonTransaction(ctx context.Context, txHash *chainhash.Hash) error {
+	return w.rpcClientRawRequest(ctx, methodAbandonTransaction, anylist{txHash.String()}, nil)
 }
 
 // GetBlockHeader generates a *BlockHeader for the specified block hash. The

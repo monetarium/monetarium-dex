@@ -327,7 +327,7 @@ gets a real signer.
     of 5 and 6 inputs (about 900 and 1100 bytes), the leftover after the contract swept past
     what a change output would call dust at the bumped 1200 atoms/B;
   - a redeem with the maximum fee bump (2.0×) over a network rate of 10 000 atoms/B;
-  - a refund at 10 000 atoms/B from its caller;
+  - a refund at a network rate of 10 000 atoms/B;
   - a send at 10 000 atoms/B;
   - a bond refund at the same network rate of 10 000 atoms/B;
   - orders at a market `MaxFeeRate` of 601, through `FundOrder` and `FundMultiOrder`, which
@@ -595,7 +595,7 @@ at.
   load's rate was 23.1 atoms/B. The swaps paid 24 to 24.1 and the redeems 24.1: the server and
   the driver round the estimate up. The refunds paid 40.3. Sampled every 0.25 s, the estimate
   reads 36 to 40 atoms/B for a few seconds around each block and about 20 to 23 between them,
-  and core picks a refund's rate when a new block makes the contract refundable.
+  and a refund's rate is picked when a new block makes the contract refundable.
 - **`TestLargeSwapUnderLoad`:** 6 runs. Each one refused the 2.1 VAR order at funding and funded
   175 inputs, a swap of 29 040 to 29 053 serialized bytes, which was mined 1 block after its
   broadcast. In the last 3, the swaps paid 24 atoms/B against the load's 23.1. In the first 3,
