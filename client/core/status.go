@@ -4,10 +4,12 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"decred.org/dcrdex/client/asset"
 	"decred.org/dcrdex/dex/msgjson"
@@ -31,31 +33,14 @@ func (c *Core) resolveMatchConflicts(dc *dexConnection, statusConflicts map[orde
 	statusRequests := make([]*msgjson.MatchRequest, 0, len(statusConflicts))
 	for _, conflict := range statusConflicts {
 		for _, match := range conflict.matches {
-			statusRequests = append(statusRequests, &msgjson.MatchRequest{
-				Base:    conflict.trade.Base(),
-				Quote:   conflict.trade.Quote(),
-				MatchID: match.MatchID[:],
-			})
+			statusRequests = append(statusRequests, matchRequest(conflict.trade, match))
 		}
 	}
 
-	var msgStatuses []*msgjson.MatchStatusResult
-	err := sendRequest(dc.WsConn, msgjson.MatchStatusRoute, statusRequests, &msgStatuses, DefaultResponseTimeout)
-	if err == nil && slices.Contains(msgStatuses, nil) {
-		err = errors.New("null match status")
-	}
+	resMap, err := requestMatchStatuses(c.ctx, dc, statusRequests)
 	if err != nil {
-		c.log.Errorf("match_status request error for %s requesting %d match statuses: %v",
-			dc.acct.host, len(statusRequests), err)
+		c.log.Error(err)
 		return
-	}
-
-	// Index the matches by match ID.
-	resMap := make(map[order.MatchID]*msgjson.MatchStatusResult, len(msgStatuses))
-	for _, msgStatus := range msgStatuses {
-		var matchID order.MatchID
-		copy(matchID[:], msgStatus.MatchID)
-		resMap[matchID] = msgStatus
 	}
 
 	var wg sync.WaitGroup
@@ -82,6 +67,156 @@ func (c *Core) resolveMatchConflicts(dc *dexConnection, statusConflicts map[orde
 	}
 
 	wg.Wait()
+}
+
+func matchRequest(trade *trackedTrade, match *matchTracker) *msgjson.MatchRequest {
+	return &msgjson.MatchRequest{
+		Base:    trade.Base(),
+		Quote:   trade.Quote(),
+		MatchID: match.MatchID[:],
+	}
+}
+
+// requestMatchStatuses asks the server for the status of matches. It returns at
+// once if the context ends.
+func requestMatchStatuses(ctx context.Context, dc *dexConnection, reqs []*msgjson.MatchRequest) (map[order.MatchID]*msgjson.MatchStatusResult, error) {
+	var msgStatuses []*msgjson.MatchStatusResult
+	errChan := make(chan error, 1)
+	go func() {
+		errChan <- sendRequest(dc.WsConn, msgjson.MatchStatusRoute, reqs, &msgStatuses, DefaultResponseTimeout)
+	}()
+	var err error
+	select {
+	case err = <-errChan:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	if err == nil && slices.Contains(msgStatuses, nil) {
+		err = errors.New("null match status")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("match_status request error for %s requesting %d match statuses: %w",
+			dc.acct.host, len(reqs), err)
+	}
+
+	// Index the matches by match ID.
+	resMap := make(map[order.MatchID]*msgjson.MatchStatusResult, len(msgStatuses))
+	for _, msgStatus := range msgStatuses {
+		var matchID order.MatchID
+		copy(matchID[:], msgStatus.MatchID)
+		resMap[matchID] = msgStatus
+	}
+	return resMap, nil
+}
+
+// askActiveMatches asks the server, in the background, whether matches that are
+// ready for our swap are still active, and ticks the trade again on an answer. A
+// match that was revoked, or that the server has in another status, is settled
+// as after a login. Without an answer no swap goes out, and the next tick asks
+// again. Only one question runs for a trade at a time.
+//
+// Each match has a question of its own: the server gives no answer at all if it
+// fails for one match, and an answer has the counterparty's transaction, so one
+// for many matches could be too large for the connection.
+//
+// This method accesses match fields and MUST be called with the trackedTrade
+// mutex lock held for reads.
+func (c *Core) askActiveMatches(t *trackedTrade, matches []*matchTracker) {
+	t.activeAskMtx.Lock()
+	defer t.activeAskMtx.Unlock()
+	if t.endActiveAsk != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(c.ctx)
+	t.endActiveAsk = cancel
+
+	statuses := make(map[*matchTracker]order.MatchStatus, len(matches))
+	for _, match := range matches {
+		statuses[match] = match.Status
+	}
+
+	go func() {
+		var answered, revoked bool
+		for match, status := range statuses {
+			asked := time.Now().Round(0) // the wall clock, see knownActive
+			resMap, err := requestMatchStatuses(ctx, t.dc, []*msgjson.MatchRequest{matchRequest(t, match)})
+			if err == nil {
+				answered = true
+				revoked = c.settleActiveMatch(t, match, status, resMap[match.MatchID], asked) || revoked
+				continue
+			}
+			if ctx.Err() == nil {
+				c.log.Errorf("No swap for match %s of order %s yet: %v", match, t.ID(), err)
+			}
+			if srvErr := (*msgjson.Error)(nil); !errors.As(err, &srvErr) {
+				break // no reply, so do not wait for one to each question
+			}
+		}
+
+		t.activeAskMtx.Lock()
+		cancel()
+		t.endActiveAsk = nil
+		t.activeAskMtx.Unlock()
+
+		if !answered || c.ctx.Err() != nil {
+			return
+		}
+		assets, err := c.tick(t)
+		if err != nil {
+			c.log.Errorf("tick error for order %v: %v", t.ID(), err)
+		}
+		if revoked {
+			assets.count(t.fromAssetID) // for the unlocked coins
+		}
+		c.updateBalances(assets)
+	}()
+}
+
+// stopActiveAsk ends the running question of askActiveMatches, if any.
+func (t *trackedTrade) stopActiveAsk() {
+	t.activeAskMtx.Lock()
+	defer t.activeAskMtx.Unlock()
+	if t.endActiveAsk != nil {
+		t.endActiveAsk()
+	}
+}
+
+// settleActiveMatch handles the server's answer about a match, nil if it does
+// not list the match. status was ours at the time of asking. The return is
+// whether this has revoked the match.
+func (c *Core) settleActiveMatch(t *trackedTrade, match *matchTracker, status order.MatchStatus,
+	srvData *msgjson.MatchStatusResult, asked time.Time) (revoked bool) {
+
+	release, err := c.holdStop() // a revoked match is stored
+	if err != nil {
+		return false
+	}
+	defer release()
+
+	t.mtx.Lock()
+	defer t.mtx.Unlock()
+	if match.Status != status || match.MetaData.Proof.IsRevoked() {
+		return false // it has moved on meanwhile
+	}
+	fromServer := false
+	switch {
+	case srvData == nil:
+		c.log.Errorf("Server did not report a status for match before our swap. %s", statusResolutionID(t.dc, t, match))
+	case srvData.Active && order.MatchStatus(srvData.Status) == status:
+		match.exceptionMtx.Lock()
+		match.activeAsked = asked
+		match.exceptionMtx.Unlock()
+		return false
+	case !srvData.Active && order.MatchStatus(srvData.Status) < order.MatchComplete:
+		fromServer = true
+	default:
+		c.resolveConflictWithServerData(t.dc, t, match, srvData)
+		if !match.MetaData.Proof.IsRevoked() {
+			return false
+		}
+	}
+	_ = t.revokeMatch(match.MatchID, fromServer) // errors only for an unknown match
+	return true
 }
 
 // The matchConflictResolver is unique to a MatchStatus pair and handles

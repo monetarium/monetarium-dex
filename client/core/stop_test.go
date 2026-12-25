@@ -198,8 +198,9 @@ func (r *tStopRig) addTrade(t *testing.T, status order.MatchStatus) *trackedTrad
 		r.core.db, r.queue, wallets, nil, r.core.notify, r.core.formatDetails)
 	trade.readyToTick = true
 	match := &matchTracker{
-		prefix: trade.Prefix(),
-		trade:  trade.Trade(),
+		prefix:      trade.Prefix(),
+		trade:       trade.Trade(),
+		activeAsked: time.Now(),
 		MetaMatch: db.MetaMatch{
 			MetaData: &db.MatchMetaData{Proof: db.MatchProof{Auth: db.MatchAuth{MatchStamp: uint64(time.Now().UnixMilli())}}},
 			UserMatch: &order.UserMatch{

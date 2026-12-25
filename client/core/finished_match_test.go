@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"decred.org/dcrdex/client/db"
 	"decred.org/dcrdex/client/db/bolt"
@@ -51,6 +52,7 @@ func (a *tAudit) restart(t *testing.T) *trackedTrade {
 	tracker.changeLocked, tracker.readyToTick = true, true
 	for _, m := range tracker.matches {
 		m.counterSwap = a.to.auditInfo
+		m.activeAsked = time.Now()
 	}
 	a.rig.dc.trades = trackers
 	return tracker

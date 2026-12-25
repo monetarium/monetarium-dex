@@ -8825,6 +8825,7 @@ func (c *Core) handleConnectEvent(dc *dexConnection, status comms.ConnectionStat
 		atomic.AddUint32(&dc.connLosses, 1) // before the matches are flagged
 		for _, tracker := range dc.trackedTrades() {
 			tracker.setSelfGoverned(true) // reconnect handles unflagging based on fresh market config
+			tracker.stopActiveAsk()
 
 			tracker.mtx.RLock()
 			for _, match := range tracker.matches {

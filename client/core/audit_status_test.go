@@ -65,6 +65,8 @@ func newTAudit(t *testing.T, side order.MatchSide, status order.MatchStatus) *tA
 	match := &matchTracker{
 		prefix: lo.Prefix(),
 		trade:  lo.Trade(),
+		// The server has just said so. TestAskBeforeSwap has the question.
+		activeAsked: time.Now(),
 		MetaMatch: db.MetaMatch{
 			MetaData: &db.MatchMetaData{
 				DEX:   rig.dc.acct.host,

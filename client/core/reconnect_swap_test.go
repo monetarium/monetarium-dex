@@ -267,6 +267,7 @@ func TestNoSwapForMatchMadeWhileAway(t *testing.T) {
 					t.Fatal(err)
 				}
 				a.match = a.tracker.matches[m.MatchID]
+				a.match.activeAsked = time.Now()
 				if side == order.Taker {
 					a.audit(t, false)
 				}
