@@ -271,53 +271,41 @@ type tSpentRater struct{ *tSpentWallet }
 
 func (w *tSpentRater) FeeRate() uint64 { return tMaxFeeRate }
 
-// TestRefundOfUnminedSwap checks that a wallet that does not find our swap, for
-// example because it has left the mempool unmined, does not end the attempts to
+// TestRefundOfUnminedSwap checks that a wallet that does not find our swap, since
+// it has left the mempool unmined or its spend has, does not end the attempts to
 // refund it. They are five minutes apart, and a taker looks for the maker's
-// redemption meanwhile.
+// redemption meanwhile, again when a search has failed.
 func TestRefundOfUnminedSwap(t *testing.T) {
 	for _, tt := range []struct {
-		side  order.MatchSide
-		spent bool
-		confs int32
-		err   error
-		again bool
+		side   order.MatchSide
+		status order.MatchStatus
 	}{
-		{side: order.Taker, spent: true, again: true},             // over RPC
-		{side: order.Taker, again: true},                          // over SPV
-		{side: order.Taker, err: errors.New("test"), again: true}, // it cannot tell
-		{side: order.Taker, spent: true, confs: 1},
-		{side: order.Maker, spent: true, again: true},
+		{order.Taker, order.TakerSwapCast},
+		{order.Maker, order.MakerSwapCast},
 	} {
-		status := order.TakerSwapCast
-		if tt.side == order.Maker {
-			status = order.MakerSwapCast
-		}
-		a := newTAudit(t, tt.side, status)
-		proof := &a.match.MetaData.Proof
-		swap := []byte(proof.TakerSwap)
-		if tt.side == order.Maker {
-			swap = proof.MakerSwap
-		}
+		a := newTAudit(t, tt.side, tt.status)
 		a.from.contractExpired, a.from.refundErr = true, asset.CoinNotFoundError
-		a.from.setConfs(swap, uint32(tt.confs), tt.err)
 		w := &tRefundCounter{tSpentRater: &tSpentRater{&tSpentWallet{TXCWallet: a.from}}}
-		if tt.spent {
-			w.spent = swap
+		if tt.side == order.Taker {
+			proof := &a.match.MetaData.Proof
+			w.spent, proof.SelfRevoked = dex.Bytes(proof.TakerSwap), true
 		}
 		a.tracker.wallets.fromWallet.Wallet = w
 		for i := 0; i < 3; i++ {
 			a.rig.core.tick(a.tracker) // returns the maker's refund error
 		}
-		searched := a.tickUntil(t, func() bool { return tt.side == order.Maker || w.searches.Load() != 0 })
+		searched := a.tickUntil(t, func() bool { return tt.side == order.Maker || w.searches.Load() > 1 })
 		if w.refunds != 1 || !searched {
-			t.Errorf("%+v: %d attempts to refund, %d searches in three ticks", tt, w.refunds, w.searches.Load())
+			t.Errorf("%s: %d attempts to refund, %d searches", tt.side, w.refunds, w.searches.Load())
+		}
+		if wait := time.Until(a.match.nextRefund); wait < 4*time.Minute || wait > 5*time.Minute {
+			t.Errorf("%s: the next attempt is in %s", tt.side, wait)
 		}
 		a.from.refundErr, a.from.refundCoin = nil, encode.RandomBytes(36) // mined
 		a.match.nextRefund = time.Now()
 		a.rig.core.tick(a.tracker)
-		if (len(proof.RefundCoin) != 0) != tt.again {
-			t.Errorf("%+v: refund %x once the swap is mined", tt, proof.RefundCoin)
+		if len(a.match.MetaData.Proof.RefundCoin) == 0 {
+			t.Errorf("%s: not refunded once the swap is mined", tt.side)
 		}
 	}
 }
