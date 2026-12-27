@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"testing"
 
+	"decred.org/dcrdex/client/asset"
+	"decred.org/dcrdex/dex"
 	dexbtc "decred.org/dcrdex/dex/networks/btc"
 	dexltc "decred.org/dcrdex/dex/networks/ltc"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -44,7 +47,8 @@ func testSendSizeByRecipient(t *testing.T, segwit bool, walletType string) {
 		p2pkh, _ := btcutil.NewAddressPubKeyHash(hash20, coin.params)
 		p2wsh, _ := btcutil.NewAddressWitnessScriptHash(hash32, coin.params)
 		p2tr, _ := btcutil.NewAddressTaproot(hash32, coin.params)
-		p2pk, _ := btcutil.NewAddressPubKey(pubKey.SerializeUncompressed(), coin.params)
+		p2pk, _ := btcutil.NewAddressPubKey(pubKey.SerializeCompressed(), coin.params)
+		p2pkLong, _ := btcutil.NewAddressPubKey(pubKey.SerializeUncompressed(), coin.params)
 		for _, to := range []struct {
 			name string
 			addr btcutil.Address
@@ -55,7 +59,8 @@ func testSendSizeByRecipient(t *testing.T, segwit bool, walletType string) {
 			{"P2PKH", p2pkh, dexbtc.P2PKHOutputSize},
 			{"P2WSH", p2wsh, dexbtc.P2WSHOutputSize},
 			{"P2TR", p2tr, dexbtc.P2WSHOutputSize}, // the same size
-			{"P2PK", p2pk, dexbtc.TxOutOverhead + 1 + 65 + 1},
+			{"P2PK", p2pk, dexbtc.TxOutOverhead + 1 + 33 + 1},
+			{"uncompressed P2PK", p2pkLong, dexbtc.TxOutOverhead + 1 + 65 + 1},
 		} {
 			fee := (dexbtc.MinimumTxOverhead + coin.txExtra + to.size + changeSize + inputSize) * feeRate
 			for _, tt := range []struct {
@@ -108,6 +113,62 @@ func testSendSizeByRecipient(t *testing.T, segwit bool, walletType string) {
 				if change != tt.change {
 					t.Fatalf("%s: change %d, want %d", name, change, tt.change)
 				}
+			}
+		}
+	}
+}
+
+// tNoNodeWallet is a custom wallet without a node.
+type tNoNodeWallet struct{ CustomWallet }
+
+// TestSendSizeEveryWalletType checks the size a send is priced at, with the
+// change needed whole for the reserves, on a wallet of each type as NewWallet
+// makes it.
+func TestSendSizeEveryWalletType(t *testing.T) {
+	const custom = "custom"
+	customWalletConstructors[custom] = func(map[string]string, *chaincfg.Params) (CustomWallet, error) {
+		return &tNoNodeWallet{}, nil
+	}
+	defer delete(customWalletConstructors, custom)
+
+	const feeRate, balance, val = 20, uint64(100_000_000), uint64(70_000_000)
+	ownScript, _ := txscript.PayToAddrScript(btcAddr(true))
+	p2tr, _ := btcutil.NewAddressTaproot(randBytes(32), &chaincfg.MainNetParams)
+	p2trScript, _ := txscript.PayToAddrScript(p2tr)
+	p2pkh, _ := txscript.PayToAddrScript(btcAddr(false))
+	exx := append([]byte{0xe0}, p2pkh...) // Firo's exchange address, one byte over P2PKH
+
+	for _, walletType := range []string{walletTypeRPC, walletTypeSPV, walletTypeElectrum, custom} {
+		w, err := NewWallet(&asset.WalletConfig{
+			Type:     walletType,
+			DataDir:  t.TempDir(),
+			Settings: map[string]string{"rpcuser": "u", "rpcpassword": "p", "rpcport": "1"},
+			Emit:     asset.NewWalletEmitter(make(chan asset.WalletNotification, 1), BipID, tLogger),
+		}, tLogger, dex.Mainnet)
+		if err != nil {
+			t.Fatalf("%s: %v", walletType, err)
+		}
+		var btc *baseWallet
+		switch w := w.(type) {
+		case *ExchangeWalletAccelerator:
+			btc = w.baseWallet
+		case *ExchangeWalletSPV:
+			btc = w.baseWallet
+		case *ExchangeWalletElectrum:
+			btc = w.baseWallet
+		case *ExchangeWalletCustom:
+			btc = w.baseWallet
+		}
+		btc.cm.listUnspent = func() ([]*ListUnspentResult, error) {
+			return []*ListUnspentResult{{TxID: tTxID, Amount: toBTC(balance), Confirmations: 1,
+				ScriptPubKey: ownScript, SafePtr: boolPtr(true), Spendable: true}}, nil
+		}
+		btc.bondReserves.Store(balance - val)
+		for _, pkScript := range [][]byte{p2trScript, exx} {
+			size := uint64(dexbtc.MinimumTxOverhead + dexbtc.TxOutOverhead + len(pkScript) + dexbtc.P2WPKHOutputSize)
+			_, _, _, baseSize, err := btc.fundSend(pkScript, val, feeRate, true)
+			if err != nil || baseSize != size {
+				t.Fatalf("%s: size %d, error %v, want %d", walletType, baseSize, err, size)
 			}
 		}
 	}
