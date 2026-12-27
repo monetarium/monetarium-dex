@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"decred.org/dcrdex/client/asset"
@@ -115,8 +116,8 @@ func requestMatchStatuses(ctx context.Context, dc *dexConnection, reqs []*msgjso
 // as after a login. Without an answer no swap goes out, and the next tick asks
 // again. Only one question runs for a trade at a time.
 //
-// Each match has a question of its own: the server gives no answer at all if it
-// fails for one match, and an answer has the counterparty's transaction, so one
+// Each match has a question of its own: the server gives no answer at all if its
+// DB fails for one match, and an answer has the counterparty's transaction, so one
 // for many matches could be too large for the connection.
 //
 // This method accesses match fields and MUST be called with the trackedTrade
@@ -201,7 +202,7 @@ func (c *Core) settleActiveMatch(t *trackedTrade, match *matchTracker, status or
 	fromServer := false
 	switch {
 	case srvData == nil:
-		c.log.Errorf("Server did not report a status for match before our swap. %s", statusResolutionID(t.dc, t, match))
+		c.log.Errorf("Server did not report a status for the match. %s", statusResolutionID(t.dc, t, match))
 	case srvData.Active && order.MatchStatus(srvData.Status) == status:
 		match.exceptionMtx.Lock()
 		match.activeAsked = asked
@@ -280,6 +281,12 @@ func (c *Core) resolveConflictWithServerData(dc *dexConnection, trade *trackedTr
 
 	logID := statusResolutionID(dc, trade, match)
 
+	if txDataMissing(match, srvData) {
+		c.log.Warnf("The server has no transaction for the counterparty's contract yet. %s", logID)
+		c.askForTxDataLater(dc, trade, match)
+		return
+	}
+
 	if resolver := conflictResolver(match.Status, srvStatus); resolver != nil {
 		resolver(dc, trade, match, srvData)
 	} else {
@@ -296,6 +303,69 @@ func (c *Core) resolveConflictWithServerData(dc *dexConnection, trade *trackedTr
 	if err != nil {
 		c.log.Errorf("error updating database after successful match resolution for %s: %v", logID, err)
 	}
+}
+
+// txDataMissing is whether we missed the audit of the counterparty's contract, and
+// the server has the contract now, but not its transaction: its node failed, or
+// was slow. The match has to wait for it, though our wallet might find the
+// contract by itself: only the audit stores the transaction, and without it the
+// wallet might not find the contract after a restart.
+func txDataMissing(match *matchTracker, srvData *msgjson.MatchStatusResult) bool {
+	switch ours, servers := match.Status, order.MatchStatus(srvData.Status); {
+	case match.Side == order.Taker && ours == order.NewlyMatched && servers == order.MakerSwapCast:
+		return len(srvData.MakerContract) != 0 && len(srvData.MakerTxData) == 0
+	case match.Side == order.Maker && ours == order.MakerSwapCast && servers == order.TakerSwapCast:
+		return len(srvData.TakerContract) != 0 && len(srvData.TakerTxData) == 0
+	}
+	return false
+}
+
+// txDataRetry is how long after an answer without the counterparty's transaction
+// the server is asked again.
+var txDataRetry = 30 * time.Second
+
+// askForTxDataLater asks the server for the status of a match once more, unless
+// the match has moved on by then, and again if the request fails. After a lost
+// connection or a logout it is the next login that asks.
+//
+// This method MUST be called with the trackedTrade mutex lock held.
+func (c *Core) askForTxDataLater(dc *dexConnection, trade *trackedTrade, match *matchTracker) {
+	match.txDataWaits++
+	wait, status, retry := match.txDataWaits, match.Status, time.After(txDataRetry)
+	connLosses := atomic.LoadUint32(&dc.connLosses)
+	loggedOut := func() bool {
+		return atomic.LoadUint32(&dc.connLosses) != connLosses || !dc.acct.authed() || dc.acct.locked()
+	}
+	go func() {
+		select {
+		case <-retry:
+		case <-c.ctx.Done():
+			return
+		}
+		trade.mtx.Lock()
+		movedOn := match.Status != status || match.MetaData.Proof.IsRevoked()
+		last := match.txDataWaits == wait
+		trade.mtx.Unlock()
+		if movedOn || !last || loggedOut() {
+			return
+		}
+		asked := time.Now().Round(0)
+		resMap, err := requestMatchStatuses(c.ctx, dc, []*msgjson.MatchRequest{matchRequest(trade, match)})
+		if err != nil {
+			c.log.Error(err)
+			if c.ctx.Err() == nil && !loggedOut() {
+				trade.mtx.Lock()
+				if match.Status == status && !match.MetaData.Proof.IsRevoked() {
+					c.askForTxDataLater(dc, trade, match)
+				}
+				trade.mtx.Unlock()
+			}
+			return
+		}
+		if c.settleActiveMatch(trade, match, status, resMap[match.MatchID], asked) {
+			c.updateBalances(assetMap{trade.Base(): struct{}{}, trade.Quote(): struct{}{}})
+		}
+	}()
 }
 
 // resolveMissedMakerAudit is a matchConflictResolver to handle the case when

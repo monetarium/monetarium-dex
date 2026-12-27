@@ -8428,7 +8428,10 @@ func TestMatchStatusResolution(t *testing.T) {
 			tMatchResults.MakerContract = tBytes
 			tMatchResults.MakerSwap = tCoinID
 		}
-		if status == order.MakerSwapCast || status == order.TakerSwapCast {
+		switch status {
+		case order.MakerSwapCast:
+			tMatchResults.MakerTxData = tTxData
+		case order.TakerSwapCast:
 			tMatchResults.TakerTxData = tTxData
 		}
 		if status >= order.TakerSwapCast {
@@ -8476,7 +8479,11 @@ func TestMatchStatusResolution(t *testing.T) {
 			t.Fatalf("unexpected authDEX error: %v", err)
 		}
 		for i := 0; i < tt.countStatusUpdates; i++ {
-			<-rig.db.updateMatchChan
+			select {
+			case <-rig.db.updateMatchChan:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("(%s) %d match updates, want %d", testName(tt), i, tt.countStatusUpdates)
+			}
 		}
 		rig.db.updateMatchChan = nil
 		trade.mtx.Lock()
@@ -8520,6 +8527,24 @@ func TestMatchStatusResolution(t *testing.T) {
 		}
 		if match.MetaData.Proof.SelfRevoked {
 			t.Fatalf("(%s) match self-revoked during forward resolution", testName(tt))
+		}
+	}
+
+	// A contract that comes without its transaction changes nothing. The next
+	// login asks again, and the contract is audited once the transaction is there.
+	for _, tt := range forwardResolvers[:2] {
+		running := auditsRunning()
+		newStatus := runTest(&test{ours: tt.ours, servers: tt.servers, side: tt.side, tweaker: func() {
+			tMatchResults.MakerTxData, tMatchResults.TakerTxData = nil, nil
+		}})
+		waitForAudits(t, running)
+		trade.mtx.RLock()
+		if newStatus != tt.ours || match.Status != tt.ours || match.MetaData.Proof.IsRevoked() {
+			t.Errorf("(%s) without the transaction: status %v, revoked %t", testName(tt), match.Status, match.MetaData.Proof.IsRevoked())
+		}
+		trade.mtx.RUnlock()
+		if newStatus = runTest(tt); newStatus != tt.servers {
+			t.Errorf("(%s) with the transaction: status %v", testName(tt), newStatus)
 		}
 	}
 

@@ -9,9 +9,14 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -427,9 +432,41 @@ var tDexPubKeyBytes = []byte{
 
 var tRoutes = make(map[string]comms.MsgHandler)
 
+// tLogLines has what was logged since its last reset.
+type tLogLines struct {
+	mtx   sync.Mutex
+	lines []string
+}
+
+var tLog tLogLines
+
+func (l *tLogLines) Write(line []byte) (int, error) {
+	l.mtx.Lock()
+	defer l.mtx.Unlock()
+	l.lines = append(l.lines, string(line))
+	return len(line), nil
+}
+
+func (l *tLogLines) reset() {
+	l.mtx.Lock()
+	defer l.mtx.Unlock()
+	l.lines = nil
+}
+
+func (l *tLogLines) with(part string) (lines []string) {
+	l.mtx.Lock()
+	defer l.mtx.Unlock()
+	for _, line := range l.lines {
+		if strings.Contains(line, part) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
 func TestMain(m *testing.M) {
 	doIt := func() int {
-		UseLogger(dex.StdOutLogger("AUTH_TEST", dex.LevelTrace))
+		UseLogger(dex.NewLogger("AUTH_TEST", dex.LevelTrace, io.MultiWriter(os.Stdout, &tLog)))
 		ctx, shutdown := context.WithCancel(context.Background())
 		defer shutdown()
 		storage := &TStorage{}
@@ -1489,6 +1526,708 @@ func TestMatchStatus(t *testing.T) {
 	msgErr := rig.mgr.handleMatchStatus(user.conn, req)
 	if msgErr == nil {
 		t.Fatalf("no error for bad match ID")
+	}
+}
+
+// tTxLookups is a source of tx data that hangs until it is released.
+type tTxLookups struct {
+	running atomic.Int32
+	started chan struct{}
+	release chan struct{}
+}
+
+func (l *tTxLookups) txData([]byte) ([]byte, error) {
+	l.running.Add(1)
+	defer l.running.Add(-1)
+	l.started <- struct{}{}
+	<-l.release
+	return []byte{0x02}, nil
+}
+
+// TestMatchStatusNodeDown checks that a match_status request is answered without
+// the transaction if the asset's node fails, hangs or is slow, that it holds up a
+// request only for a short time, and that only one lookup of the coin runs.
+func TestMatchStatusNodeDown(t *testing.T) {
+	const takerAsset, makerAsset, otherAsset = 42, 0, 2
+	user := tNewUser(t)
+	rig.signer.sig = user.randomSignature()
+	connectUser(t, user)
+	statuses, sources, timeout := rig.storage.matchStatuses, rig.mgr.txDataSources, txLookupTimeout
+	txLookupTimeout = 200 * time.Millisecond
+	defer func() {
+		rig.storage.matchStatuses, rig.mgr.txDataSources, txLookupTimeout = statuses, sources, timeout
+	}()
+
+	ask := func(t *testing.T, quote uint32) (txData []byte, took time.Duration) {
+		t.Helper()
+		req, _ := msgjson.NewRequest(1, msgjson.MatchStatusRoute,
+			[]msgjson.MatchRequest{{Base: takerAsset, Quote: quote, MatchID: encode.RandomBytes(32)}})
+		began := time.Now()
+		if msgErr := rig.mgr.handleMatchStatus(user.conn, req); msgErr != nil {
+			t.Fatalf("handleMatchStatus error: %v", msgErr)
+		}
+		took = time.Since(began)
+		var results []*msgjson.MatchStatusResult
+		if err := user.conn.getSend().UnmarshalResult(&results); err != nil {
+			t.Fatal(err)
+		}
+		if len(results) != len(rig.storage.matchStatuses) {
+			t.Fatalf("%d results, want %d", len(results), len(rig.storage.matchStatuses))
+		}
+		for _, result := range results {
+			if !result.Active {
+				t.Errorf("result %+v", result)
+			}
+			txData = append(append(txData, result.MakerTxData...), result.TakerTxData...)
+		}
+		return txData, took
+	}
+
+	for _, status := range []*db.MatchStatus{
+		{Status: order.MakerSwapCast, IsTaker: true, TakerSell: true, Active: true, MakerSwap: randBytes(36)},
+		{Status: order.TakerSwapCast, IsMaker: true, Active: true, TakerSwap: randBytes(36)},
+	} {
+		t.Run(status.Status.String(), func(t *testing.T) {
+			rig.storage.matchStatuses = []*db.MatchStatus{status}
+			hung := &tTxLookups{started: make(chan struct{}, 10), release: make(chan struct{})}
+			rig.mgr.txDataSources = map[uint32]TxDataSource{
+				makerAsset: func([]byte) ([]byte, error) { return nil, errors.New("test error") },
+				otherAsset: func([]byte) ([]byte, error) { return []byte{0x03}, nil },
+			}
+			if txData, _ := ask(t, makerAsset); len(txData) != 0 {
+				t.Fatalf("tx data %x from a failed lookup", txData)
+			}
+			rig.mgr.txDataSources[makerAsset] = func([]byte) ([]byte, error) { panic("test panic") }
+			if txData, _ := ask(t, makerAsset); len(txData) != 0 {
+				t.Fatalf("tx data %x from a lookup that panics", txData)
+			}
+
+			// The time limit is for all matches of a request together.
+			const matches, lookupTime = 50, 20 * time.Millisecond
+			rig.storage.matchStatuses = nil
+			for range matches {
+				other := *status
+				other.MakerSwap, other.TakerSwap = randBytes(len(status.MakerSwap)), randBytes(len(status.TakerSwap))
+				rig.storage.matchStatuses = append(rig.storage.matchStatuses, &other)
+			}
+			rig.mgr.txDataSources[makerAsset] = func([]byte) ([]byte, error) {
+				time.Sleep(lookupTime)
+				return []byte{0x04}, nil
+			}
+			if txData, took := ask(t, makerAsset); len(txData) == 0 || len(txData) > int(txLookupTimeout/lookupTime) || took >= matches*lookupTime {
+				t.Errorf("%d transactions from a slow node after %v", len(txData), took)
+			}
+			waitTxLookups(t, 0) // the last one may still run
+			rig.storage.matchStatuses = []*db.MatchStatus{status}
+
+			// The coin's lookup hangs, and is not late yet.
+			rig.mgr.txDataSources[makerAsset] = hung.txData
+			coinID := append(status.MakerSwap, status.TakerSwap...)
+			earlier, giveUp := context.WithCancel(context.Background())
+			defer giveUp()
+			go rig.mgr.getTxData(earlier, user.acctID, makerAsset, coinID)
+			<-hung.started
+			hung.started <- struct{}{}
+			ctx, cancel := context.WithTimeout(context.Background(), txLookupTimeout/4)
+			defer cancel()
+			if _, err := rig.mgr.getTxData(ctx, user.acctID, makerAsset, coinID); err == nil {
+				t.Error("tx data while a lookup hangs")
+			}
+			if txData, took := ask(t, makerAsset); len(txData) != 0 || took > 5*time.Second {
+				t.Errorf("tx data %x after %v while a lookup hangs", txData, took)
+			}
+			for range 5 { // now it is late
+				if txData, took := ask(t, makerAsset); len(txData) != 0 || took >= txLookupTimeout {
+					t.Errorf("tx data %x after %v while a lookup is late", txData, took)
+				}
+			}
+			if n := hung.running.Load(); n != 1 || len(hung.started) != 1 {
+				t.Errorf("%d lookups running, %d started, want 1", n, len(hung.started))
+			}
+			if txData, _ := ask(t, otherAsset); !bytes.Equal(txData, []byte{0x03}) {
+				t.Errorf("tx data %x of another asset", txData)
+			}
+
+			// The late result is there for the next request.
+			giveUp()
+			close(hung.release)
+			waitTxLookups(t, 0)
+			if txData, _ := ask(t, makerAsset); !bytes.Equal(txData, []byte{0x02}) || len(hung.started) != 1 {
+				t.Errorf("tx data %x once the node is back, %d lookups", txData, len(hung.started))
+			}
+		})
+	}
+}
+
+// TestLateTxLookup checks that the client whose own lookup hangs gets its answer in
+// time, that no more lookups start meanwhile, and that one that fails in the end is
+// not taken for a result.
+func TestLateTxLookup(t *testing.T) {
+	sources, timeout := rig.mgr.txDataSources, txLookupTimeout
+	if timeout != 2*time.Second { // the client's other messages wait as long
+		t.Errorf("a request waits for %v", timeout)
+	}
+	txLookupTimeout = 100 * time.Millisecond
+	defer func() { rig.mgr.txDataSources, txLookupTimeout = sources, timeout }()
+	for name, end := range map[string]func() ([]byte, error){
+		"error": func() ([]byte, error) { return nil, errors.New("test error") },
+		"panic": func() ([]byte, error) { panic("test panic") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var lookups atomic.Int32
+			release, coinID := make(chan struct{}), randBytes(36)
+			rig.mgr.txDataSources = map[uint32]TxDataSource{0: func([]byte) ([]byte, error) {
+				if lookups.Add(1) == 1 {
+					<-release
+					return end()
+				}
+				return []byte{0x05}, nil
+			}}
+			for range 3 {
+				ctx, cancel := context.WithTimeout(context.Background(), txLookupTimeout)
+				answer := make(chan error, 1)
+				go func() {
+					_, err := rig.mgr.getTxData(ctx, account.AccountID{}, 0, coinID)
+					answer <- err
+				}()
+				select {
+				case err := <-answer:
+					if err == nil {
+						t.Error("no error while the lookup hangs")
+					}
+				case <-time.After(5 * time.Second):
+					t.Error("no answer while the lookup hangs")
+				}
+				cancel()
+			}
+			if n := lookups.Load(); n != 1 {
+				t.Errorf("%d lookups, want 1", n)
+			}
+
+			close(release)
+			var txData []byte
+			for range 100 {
+				if txData, _ = rig.mgr.getTxData(context.Background(), account.AccountID{}, 0, coinID); len(txData) != 0 {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if !bytes.Equal(txData, []byte{0x05}) {
+				t.Errorf("tx data %x after a late %s", txData, name)
+			}
+		})
+	}
+}
+
+// TestKeepLateTx checks how a full store makes room.
+func TestKeepLateTx(t *testing.T) {
+	const mb = 1 << 20
+	one, other := account.AccountID{1}, account.AccountID{2}
+	var mgr *AuthManager
+	reset := func() {
+		mgr = &AuthManager{
+			lateTxs:     make(map[account.AccountID]map[string][]byte),
+			lateTxsSize: make(map[account.AccountID]int),
+		}
+	}
+	// keep keeps transactions that take size bytes each with their coins.
+	keep := func(user account.AccountID, size int, coins ...string) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for _, coin := range coins {
+				mgr.keepLateTx(user, coin, make([]byte, size-len(coin)))
+			}
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("no end to making room")
+		}
+	}
+	check := func(name string, user account.AccountID, wantTxs, wantTotal int) {
+		t.Helper()
+		if n := len(mgr.lateTxs[user]); n != wantTxs {
+			t.Errorf("%s: %d transactions of the user kept, want %d", name, n, wantTxs)
+		}
+		var total int
+		for holder, txs := range mgr.lateTxs {
+			var size int
+			for coin, txData := range txs {
+				size += len(coin) + len(txData)
+			}
+			if size == 0 || size != mgr.lateTxsSize[holder] {
+				t.Errorf("%s: %d bytes kept for a user, counted %d", name, size, mgr.lateTxsSize[holder])
+			}
+			total += size
+		}
+		if total != wantTotal || len(mgr.lateTxs) != len(mgr.lateTxsSize) {
+			t.Errorf("%s: %d bytes kept in all, want %d", name, total, wantTotal)
+		}
+	}
+
+	reset()
+	keep(one, 4*mb, "a", "b", "c", "d")
+	check("exact fit", one, 4, 16*mb)
+	keep(one, 4*mb, "e")
+	check("one more", one, 4, 16*mb)
+	keep(one, 4*mb, "e")
+	check("the same again", one, 4, 16*mb)
+
+	reset()
+	keep(one, 300, "a", "b", "c", "d", "e", "f")
+	keep(other, 4*mb, "a", "b", "c", "d")
+	check("bytes count, not transactions", one, 6, 12*mb+6*300)
+
+	reset()
+	keep(one, 300, "a")
+	keep(other, 4*mb-75, "a", "b", "c", "d") // now it is full
+	keep(one, 300, "b")
+	check("not the user's own first", one, 2, 12*mb-3*75+2*300)
+
+	reset()
+	for i := range 32 {
+		keep(account.AccountID{3, byte(i)}, mb/2, "a")
+	}
+	keep(one, 4*mb, "a")
+	check("many users make room", one, 1, 16*mb)
+}
+
+// TestLateTxsKept checks that transactions that come too late are kept, up to 16 MB
+// in all, and only those, and that the user who holds the most makes room.
+func TestLateTxsKept(t *testing.T) {
+	sources, late, sizes := rig.mgr.txDataSources, rig.mgr.lateTxs, rig.mgr.lateTxsSize
+	defer func() { rig.mgr.txDataSources, rig.mgr.lateTxs, rig.mgr.lateTxsSize = sources, late, sizes }()
+	rig.mgr.lateTxs, rig.mgr.lateTxsSize = make(map[account.AccountID]map[string][]byte), make(map[account.AccountID]int)
+	started, release := make(chan struct{}), make(chan struct{})
+	data := make(map[string][]byte)
+	node := map[uint32]TxDataSource{0: func(coinID []byte) ([]byte, error) {
+		started <- struct{}{}
+		<-release
+		return data[string(coinID)], nil
+	}}
+	noTx := func([]byte) ([]byte, error) { return nil, errors.New("test error") }
+	noNode := map[uint32]TxDataSource{0: noTx, 1: noTx}
+	lookUp := func(user account.AccountID, dataSize int, tooLate bool) []byte {
+		t.Helper()
+		rig.mgr.txDataSources = node
+		coinID := randBytes(36)
+		data[string(coinID)] = append(randBytes(36), make([]byte, dataSize-36)...)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		answer := make(chan error, 1)
+		go func() {
+			_, err := rig.mgr.getTxData(ctx, user, 0, coinID)
+			answer <- err
+		}()
+		<-started
+		if tooLate {
+			cancel()
+			if err := <-answer; err == nil {
+				t.Fatal("no error from a late lookup")
+			}
+		}
+		release <- struct{}{}
+		if !tooLate {
+			if err := <-answer; err != nil {
+				t.Fatal(err)
+			}
+		}
+		waitTxLookups(t, 0)
+		return coinID
+	}
+	kept := func(user account.AccountID, coinIDs ...[]byte) (n int) {
+		t.Helper()
+		rig.mgr.txDataSources = noNode
+		for _, coinID := range coinIDs {
+			txData, err := rig.mgr.getTxData(context.Background(), user, 0, coinID)
+			if err != nil {
+				continue
+			}
+			if !bytes.Equal(txData, data[string(coinID)]) {
+				t.Fatalf("%d bytes of tx data, want %d", len(txData), len(data[string(coinID)]))
+			}
+			n++
+		}
+		waitTxLookups(t, 0)
+		return n
+	}
+
+	one, other := account.AccountID(randBytes(32)), account.AccountID(randBytes(32))
+	if n := kept(one, lookUp(one, 300, false)); n != 0 {
+		t.Fatal("a transaction kept that was not late")
+	}
+	var small, large [][]byte
+	for range 100 {
+		small = append(small, lookUp(one, 300, true))
+	}
+	if n := kept(one, small...); n != len(small) {
+		t.Fatalf("%d transactions kept, want %d", n, len(small))
+	}
+	if _, err := rig.mgr.getTxData(context.Background(), one, 1, small[0]); err == nil {
+		t.Error("a transaction of another asset")
+	}
+	others := [][]byte{lookUp(other, 300, true), lookUp(other, 2<<20, true)}
+	for range 60 {
+		large = append(large, lookUp(one, 3<<19, true))
+	}
+	if n := kept(other, others...); n != len(others) {
+		t.Errorf("%d transactions of another user kept, want %d", n, len(others))
+	}
+	if n := kept(one, large...); n != 9 { // with the 2 MB of the other user
+		t.Errorf("%d large transactions kept, want 9", n)
+	}
+	if kept(one, large[len(large)-1]) != 1 {
+		t.Error("the newest transaction is not kept")
+	}
+	third := account.AccountID(randBytes(32))
+	thirds := lookUp(third, 3<<19, true)
+	if kept(third, thirds) != 1 || kept(other, others...) != len(others) || kept(one, large...) != 8 {
+		t.Error("the user who holds the most did not make room for a third user")
+	}
+	for user, txs := range rig.mgr.lateTxs {
+		var size int
+		for coin, txData := range txs {
+			size += len(coin) + len(txData)
+		}
+		if counted := rig.mgr.lateTxsSize[user]; size != counted {
+			t.Errorf("%d bytes kept for a user, counted %d", size, counted)
+		}
+	}
+}
+
+// TestTxLookupJoined checks that a second request for a coin waits for the lookup
+// that runs already.
+func TestTxLookupJoined(t *testing.T) {
+	coinID := randBytes(36)
+	node := newTTxNode(coinID)
+	newTTxAsk(t, node)
+	txLookupTimeout = 10 * time.Second // not late
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		asking := make(chan struct{})
+		go func() {
+			defer wg.Done()
+			close(asking)
+			if txData, err := rig.mgr.getTxData(ctx, account.AccountID{}, 0, coinID); err != nil || !bytes.Equal(txData, coinID) {
+				t.Errorf("tx data %x, error %v", txData, err)
+			}
+		}()
+		<-asking
+		waitCalled(t, node, coinID, 1)
+	}
+	time.Sleep(100 * time.Millisecond) // for the second request
+	node.hangs[string(coinID)] <- nil
+	wg.Wait()
+	if n := node.called(coinID); n != 1 {
+		t.Errorf("%d calls to the node, want 1", n)
+	}
+}
+
+// tTxNode is a source of tx data whose calls for some coins do not return until
+// they are let go. The data of a coin is its ID.
+type tTxNode struct {
+	mtx   sync.Mutex
+	hangs map[string]chan error
+	calls map[string]int
+}
+
+func newTTxNode(hanging ...[]byte) *tTxNode {
+	n := &tTxNode{hangs: make(map[string]chan error), calls: make(map[string]int)}
+	for _, coinID := range hanging {
+		n.hangs[string(coinID)] = make(chan error)
+	}
+	return n
+}
+
+func (n *tTxNode) txData(coinID []byte) ([]byte, error) {
+	n.mtx.Lock()
+	n.calls[string(coinID)]++
+	hang := n.hangs[string(coinID)]
+	n.mtx.Unlock()
+	if hang != nil {
+		if err := <-hang; err != nil {
+			return nil, err
+		}
+	}
+	return coinID, nil
+}
+
+func (n *tTxNode) called(coinID []byte) int {
+	n.mtx.Lock()
+	defer n.mtx.Unlock()
+	return n.calls[string(coinID)]
+}
+
+// newTTxAsk uses the node for the test. The function it returns has a client ask for
+// the status of a taker's matches, one for each of the maker's coins, and returns
+// the transactions of the answer.
+func newTTxAsk(t *testing.T, node *tTxNode) func(user *tUser, coinIDs ...[]byte) [][]byte {
+	statuses, sources, timeout := rig.storage.matchStatuses, rig.mgr.txDataSources, txLookupTimeout
+	txLookupTimeout = 100 * time.Millisecond
+	rig.mgr.txDataSources = map[uint32]TxDataSource{0: node.txData}
+	t.Cleanup(func() {
+		for _, hang := range node.hangs {
+			close(hang)
+		}
+		waitTxLookups(t, 0)
+		rig.storage.matchStatuses, rig.mgr.txDataSources, txLookupTimeout = statuses, sources, timeout
+	})
+	return func(user *tUser, coinIDs ...[]byte) (txs [][]byte) {
+		t.Helper()
+		rig.storage.matchStatuses = nil
+		for _, coinID := range coinIDs {
+			rig.storage.matchStatuses = append(rig.storage.matchStatuses, &db.MatchStatus{
+				Status: order.MakerSwapCast, IsTaker: true, TakerSell: true, Active: true, MakerSwap: coinID})
+		}
+		req, _ := msgjson.NewRequest(1, msgjson.MatchStatusRoute,
+			[]msgjson.MatchRequest{{Base: 42, Quote: 0, MatchID: encode.RandomBytes(32)}})
+		if msgErr := rig.mgr.handleMatchStatus(user.conn, req); msgErr != nil {
+			t.Fatalf("handleMatchStatus error: %v", msgErr)
+		}
+		var results []*msgjson.MatchStatusResult
+		if err := user.conn.getSend().UnmarshalResult(&results); err != nil {
+			t.Fatal(err)
+		}
+		if len(results) != len(coinIDs) {
+			t.Fatalf("%d results, want %d", len(results), len(coinIDs))
+		}
+		for _, result := range results {
+			txs = append(txs, result.MakerTxData)
+		}
+		return txs
+	}
+}
+
+// askUntil asks for the coin again until there is a transaction, for some seconds.
+func askUntil(ask func(*tUser, ...[]byte) [][]byte, user *tUser, coinID []byte) (tx []byte) {
+	for range 100 {
+		if tx = ask(user, coinID)[0]; len(tx) != 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return tx
+}
+
+// waitTxLookups waits until so many lookups run.
+func waitTxLookups(t *testing.T, want int) {
+	t.Helper()
+	var n int
+	for range 500 {
+		rig.mgr.txLookupMtx.Lock()
+		n = 0
+		for _, lookups := range rig.mgr.txLookups {
+			n += len(lookups)
+		}
+		rig.mgr.txLookupMtx.Unlock()
+		if n == want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("%d lookups run, want %d", n, want)
+}
+
+func connectedTUser(t *testing.T) *tUser {
+	user := tNewUser(t)
+	rig.signer.sig = user.randomSignature()
+	connectUser(t, user)
+	return user
+}
+
+// TestTxLookupsApart checks that a coin for which the node does not answer holds up
+// no other lookup, neither another user's nor its own user's.
+func TestTxLookupsApart(t *testing.T) {
+	stuck, stuckToo, good, others := randBytes(36), randBytes(36), randBytes(36), randBytes(36)
+	node := newTTxNode(stuck, stuckToo)
+	ask := newTTxAsk(t, node)
+	user, other := connectedTUser(t), connectedTUser(t)
+	for range 3 {
+		if tx := ask(user, stuck)[0]; len(tx) != 0 {
+			t.Fatalf("tx data %x from a node that does not answer", tx)
+		}
+	}
+	if tx := askUntil(ask, other, others); !bytes.Equal(tx, others) {
+		t.Errorf("another user: tx data %x, want %x", tx, others)
+	}
+	// The user's own next lookup is not waited for, so that the user's other
+	// messages are not held up again.
+	if tx := askUntil(ask, user, good); !bytes.Equal(tx, good) {
+		t.Errorf("the same user: tx data %x, want %x", tx, good)
+	}
+	for _, coinID := range [][]byte{stuck, good} {
+		if n := node.called(coinID); n != 1 {
+			t.Errorf("%d calls to the node for a coin, want 1", n)
+		}
+	}
+
+	txLookupTimeout = 5 * time.Second
+	rig.mgr.txLookupMtx.Lock()
+	for _, lookups := range rig.mgr.txLookups {
+		for _, lookup := range lookups {
+			lookup.started = lookup.started.Add(-2 * txLookupTimeout)
+		}
+	}
+	rig.mgr.txLookupMtx.Unlock()
+	began := time.Now()
+	ask(user, stuckToo)
+	if took := time.Since(began); took >= txLookupTimeout {
+		t.Errorf("%v for another coin while a lookup is late", took)
+	}
+}
+
+// TestTxLookupsTimeUp checks that a request whose time is up still starts lookups,
+// and gets what was kept.
+func TestTxLookupsTimeUp(t *testing.T) {
+	coinIDs := [][]byte{randBytes(36), randBytes(36), randBytes(36)}
+	stuck := randBytes(36)
+	node := newTTxNode(append(coinIDs, stuck)...)
+	ask := newTTxAsk(t, node)
+	user := connectedTUser(t)
+	ask(user, coinIDs...)
+	waitTxLookups(t, len(coinIDs))
+	for _, coinID := range coinIDs {
+		node.hangs[string(coinID)] <- nil
+	}
+	waitTxLookups(t, 0)
+	if tx := ask(user, stuck, coinIDs[2])[1]; !bytes.Equal(tx, coinIDs[2]) {
+		t.Errorf("tx data %x after a slow lookup, want %x", tx, coinIDs[2])
+	}
+}
+
+// TestTxLookupNeverReturns checks that a call to the node that does not return
+// closes the coin for three minutes, that the coin gets one more call then and takes no
+// other coin's place, and that a lookup that ends leaves the others there.
+func TestTxLookupNeverReturns(t *testing.T) {
+	stuck, good := randBytes(36), randBytes(36)
+	node := newTTxNode(stuck)
+	ask := newTTxAsk(t, node)
+	user := connectedTUser(t)
+	lookups := func() []*txLookup {
+		rig.mgr.txLookupMtx.Lock()
+		defer rig.mgr.txLookupMtx.Unlock()
+		for _, lookups := range rig.mgr.txLookups {
+			return slices.Clone(lookups)
+		}
+		return nil
+	}
+	for _, step := range []struct {
+		later time.Duration
+		want  int
+	}{{0, 1}, {170 * time.Second, 1}, {11 * time.Second, 2}, {time.Hour, 2}} {
+		rig.mgr.txLookupMtx.Lock()
+		for _, lookups := range rig.mgr.txLookups {
+			for _, lookup := range lookups {
+				lookup.started = lookup.started.Add(-step.later)
+			}
+		}
+		rig.mgr.txLookupMtx.Unlock()
+		for range 2 {
+			ask(user, stuck)
+		}
+		waitTxLookups(t, step.want)
+		waitCalled(t, node, stuck, step.want)
+	}
+	if tx := askUntil(ask, user, good); !bytes.Equal(tx, good) {
+		t.Errorf("tx data %x of another coin, want %x", tx, good)
+	}
+
+	before := lookups()
+	node.hangs[string(stuck)] <- nil
+	waitTxLookups(t, 1)
+	after := lookups()
+	for _, lookup := range before {
+		select {
+		case <-lookup.done:
+			if slices.Contains(after, lookup) {
+				t.Error("the lookup that ended is still there")
+			}
+		default:
+			if !slices.Contains(after, lookup) {
+				t.Error("a running lookup was removed")
+			}
+		}
+	}
+	if tx := ask(user, stuck)[0]; !bytes.Equal(tx, stuck) {
+		t.Errorf("tx data %x once a call has returned, want %x", tx, stuck)
+	}
+}
+
+// waitCalled waits until the node was called so many times for the coin.
+func waitCalled(t *testing.T, node *tTxNode, coinID []byte, want int) {
+	t.Helper()
+	for range 500 {
+		if node.called(coinID) == want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("%d calls to the node, want %d", node.called(coinID), want)
+}
+
+// TestTxLookupsBound checks that a user has at most three calls to a node at a time,
+// however old they are, and that this is no other user's limit.
+func TestTxLookupsBound(t *testing.T) {
+	const most = 3 // maxTxLookups
+	var coinIDs [][]byte
+	for range most + 2 {
+		coinIDs = append(coinIDs, randBytes(36))
+	}
+	node := newTTxNode(coinIDs...)
+	ask := newTTxAsk(t, node)
+	user, other := connectedTUser(t), connectedTUser(t)
+	for range 2 {
+		for _, coinID := range coinIDs {
+			ask(user, coinID)
+		}
+		waitTxLookups(t, most)
+		rig.mgr.txLookupMtx.Lock()
+		for _, lookups := range rig.mgr.txLookups {
+			for _, lookup := range lookups {
+				lookup.started = lookup.started.Add(-24 * time.Hour)
+			}
+		}
+		rig.mgr.txLookupMtx.Unlock()
+	}
+	good := randBytes(36)
+	if tx := askUntil(ask, other, good); !bytes.Equal(tx, good) {
+		t.Errorf("another user: tx data %x, want %x", tx, good)
+	}
+	node.hangs[string(coinIDs[0])] <- errors.New("test error")
+	waitTxLookups(t, most-1)
+	ask(user, coinIDs[most])
+	waitTxLookups(t, most)
+	waitCalled(t, node, coinIDs[most], 1)
+}
+
+// TestTxLookupLog checks that a request without some of its transactions logs one
+// line.
+func TestTxLookupLog(t *testing.T) {
+	good := randBytes(36)
+	node := newTTxNode()
+	ask := newTTxAsk(t, node)
+	user := connectedTUser(t)
+	txLookupTimeout = 10 * time.Second
+	fails := errors.New("test error")
+	rig.mgr.txDataSources[0] = func(coinID []byte) ([]byte, error) {
+		if bytes.Equal(coinID, good) {
+			return coinID, nil
+		}
+		return nil, fails
+	}
+	tLog.reset()
+	ask(user, good)
+	if lines := tLog.with("tx data"); len(lines) != 0 {
+		t.Errorf("logged %q", lines)
+	}
+	ask(user, randBytes(36), good, randBytes(36), randBytes(36))
+	if lines := tLog.with("tx data"); len(lines) != 1 || !strings.Contains(lines[0], "3 of 4") {
+		t.Errorf("logged %q", lines)
 	}
 }
 
