@@ -493,7 +493,7 @@ step 1's refusal names a screen that is not there.
   [`ui/page/dcrdex/market.go:1906-1941`][cp:ui/page/dcrdex/market.go:1906-1941]). A limit order the
   server removed while Skarb was offline shows there as revoked: core takes the status the server
   reports when it reconnects ([`client/core/core.go:1067-1134`][dex:client/core/core.go:1067-1134]).
-  So do a suspended account's booked orders: the server unbooks them as revoked
+  So do the booked orders of a suspended account that the server unbooks: it revokes them
   ([`server/auth/auth.go:1031-1033`][dex:server/auth/auth.go:1031-1033],
   [`server/market/market.go:2211-2214`][dex:server/market/market.go:2211-2214]), and core marks them
   revoked ([`client/core/core.go:8915-8921`][dex:client/core/core.go:8915-8921]).
