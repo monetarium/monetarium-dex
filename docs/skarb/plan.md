@@ -20,12 +20,12 @@ Versions read, each citation linking to the file at that commit:
 
 - DEX = this repository, `main` at `59769704`; `client/asset/mon/hostwallet.go`, which step 3
   added, at `c5ba192e`; the estimate's dust check in `client/asset/btc/btc.go` at `02322fb6`
-- SKARB = `skarb-wallet` `97cac0ab` (main); the passphrase change's rollback in
-  `libwallet/assets/wallet/wallet_shared.go` at `58a7a95c`
+- SKARB = `skarb-wallet` `97cac0ab` (main); what steps 5-7 built, read at `a42ec1ec`; the passphrase
+  change's rollback in `libwallet/assets/wallet/wallet_shared.go` at `58a7a95c`
 - WAL = `monetarium-wallet` `2c5d237e` (main)
 
-Skarb today has no DEX code: the DCRDEX integration it inherited from Cryptopower was removed,
-and stubs stand in for it (SKARB
+Before step 5 Skarb had no DEX code: the DCRDEX integration it inherited from Cryptopower was
+removed, and stubs stood in for it (SKARB
 [`libwallet/phase1_stubs.go:1-6`][skarb:libwallet/phase1_stubs.go:1-6]). Steps 5 and 6 add it
 back on this repository's fork.
 
@@ -183,15 +183,15 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
 
 - **Turning trading on.** The user picks one Skarb wallet. Skarb creates a dedicated trading account
   in it, gives that account its own passphrase, equal to the wallet's spending passphrase (WAL
-  [`wallet/wallet.go:2400`][wallet:wallet/wallet.go:2400]), and requires a startup passphrase. A
-  whole-wallet unlock does not unlock an account with its own passphrase
+  [`wallet/wallet.go:2400`][wallet:wallet/wallet.go:2400]), and requires a startup passphrase, not a
+  PIN. A whole-wallet unlock does not unlock an account with its own passphrase
   ([`wallet/udb/addressmanager.go:1566-1574`][wallet:wallet/udb/addressmanager.go:1566-1574]), so
   for its own sends from the trading account Skarb also unlocks that account. The user funds the
   trading account by an ordinary transaction from within that wallet, so its staking is untouched.
   Skarb's lock after a send locks every account, the trading account included, and core unlocks it
   again before each swap, redeem and refund
   ([`client/core/wallet.go:151`][dex:client/core/wallet.go:151]). Turning trading on is refused
-  while core is initialized, except for a turn-on of the same wallet cut short (below), and the
+  while core is initialized, except with the wallet whose seed core was initialized from, and the
   refusal offers resetting the trading data as its way out: during turn-on progress the reset is
   refused with the wait line first (below); otherwise it runs only after core's `Login` returns
   without error, a failed one refusing it with the error, and then runs its own checks below
@@ -200,11 +200,11 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   `InitializeClient` with the seed derived below (DEX
   [`client/core/core.go:4442`][dex:client/core/core.go:4442]). The call is the same for a new wallet
   and a restored one, so a restore into a fresh profile starts DEX init the same way. A turn-on cut
-  short between core's initialization and its VAR wallet resumes on the next turn-on: trading counts
-  as on once core's VAR wallet exists, not at `InitializeClient`. A turn-on that finds core
-  initialized with no VAR wallet, for the same wallet, logs in with the startup passphrase and
-  creates the VAR wallet with the spending passphrase the dialog already asks for (the DEX app seed
-  is derived from the wallet seed, so it is the same); for another wallet, it is refused as above.
+  short between core's initialization and its VAR wallet resumes on the next turn-on: trading is on
+  from when core's VAR wallet is created, not from `InitializeClient`. A turn-on that finds core
+  initialized from the same wallet's seed logs in with the startup passphrase and creates the VAR
+  wallet with the spending passphrase the dialog already asks for (the DEX app seed is derived from
+  the wallet seed, so it is the same); for another wallet, it is refused as above.
 - **The DEX app seed.** A 15-word DEX mnemonic (DEX
   [`client/mnemonic/seed.go:94`][dex:client/mnemonic/seed.go:94]):
   - its 18 bytes of entropy are the first 18 bytes of HMAC-SHA256, keyed with the ASCII string
@@ -217,11 +217,10 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
     ([`libwallet/assets/wallet/wallet_utils.go:227`][skarb:libwallet/assets/wallet/wallet_utils.go:227]):
     12 or 24 words are BIP39, 33 words are the PGP word list. For stored words, the seed type is
     read from the word count;
-  - its birthday is a fixed date, written in step 5 and no later than the first Skarb release
-    that offers trading, so the native BTC and LTC wallets rescan from that day after a
-    restore. A hex DEX seed would carry no birthday
-    ([`client/core/core.go:4504-4519`][dex:client/core/core.go:4504-4519]), and those wallets
-    would rescan from DCRDEX's default birthday, 2021-06-02
+  - its birthday is 2026-12-01, no later than the first Skarb release that offers trading, so the
+    native BTC and LTC wallets rescan from that day after a restore. A hex DEX seed would carry no
+    birthday ([`client/core/core.go:4504-4519`][dex:client/core/core.go:4504-4519]), and those
+    wallets would rescan from DCRDEX's default birthday, 2021-06-02
     ([`client/asset/btc/btc.go:139-140`][dex:client/asset/btc/btc.go:139-140]);
   - a wallet with no stored mnemonic (watch-only, or one whose mnemonic an older version
     deleted after backup) cannot be the trading wallet;
@@ -268,7 +267,8 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   also sets that account's passphrase to the new one, trading on or off, and, while core's VAR
   wallet is that account, calls `SetWalletPassword` for VAR
   ([`client/core/core.go:3912`][dex:client/core/core.go:3912]), with the startup passphrase asked in
-  the same dialog. Skarb then locks the trading account and calls core's `OpenWallet` for VAR
+  a prompt of its own. The change is refused while a turn-on runs, with "Wait for turning trading on
+  to finish." Skarb then locks the trading account and calls core's `OpenWallet` for VAR
   ([`client/core/core.go:3414`][dex:client/core/core.go:3414]): `SetWalletPassword` replaces the
   stored password but does not cache the new one; core unlocks with its cached copy before each
   swap, redeem and refund ([`client/core/wallet.go:151-186`][dex:client/core/wallet.go:151-186]),
@@ -298,64 +298,72 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   pass (every 20 s), so with renewal on and VAR the account's configured bond asset
   (`Exchange.Auth.BondAssetID`), until core's VAR balance reports a bond reserve (`BondReserves` or
   `ReservesDeficit`), and unless the VARDEX account is disabled, a VAR send from the trading account
-  is refused, naming that. While core has no server config (since Skarb started the server has been
-  out of reach, or core refused its config), `Exchange.Auth` is empty
-  ([`client/core/core.go:479-489`][dex:client/core/core.go:479-489]), so Skarb cannot tell whether a
-  reserve is needed: a VAR send from the trading account is then refused whatever renewal is, naming
-  the cause, until core has the server's config or the VARDEX account is disabled. Core's reserve
-  pass also stops, where it means to skip, at the first wallet that can bond but is no bond asset
-  ([`:226-229`][dex:client/core/bond.go:226-229]), so VAR's reserve can go unset; the first fix here
-  makes it skip that wallet.
-- **No fiat rate sources.** Core turns on every rate source not stored as off and fetches from them
-  at start (DEX [`client/core/core.go:1732-1748`][dex:client/core/core.go:1732-1748]), so the first
-  turn-on would query them before Skarb could turn them off. The second fix here adds a core
-  `Config` field that starts core with no rate sources; Skarb always sets it. The trading screens'
-  USD values come from Skarb's own rate source ([`screens.md`](screens.md) step 4).
-- **Testnet lock times.** A test network takes its lock times from linker flags, else mainnet's 8
+  is refused, naming that. While Skarb holds a VARDEX account and core has no server config (since
+  Skarb started the server has been out of reach, or core refused its config), `Exchange.Auth` is
+  empty ([`client/core/core.go:479-489`][dex:client/core/core.go:479-489]), so Skarb cannot tell
+  whether a reserve is needed: a VAR send from the trading account is then refused whatever renewal
+  is, naming the cause, until core has the server's config or the VARDEX account is disabled. Core's
+  reserve pass also stopped, where it meant to skip, at the first wallet that can bond but is no
+  bond asset ([`:226-229`][dex:client/core/bond.go:226-229]), so VAR's reserve could go unset; the
+  first fix here makes it skip that wallet.
+- **No fiat rate sources.** Without the second fix here, core turns on every rate source not stored
+  as off and fetches from them at start (DEX
+  [`client/core/core.go:1732-1748`][dex:client/core/core.go:1732-1748]), so the first turn-on would
+  query them before Skarb could turn them off. The fix adds a core `Config` field, `NoRateSources`,
+  that starts core with none; Skarb always sets it. The trading screens' USD values come from
+  Skarb's own rate source ([`screens.md`](screens.md) step 4).
+- **Testnet lock times.** Every test network took its lock times from linker flags, else mainnet's 8
   and 20 hours (DEX [`dex/asset.go:27-60`][dex:dex/asset.go:27-60],
   [`:62-80`][dex:dex/asset.go:62-80]). A fix here in package `dex` makes `dex.Testnet`'s 4 hours for
   the taker and 10 for the maker, mainnet's ratio, as constants (regtest and simnet keep the linker
-  flags, which the simnet harness sets), so client and server builds cannot
-  disagree; mainnet keeps 8 and 20 hours, and the bond expiry and the server's broadcast timeout
-  stay as they are. This edits an upstream-owned file.
-- **No tickets from the trading account.** Skarb's ticket purchase and its ticket buyer refuse
-  the trading account (SKARB
+  flags, which the simnet harness sets), so client and server builds cannot disagree; mainnet keeps
+  8 and 20 hours, and the bond expiry and the server's broadcast timeout stay as they are. This
+  edits an upstream-owned file.
+- **No tickets from the trading account.** While trading is on, Skarb's ticket purchase and its
+  ticket buyer refuse the trading account (SKARB
   [`libwallet/assets/dcr/ticket.go:161`][skarb:libwallet/assets/dcr/ticket.go:161],
   [`:638`][skarb:libwallet/assets/dcr/ticket.go:638]).
 - **Delete, reset and switch.** Deleting the trading wallet and switching it each reset the DEX
-  data, so core is next initialized from the new trading wallet's seed. Deleting, resetting and
-  switching are refused while a match is active, a bond is unrefunded (one broadcast and not yet
-  stored by the server included) or a BTC or LTC balance (available, immature and locked together)
-  is above zero and core's estimate for one send of all of it, with the fee taken from it
-  (`EstimateSendTxFee`, DEX [`client/core/core.go:5559`][dex:client/core/core.go:5559]), returns
-  anything other than its dust error
-  ([`client/asset/btc/btc.go:5081-5082`][dex:client/asset/btc/btc.go:5081-5082]). That error comes
-  when what is left after the fee Withdraw charges is below the network's dust rule, and the fee
-  follows the current fee rate, so the same balance can block at a low rate and at a high one only
-  add the dust line to the confirm. The refusal names each blocker and its way out: an active match,
-  wait for it to finish; bonds, turn renewal off, and the last one can refund once its lock time
-  passes on its chain, the date the refusal shows. On mainnet that is up to about 60 days after the
-  bond was posted: a new bond locks for twice the server's bond expiry (30 days, DEX
+  data, so core is next initialized from the new trading wallet's seed. A trading wallet that failed
+  to open is removed without a reset: trading goes off, core's data stays, and turning trading on
+  with that wallet restored from its seed resumes with it. Deleting, resetting and switching are
+  refused while an order or a match is active, bond renewal is on, a bond is unrefunded (one
+  broadcast and not yet stored by the server included) or a BTC or LTC balance (available, immature
+  and locked together, less the bond reserve) is above zero and core's estimate for one send of all
+  of it, with the fee taken from it (`EstimateSendTxFee`, DEX
+  [`client/core/core.go:5559`][dex:client/core/core.go:5559]), returns anything other than its dust
+  error ([`client/asset/btc/btc.go:5081-5082`][dex:client/asset/btc/btc.go:5081-5082]). That error
+  comes when what is left after the fee Withdraw charges is below the network's dust rule, and the
+  fee follows the current fee rate, so the same balance can block at a low rate and at a high one
+  only add the dust line to the confirm. The refusal names each blocker and its way out: an active
+  match, wait for it to finish; bonds, turn renewal off, and the last one can refund once its lock
+  time passes on its chain, the date the refusal shows. On mainnet that is up to about 60 days after
+  the bond was posted: a new bond locks for twice the server's bond expiry (30 days, DEX
   [`dex/asset.go:22`][dex:dex/asset.go:22]) plus buffers
   ([`client/core/bond.go:159-160`][dex:client/core/bond.go:159-160]). Core refunds it at its first
-  check after that, while Skarb runs logged in and core has the server's config. If core has had
-  none since Skarb started, the refusal names a second way out: disable the account, which core
-  allows with unspent bonds when no order is active
+  check after that, while Skarb runs logged in and core has the server's config. If trading is on
+  and core has had none since Skarb started, the refusal names a second way out: disable the
+  account, which core allows with unspent bonds when no order is active
   ([`client/core/account.go:69-78`][dex:client/core/account.go:69-78]); core then refunds its bonds
   after their lock times without the server
   ([`client/core/bond.go:724-743`][dex:client/core/bond.go:724-743]). A BTC or LTC balance: send it
-  out, with renewal turned off first if core's balance for that coin reports a bond reserve
-  (`BondReserves`). From turn-on until discovery returns (step 7), deleting, resetting and switching
-  are also refused with "Wait for turning trading on to finish." (the reset button is not shown
-  then; the refusal covers any other path to a reset, the reset the turn-on refusal offers included,
-  checked before that reset's login: the wait line shows in place of the reset offer, with no
-  passphrase asked and no `Login` called until discovery returns): until then core has not found the
-  server's bonds, and until the syncs of the BTC and LTC wallets it created finish it does not have
-  their balances. Known limit: a BTC or LTC sync that never finishes keeps deleting, resetting and
-  switching refused. Otherwise deleting, resetting and switching go ahead on a confirm that says
-  "This deletes this computer's trading data: order history and the BTC and LTC wallets' history.";
-  for each coin with a remainder too small to send, the confirm also has a line saying only the old
-  trading wallet's seed recovers it.
+  out. From turn-on until discovery returns (step 7), deleting, resetting and switching are also
+  refused with "Wait for turning trading on to finish." (the reset button is not shown then; the
+  refusal covers any other path to a reset, the reset the turn-on refusal offers included, checked
+  before that reset's login: the wait line shows in place of the reset offer, with no passphrase
+  asked and no `Login` called until discovery returns; when a start finishes a turn-on cut short,
+  the reset button shows, and the refusal comes after the startup passphrase, before `Login`, as
+  "Wait for the trading wallets to finish syncing."): until then core has not found the server's
+  bonds, and until the syncs of the BTC and LTC wallets it created finish it does not have their
+  balances. After that, a BTC or LTC wallet behind its chain refuses them with that second line:
+  alone with trading on, among the blockers with trading off, where core then runs on, logged out,
+  to sync it. In a session continued without trading they are refused, since core cannot be asked.
+  Known limit: a BTC or LTC sync that never finishes keeps deleting, resetting and switching
+  refused. Otherwise deleting, resetting and switching go ahead on a confirm that says "This deletes
+  this computer's trading data: order history and the BTC and LTC wallets' history."; for each coin
+  with a remainder too small to send, the confirm also has a line saying only the old trading
+  wallet's seed recovers it, and for a BTC or LTC wallet that did not open, one that its balance
+  could not be read.
 - **Bond renewal.** Skarb has a control that turns bond renewal off, setting the target tier to
   0 ([`client/core/bond.go:1137`][dex:client/core/bond.go:1137]); core then posts no new bond,
   and the ones posted refund after their lock times, on the same conditions.
@@ -368,7 +376,8 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   wallet unlocked ([`client/core/bond.go:523-527`][dex:client/core/bond.go:523-527]). Without this,
   a bond in another asset, on a disabled account, or with the target tier at 0 (renewal off) is not
   refunded after a restart. If an unlock fails, Skarb treats it as a failed `Login`: it shows the
-  error with the same retry and continuing without trading.
+  error with the same retry and continuing without trading; a BTC or LTC wallet that does not
+  connect is left closed instead, and trading runs without it.
 - **User-facing text:** trade from one install at a time; a lost DEX database loses swaps in flight,
   and after a restore from the seed a bond with less than ~30 days left until its refund date when
   trading is turned on, or one sent and not yet stored by the server, is not found, and its coins
@@ -400,9 +409,8 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   headers (read in the code, not seen on BTC). It is fixed on neutrino's master (`8334ad3`) and in
   no release yet: before the Skarb release that offers trading, check for a neutrino release that
   contains it, and bump this repository's pin to it if there is one ("Order and dependencies"). This
-  plan's tests run on simnet, apart from the quit-time measurement after step 6, on mainnet, and the
-  testnet run in step 1 carries no DEX code, so none of them is affected but that measurement, which
-  a BTC or LTC stall can delay until a restart.
+  plan's tests run on simnet, and the testnet run in step 1 carries no DEX code, so none of them is
+  affected.
 
 **Tests**, in `skarb-wallet`, those that trade against this repository's VAR, BTC, LTC and
 `dcrdex` simnet harnesses:
@@ -431,15 +439,14 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
   dust error, and nothing else: each confirm names the remainder, then goes ahead. With none of
   them: each goes ahead on its confirm, which names the trading data it deletes, and turning trading
   on with another wallet then initializes core from that wallet's seed. Turning trading on while
-  core is initialized is refused, unless it resumes a turn-on of the same wallet cut short before
-  core's VAR wallet, offering the reset as its way out, and the reset with a wrong startup
-  passphrase is refused with the login's error. During turn-on, before discovery returns, delete,
-  reset and switch are each refused with their wait line. The cases with a bond (the refusal,
-  renewal off, the disabled account's refund) each run three times, with a VAR, a BTC and an LTC
-  bond the test posts through core; with a BTC or LTC bond the refusal names the bond among its
-  blockers. Core refunds a BTC or LTC bond only once the median time of its chain's recent blocks
-  passes the lock time, so these tests mine a block on that chain every 15 s until then, as in the
-  measured run below.
+  core is initialized is refused, offering the reset as its way out, unless it is with the wallet
+  whose seed core was initialized from, and the reset with a wrong startup passphrase is refused
+  with the login's error. During turn-on, before discovery returns, delete, reset and switch are
+  each refused with their wait line. The cases with a bond (the refusal, renewal off, the disabled
+  account's refund) each run three times, with a VAR, a BTC and an LTC bond the test posts through
+  core; with a BTC or LTC bond the refusal names the bond among its blockers. Core refunds a BTC or
+  LTC bond only once the median time of its chain's recent blocks passes the lock time, so these
+  tests mine a block on that chain every 15 s until then, as in the measured run below.
 - **Trading account sends.** A send from the trading account within core's available VAR succeeds
   with the account locked. After Skarb's lock following that send has run, a swap, a redeem and a
   refund from the account each succeed. With VAR the configured bond asset and renewal on, a send of
@@ -466,7 +473,7 @@ through that step's exported function. BTC and LTC use DCRDEX's native SPV walle
 
 **Done when** these tests and the fixes' tests pass.
 
-**Measured** on 2026-11-24, before this step is built: the native BTC and LTC wallets inside Skarb.
+**Measured** on 2026-11-24, before this step was built: the native BTC and LTC wallets inside Skarb.
 Skarb `3e8790c`, this repository at `22e8b260`, `monetarium-wallet` `2c5d237e` in place of the
 vendored copy (as step 2 did, here at wallet main rather than step 1's tag), node modules
 `v1.3.14`. The simnet runs used this repository's BTC, LTC and `dcrdex` harnesses, on Bitcoin Core
@@ -493,7 +500,7 @@ first core's.
   LTC testnet4 is the known limit above. Closing a wallet right after its sync finished was slow
   both times it was tried: 6 min 7 s for LTC mainnet, and BTC testnet3 had not closed after 41 s
   when the run was stopped by force. Two mainnet runs stopped mid-sync, a 12 min LTC run and the 3
-  min BTC run, closed in under a second, as did the simnet ones. The measurement after step 6 times
+  min BTC run, closed in under a second, as did the simnet ones. The measurement after step 6 timed
   Skarb's quit.
 - **Restore, simnet:** a second core, restored from the first one's app seed into a fresh
   database, created the BTC and LTC wallets and showed the first one's balances within 13 s:
@@ -504,7 +511,7 @@ first core's.
   the server and was refunded by core 92 s after its lock time, for 0.00999174 LTC. The refund
   transaction spends the bond output and was mined on the LTC chain. Core sent it once blocks
   mined every 15 s had moved the chain's median time past the lock time.
-- **Not checked:** Skarb's app running with core in it; Skarb's tests against the wallet
+- **Not checked then:** Skarb's app running with core in it; Skarb's tests against the wallet
   commit; a restore with a real birthday on testnet or mainnet; a BTC bond through the native
   wallet; `DiscoverAccount` after a restore; builds for Windows, Linux and mobile; BTC mainnet
   to the end of its sync.
@@ -513,12 +520,13 @@ first core's.
 
 Item 15's guards.
 
-- **Quit warning.** Skarb's inherited quit check warns only for a signal, never for a closed window,
-  and is stubbed off today (SKARB [`ui/window.go:266-269`][skarb:ui/window.go:266-269]). Gio,
-  Skarb's UI toolkit, reports a closed window only after the window is gone, so the close cannot be
-  held. With an active match Skarb then keeps core running and opens a new window with the warning
-  (which swap, until its redeem deadline, and, while the user's own swap or redeem is still due,
-  that quitting can fail the match and draw a strike once the server's broadcast timeout passes, DEX
+- **Quit warning.** Skarb's inherited quit check warned only for a signal, never for a closed
+  window, and was stubbed off before this step (SKARB
+  [`ui/window.go:266-269`][skarb:ui/window.go:266-269]). Gio, Skarb's UI toolkit, reports a closed
+  window only after the window is gone, so the close cannot be held. With an active match Skarb then
+  keeps core running and opens a new window with the warning (which swap, until its redeem deadline,
+  and, while the user's own swap or redeem is still due, that quitting can fail the match and draw a
+  strike once the server's broadcast timeout passes, DEX
   [`server/swap/swap.go:1128-1131`][dex:server/swap/swap.go:1128-1131],
   [`:1156-1161`][dex:server/swap/swap.go:1156-1161],
   [`:1230-1236`][dex:server/swap/swap.go:1230-1236]; the warning shows no time for it, since core
@@ -527,25 +535,28 @@ Item 15's guards.
   Skarb carries a Gio patch that asks it before the app terminates, vendored as it already vendors
   Gio's `cpu` and `shader` modules.
 - **Sync off.** Turning off the trading wallet's sync with an active match shows the same
-  warning and waits for confirmation.
+  warning and waits for confirmation. A start with an active match and that sync off shows it too,
+  with "Swaps do not progress while sync is off." and the buttons "Keep sync off" and "Turn sync
+  on".
 - **Network switch.** Skarb's switch between Mainnet and Testnet (SKARB
   [`ui/page/settings/app_settings_page.go:893-915`][skarb:ui/page/settings/app_settings_page.go:893-915])
   builds the new `AssetsManager` and saves the new network
   ([`ui/load/appinfo.go:150-158`][skarb:ui/load/appinfo.go:150-158]) before it shuts the current one
-  down ([`ui/load/appinfo.go:209`][skarb:ui/load/appinfo.go:209]), with no quit check (that is in
-  [`ui/window.go:266-290`][skarb:ui/window.go:266-290]). With an active match it shows the same
-  warning before that build, with the line "Swaps on [current network] do not progress while Skarb
-  is on [new network]." and the buttons "Keep network" and "Switch anyway". The old network's core
-  and step 3's hand-over stop fully before the new network's core starts, and the hand-over is one
-  package-level value (DEX
+  down ([`ui/load/appinfo.go:209`][skarb:ui/load/appinfo.go:209]). With an active match it shows the
+  same warning before that build, with the line "Swaps on [current network] do not progress while
+  Skarb is on [new network]." and the buttons "Keep network" and "Switch anyway". The old network's
+  core and step 3's hand-over stop fully before the new network's core starts, and the hand-over is
+  one package-level value (DEX
   [`client/asset/mon/hostwallet.go:31-39`][dex:client/asset/mon/hostwallet.go:31-39]).
 - **Idle-sleep inhibitor.** While any match is active, Skarb holds the operating system's idle-sleep
-  inhibitor: a power assertion on macOS, a power request (`PowerSetRequest`) on Windows, logind's
-  idle inhibitor on Linux. It releases it after the last match ends. Today Skarb has none on desktop
-  (SKARB [`device/device_unsupported.go:18`][skarb:device/device_unsupported.go:18]). If the call
-  fails at runtime, trading stays on, Skarb writes the system's error to its log and shows a
-  persistent banner: "Skarb cannot keep this computer awake. Turn off sleep in your system settings
-  until your swaps complete." Idle sleep then is one of item 15's accepted risks.
+  inhibitor: a power assertion on macOS, a power request (`PowerSetRequest`) on Windows, the desktop
+  portal's `Inhibit` on Linux, for suspend only. It releases it after the last match ends. If the
+  call fails at runtime, as on a Linux desktop with no portal, trading stays on, Skarb writes the
+  system's error to its log and shows a persistent banner on the Trading group's pages: "Skarb
+  cannot keep this computer awake. Turn off sleep in your system settings until your swaps
+  complete." Idle sleep then is one of item 15's accepted risks. Known limit: on battery, a Windows
+  computer with Modern Standby ends the request 5 minutes after its sleep timeout, with no error, so
+  no banner shows.
 - **Desktop only.** The DEX code builds only without the `android` and `ios` tags, so a mobile
   build has no trading.
 
@@ -557,21 +568,22 @@ Item 15's guards.
   and draw a strike; core keeps running until then. With no active match, each goes ahead as it does
   today. After a network switch, the old network's core has stopped before the new network's core
   starts.
-- **Inhibitor.** With an active match the computer stays awake past its idle-sleep timeout,
-  and the inhibitor shows in the system's list (`pmset -g
-  assertions`, `powercfg /requests` from an elevated prompt, `systemd-inhibit --list`), and it
-  is gone after the last match ends. A forced inhibitor failure shows the banner and leaves
-  trading on.
+- **Inhibitor.** With an active match the computer stays awake past its idle-sleep timeout, and the
+  inhibitor shows in the system's list on macOS and Windows (`pmset -g assertions`,
+  `powercfg /requests` from an elevated prompt), and it is gone after the last match ends; on Linux,
+  where no list shows the portal's, a test bus stands in for the portal. A forced inhibitor failure
+  shows the banner and leaves trading on.
 - **Mobile.** `GOOS=android` and `GOOS=ios` dependency lists of Skarb's main package contain no
   `decred.org/dcrdex/client/core`.
 
 **Done when** these tests pass on macOS, Windows and Linux.
 
-**Quit time, a measurement after step 6 is done.** Once, on macOS, with trading on and no active
-match, Skarb is quit within a minute after the later of the BTC and LTC wallets finishes its first
-mainnet sync, and the time from the quit to the process's exit is written into this file. It has
-no pass condition. Closing a wallet right after its sync was slow in step 5's measured run (6 min
-7 s for LTC); if the exit takes over a minute here, the measured time goes to the client.
+**Quit time, measured** on 2026-12-16, on macOS, with mainnet BTC and LTC wallets, the simnet server
+in place of a mainnet one, trading on and no active match: Skarb exited 5.9 s after a quit signal,
+in a relaunch on data synced before, 28 s after LTC, the later of the two wallets, caught up.
+Closing the LTC wallet took 4.5 s of it, the BTC wallet 0.17 s. A quit during LTC's first sync had
+not finished after 90 minutes: closing the wallet waited for its rescan, which the BTC and LTC
+drivers here now end first. A quit during a first sync has not been timed since.
 
 ## Step 7. Restore from the trading wallet's seed, `skarb-wallet`, with a `client/core` fix here
 
@@ -579,27 +591,30 @@ Item 14's restore case, against simnet harnesses: this repository's VAR, BTC, LT
 harnesses. A Skarb profile trades, holds a bond the server still reports and BTC and LTC balances,
 and is then closed and restored from the trading wallet's seed into a fresh profile. A fresh profile
 has no DEX account, so the server's bonds are found by account discovery (`DiscoverAccount`), not by
-`Login`. Each time trading is turned on, a restore included, Skarb runs `InitializeClient` (a
-turn-on resumed after it, step 5, skips it) and `Login`, hands the VAR trading wallet to step 3's
-type and creates it in core, creates the native wallets of only the coins the network's VARDEX
-server lists (BTC, LTC or both), syncs them and the VAR wallet, and only then runs discovery: core
-needs a connected wallet for a bond's coin, and the bond keys `Login` derives. So a server with
-VAR/BTC alone needs no LTC sync, and turn-on finishes on testnet although LTC does not sync on
-testnet4 (step 5's known limit). Discovery runs on every turn-on because Skarb cannot tell whether a
-seed already had a DEX account. A wallet that does not hold the bond's transaction walks back from
-its tip until a day before a bond with core's default lock time was posted, about 61 days before the
+`Login`. Each time trading is turned on, a restore included, Skarb hands the VAR trading wallet to
+step 3's type, starts core, reads the VARDEX server's config, runs `InitializeClient` (a turn-on
+resumed after it, step 5, skips it) and `Login`, creates the VAR wallet in core, stores a view-only
+record of the server, creates the native wallets of only the coins the network's VARDEX server lists
+(BTC, LTC or both), syncs them and the VAR wallet, and only then runs discovery: core needs a
+connected wallet for a bond's coin, and the bond keys `Login` derives. So a server with VAR/BTC
+alone needs no LTC sync, and turn-on finishes on testnet although LTC does not sync on testnet4
+(step 5's known limit). Discovery runs on every turn-on because Skarb cannot tell whether a seed
+already had a DEX account. A wallet that does not hold the bond's transaction walks back from its
+tip until a day before a bond with core's default lock time was posted, about 61 days before the
 lock time on mainnet (DEX [`client/core/core.go:6710-6713`][dex:client/core/core.go:6710-6713]).
-Until discovery returns, Skarb shows a restoring state, not a frozen window. **Known limit:**
-discovery waits for the syncs, so a stalled BTC or LTC sync holds it back, and a bond whose last
-report by the server passes meanwhile is lost, as one with less than ~30 days left until its refund
-date is (step 5's user-facing text); the turn-on progress shows each of those wallets' sync
-progress, so a stalled one shows.
+Until discovery returns, the turn-on's progress shows a restoring state, not a frozen window; a
+start that finishes a turn-on shows none. A failed discovery is tried again every 30 s, and a start
+with trading on finishes a turn-on cut short, discovery included. **Known limit:** discovery waits
+for the syncs, so a stalled BTC or LTC sync holds it back, and a bond whose last report by the
+server passes meanwhile is lost, as one with less than ~30 days left until its refund date is (step
+5's user-facing text); the progress of a turn-on shows each of those wallets' sync, so a stalled one
+shows there.
 
-On a fresh profile, core's discovery keeps none of the on-chain bonds the server reports: `findBond`
-saves each to the DB before the restored account is there, fails and drops it (DEX
-[`client/core/core.go:6747-6751`][dex:client/core/core.go:6747-6751]), and `discoverAccount` then
-saves the account with no bonds ([`:4301-4306`][dex:client/core/core.go:4301-4306]). The bond comes
-back only on a later connect, while the server still reports it. A fix in this repository's
+Before the fix here, core's discovery kept none of the on-chain bonds the server reports on a fresh
+profile: `findBond` saved each to the DB before the restored account was there, failed and dropped
+it (DEX [`client/core/core.go:6747-6751`][dex:client/core/core.go:6747-6751]), and `discoverAccount`
+then saved the account with no bonds ([`:4301-4306`][dex:client/core/core.go:4301-4306]). The bond
+came back only on a later connect, while the server still reported it. The fix in this repository's
 `client/core` keeps such a bond in the account, so `discoverAccount` saves it, and Skarb pins a
 commit with the fix. **Its test**, `TestDiscoveryKeepsBond`, in `client/core` against the VAR, BTC,
 LTC and `dcrdex` harnesses: a second core, restored from the first one's seed into a fresh DB, runs
@@ -608,15 +623,16 @@ the key index the first core posted it under, with no reconnect. It fails on the
 fix. A unit test, `TestDiscoverySkippedKeyBond`, in core's mock rig, checks that a bond found under
 an account key index that discovery then skips (a suspended account's) is not kept when core's DB
 has no record of the server: on the harnesses an account is suspended only once its penalties reach
-its bonded tier. Discovery leaves the restored account's target tier at 0, so Skarb then sets the
-target tier to what a first bond sets, in the found bond's coin (`UpdateBondOptions`, DEX
-[`client/core/bond.go:1137`][dex:client/core/bond.go:1137]), in at most one attempt. Core refuses a
-raised tier the coin's wallet has no funds for ([`:1308-1310`][dex:client/core/bond.go:1308-1310]).
-So with a VAR bond it succeeds only if the trading account, empty when the turn-on creates it as a
-new account, has been funded by then, and with a BTC or LTC bond only if that wallet has found its
-coins by then. Unless it succeeds, renewal stays off (a failure is logged): the bond is kept and
-refunds after its lock time, and the user turns renewal on in that coin once its wallet holds the
-funds.
+its bonded tier. In Skarb core has that record, so it keeps such a bond too (invariants.md item 14).
+Discovery leaves the restored account's target tier at 0, so Skarb, if core held no account before,
+then sets the target tier to what a first bond sets, in the found bond's coin (`UpdateBondOptions`,
+DEX [`client/core/bond.go:1137`][dex:client/core/bond.go:1137]), in at most one attempt. Core
+refuses a raised tier the coin's wallet has no funds for
+([`:1308-1310`][dex:client/core/bond.go:1308-1310]). So with a VAR bond it succeeds only if the
+trading account, empty when the turn-on creates it as a new account, has been funded by then, and
+with a BTC or LTC bond only if that wallet has found its coins by then. Unless it succeeds, renewal
+stays off (a failure is logged): the bond is kept and refunds after its lock time, and the user
+turns renewal on in that coin once its wallet holds the funds.
 
 **Tests:**
 
@@ -703,7 +719,6 @@ pass in each run.
 [dex:client/core/trade.go:1644-1650]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/core/trade.go#L1644-L1650
 [dex:client/core/trade.go:1683-1684]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/core/trade.go#L1683-L1684
 [dex:client/mnemonic/seed.go:94]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/mnemonic/seed.go#L94
-[skarb:device/device_unsupported.go:18]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/device/device_unsupported.go#L18
 [skarb:go.mod:127-132]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/go.mod#L127-L132
 [skarb:libwallet/assets/dcr/ticket.go:161]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/libwallet/assets/dcr/ticket.go#L161
 [skarb:libwallet/assets/dcr/ticket.go:638]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/libwallet/assets/dcr/ticket.go#L638
@@ -758,7 +773,6 @@ pass in each run.
 [dex:client/core/core.go:1732-1748]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/client/core/core.go#L1732-L1748
 [skarb:ui/page/settings/app_settings_page.go:893-915]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/settings/app_settings_page.go#L893-L915
 [skarb:ui/load/appinfo.go:209]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/load/appinfo.go#L209
-[skarb:ui/window.go:266-290]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/window.go#L266-L290
 [skarb:ui/load/appinfo.go:150-158]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/load/appinfo.go#L150-L158
 [dex:client/asset/mon/hostwallet.go:31-39]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/mon/hostwallet.go#L31-L39
 [dex:dex/asset.go:27-60]: https://github.com/monetarium/monetarium-dex/blob/59769704d308499eec5ea4840916a5067f923256/dex/asset.go#L27-L60
