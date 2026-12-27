@@ -154,11 +154,24 @@ type matchTracker struct {
 	// attempted for a match. Typically, the Timer comes from an AfterFunc that
 	// itself nils the tickGovernor. Guarded by exceptionMtx.
 	tickGovernor *time.Timer
-	// checkServerRevoke is set to make sure that a taker will not prematurely
-	// send an initialization until it is confirmed with the server (see
-	// authDEX) that the match is not revoked. This should be set on reconnect
-	// for all taker matches in MakerSwapCast. Guarded by exceptionMtx.
+	// checkServerRevoke is set to make sure that we will not send our swap until
+	// it is confirmed with the server (see authDEX) that the match is not
+	// revoked. It is set for every match when the connection is lost, and when
+	// the match is loaded. Guarded by exceptionMtx.
 	checkServerRevoke bool
+	// activeAsked is when we last asked the server about the match and were told
+	// that it is active. Our swap waits for a recent answer, see knownActive.
+	// Guarded by exceptionMtx.
+	activeAsked time.Time
+
+	// txDataWaits counts the waits before we ask the server again for the
+	// counterparty's transaction. Only the last one asks, see askForTxDataLater.
+	// Guarded by the trade's mtx.
+	txDataWaits int
+
+	// revokeHandled is whether revokeMatch has told the user and unlocked the
+	// match's reserves. Guarded by the trade's mtx.
+	revokeHandled bool
 }
 
 // matchTime returns the match's match time as a time.Time.
@@ -202,6 +215,18 @@ func (m *matchTracker) exceptions() (ticksGoverned, checkServerRevoke bool) {
 	m.exceptionMtx.RLock()
 	defer m.exceptionMtx.RUnlock()
 	return m.tickGovernor != nil, m.checkServerRevoke
+}
+
+// knownActive is whether the server has said a short time ago that the match is
+// active. A revocation may have passed us by since: a connection that broke
+// while the computer slept still counts as connected until a ping fails.
+func (m *matchTracker) knownActive() bool {
+	m.exceptionMtx.RLock()
+	defer m.exceptionMtx.RUnlock()
+	// By the wall clock, because the monotonic one can stop during sleep. It can
+	// be set back, so an answer from the future does not count.
+	age := time.Since(m.activeAsked)
+	return age >= 0 && age < activeMatchAge
 }
 
 // delayTicks sets the tickGovernor to prevent retrying too quickly after an
@@ -270,6 +295,12 @@ const (
 	// self-governed trade. We are less patient if the server is down or
 	// lacking the market or asset configs involved.
 	spentAgoThreshSelfGoverned = time.Minute
+
+	// activeMatchAge is how long the server's answer that a match is active lets
+	// our swap go out, counted from before the question. See askActiveMatches. It
+	// covers a slow answer (DefaultResponseTimeout, 1 min) and then a slow wallet
+	// check of a match (40 s in tick). Less could refuse an honest swap each time.
+	activeMatchAge = 2 * time.Minute
 )
 
 // trackedTrade is an order (issued by this client), its matches, and its cancel
@@ -286,6 +317,11 @@ type trackedTrade struct {
 	selfGoverned uint32 // (atomic) server either lacks this market or is down
 
 	tickLock sync.Mutex // prevent multiple concurrent ticks, but allow them to queue
+
+	// endActiveAsk ends the running question of askActiveMatches. It is nil if
+	// none runs.
+	activeAskMtx sync.Mutex
+	endActiveAsk context.CancelFunc
 
 	order.Order
 
@@ -891,6 +927,8 @@ func (t *trackedTrade) negotiate(msgMatches []*msgjson.Match) error {
 			MetaMatch:       *t.makeMetaMatch(msgMatch),
 			counterConfirms: -1, // initially unknown, log first check
 			lastExpireDur:   365 * 24 * time.Hour,
+			// With the connection down, handleConnectEvent may have run already.
+			checkServerRevoke: t.dc.status() != comms.Connected,
 		}
 		match.Status = order.NewlyMatched // these must be new matches
 		newTrackers = append(newTrackers, match)
@@ -1476,9 +1514,8 @@ func (t *trackedTrade) isSwappable(ctx context.Context, match *matchTracker) (re
 		// 	match, match.swapErr, match.MetaData.Proof.IsRevoked())
 		return false, false
 	}
-	if ticksGoverned, checkServerRevoke := match.exceptions(); ticksGoverned || checkServerRevoke {
-		// t.dc.log.Tracef("Match %s not swappable: metered = %t, checkServerRevoke = %v",
-		// 	match, ticksGoverned, checkServerRevoke)
+	if ticksGoverned, _ := match.exceptions(); ticksGoverned {
+		// t.dc.log.Tracef("Match %s not swappable: metered", match)
 		return false, false
 	}
 
@@ -1493,9 +1530,13 @@ func (t *trackedTrade) isSwappable(ctx context.Context, match *matchTracker) (re
 
 	defer func() {
 		// We should never try to init when the server is known to be down or
-		// lacks this market, but allow all the checks to run first for the sake
-		// of confirmation notifications and conditional self-revocation.
+		// lacks this market, or may have revoked the match while we were away,
+		// but allow all the checks to run first for the sake of confirmation
+		// notifications and conditional self-revocation.
 		ready = ready && !t.isSelfGoverned() && t.dc.status() == comms.Connected // NOTE: swapMatchGroup rechecks dc conn anyway
+		// Read after the status: it is set before a reconnect.
+		_, checkServerRevoke := match.exceptions()
+		ready = ready && !checkServerRevoke
 	}()
 
 	switch match.Status {
@@ -2000,7 +2041,7 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 	defer t.tickLock.Unlock()
 	tLock = time.Since(tStart)
 
-	var swaps, redeems, refunds, revokes, searches, redemptionConfirms,
+	var swaps, asks, redeems, refunds, revokes, searches, redemptionConfirms,
 		dynamicSwapFeeConfirms, dynamicRedemptionFeeConfirms []*matchTracker
 	watchesEnded := make(map[*matchTracker]bool) // whether the refund is confirmed
 	var sent, quoteSent, received, quoteReceived uint64
@@ -2049,6 +2090,10 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 		defer cancel()
 
 		ok, revoke := t.isSwappable(ctx, match) // rejects revoked matches
+		if ok && !match.knownActive() {
+			asks = append(asks, match)
+			return nil
+		}
 		if ok {
 			c.log.Debugf("Swappable match %s for order %v (%v)", match, t.ID(), side)
 			swaps = append(swaps, match)
@@ -2163,6 +2208,10 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 		if err = checkMatch(match); err != nil {
 			break
 		}
+	}
+
+	if err == nil && len(asks) > 0 {
+		c.askActiveMatches(t, asks) // ticks again on an answer
 	}
 
 	rmCancel := t.hasStaleCancelOrder()
@@ -2407,6 +2456,14 @@ func (t *trackedTrade) revokeMatch(matchID order.MatchID, fromServer bool) error
 		t.dc.log.Errorf("db update error for revoked match %v, order %v: %v", matchID, t.ID(), err)
 	}
 
+	// The server's message can follow its answer to askActiveMatches. The
+	// reserves unlocked again would be those of another match.
+	if revokedMatch.revokeHandled {
+		t.maybeReturnCoins()
+		return nil
+	}
+	revokedMatch.revokeHandled = true
+
 	// Notify the user of the failed match.
 	corder := t.coreOrderInternal() // no cancel order
 	subject, details := t.formatDetails(TopicMatchRevoked, token(matchID[:]))
@@ -2446,9 +2503,11 @@ func (c *Core) swapMatches(t *trackedTrade, matches []*matchTracker) error {
 	for _, m := range matches {
 		// The last check before a swap goes out, whatever led here: the match may
 		// have been revoked since tick looked, and one swap is all it ever gets.
-		if proof := &m.MetaData.Proof; proof.IsRevoked() || len(proof.ContractData) != 0 {
-			errs.add("no swap for match %s in status %s: revoked = %t, already swapped = %t",
-				m, m.Status, proof.IsRevoked(), len(proof.ContractData) != 0)
+		_, checkServerRevoke := m.exceptions()
+		checkServerRevoke = checkServerRevoke || !m.knownActive()
+		if proof := &m.MetaData.Proof; proof.IsRevoked() || len(proof.ContractData) != 0 || checkServerRevoke {
+			errs.add("no swap for match %s in status %s: revoked = %t, already swapped = %t, to be confirmed by the server = %t",
+				m, m.Status, proof.IsRevoked(), len(proof.ContractData) != 0, checkServerRevoke)
 			continue
 		}
 		if m.suspectSwap {

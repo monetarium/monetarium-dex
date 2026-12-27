@@ -65,6 +65,8 @@ func newTAudit(t *testing.T, side order.MatchSide, status order.MatchStatus) *tA
 	match := &matchTracker{
 		prefix: lo.Prefix(),
 		trade:  lo.Trade(),
+		// The server has just said so. TestAskBeforeSwap has the question.
+		activeAsked: time.Now(),
 		MetaMatch: db.MetaMatch{
 			MetaData: &db.MatchMetaData{
 				DEX:   rig.dc.acct.host,
@@ -423,7 +425,7 @@ func TestTwoAuditsAtOnce(t *testing.T) {
 				defer a.tracker.mtx.Unlock()
 				a.rig.core.resolveConflictWithServerData(a.rig.dc, a.tracker, a.match, &msgjson.MatchStatusResult{
 					MatchID: a.match.MatchID[:], Status: uint8(order.MakerSwapCast), Active: true,
-					MakerSwap: a.coinID, MakerContract: a.contract})
+					MakerSwap: a.coinID, MakerContract: a.contract, MakerTxData: a.contract})
 			}
 			first, second := byStatus, byMessage
 			if statusFirst {

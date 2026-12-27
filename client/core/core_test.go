@@ -4700,6 +4700,7 @@ func TestTradeTracking(t *testing.T) {
 		fn: func() error {
 			// queue an invalid DEX init ack
 			rig.ws.queueResponse(msgjson.InitRoute, invalidAcker)
+			rig.queueActive(order.NewlyMatched)
 			return handleMatchRoute(tCore, rig.dc, msg)
 		},
 		expectError:          false,
@@ -4973,6 +4974,7 @@ func TestTradeTracking(t *testing.T) {
 	swapID := encode.RandomBytes(36)
 	tDcrWallet.swapReceipts = []asset.Receipt{&tReceipt{coin: &tCoin{id: swapID}}}
 	rig.ws.queueResponse(msgjson.InitRoute, initAcker)
+	rig.queueActive(order.MakerSwapCast)
 	tCore.tickAsset(dc, tUTXOAssetB.ID)
 	newMatchStatus = <-rig.db.updateMatchChan // MakerSwapCast->TakerSwapCast (after taker's swap bcast)
 	if newMatchStatus != order.TakerSwapCast {
@@ -5131,10 +5133,12 @@ func TestTradeTracking(t *testing.T) {
 
 	tracker.metaData.Status = order.OrderStatusEpoch
 	lo.Force = order.ImmediateTiF
+	rig.queueActive(order.NewlyMatched)
 	err = handleMatchRoute(tCore, rig.dc, msg)
 	if err != nil {
 		t.Fatalf("handleMatchRoute error (immediate partial fill): %v", err)
 	}
+	waitForMatchStatus(t, tracker, mid, order.MakerSwapCast)
 	lastSwaps := tDcrWallet.lastSwaps[len(tDcrWallet.lastSwaps)-1]
 	if lastSwaps.LockChange != false {
 		t.Fatalf("change locked for executed non-standing order (immediate partial fill)")
@@ -5465,10 +5469,12 @@ func TestRefunds(t *testing.T) {
 	sign(tDexPriv, msgMatch)
 	msg, _ := msgjson.NewRequest(1, msgjson.MatchRoute, []*msgjson.Match{msgMatch})
 	rig.ws.queueResponse(msgjson.InitRoute, initAcker)
+	rig.queueActive(order.NewlyMatched)
 	err = handleMatchRoute(tCore, rig.dc, msg)
 	if err != nil {
 		t.Fatalf("match messages error: %v", err)
 	}
+	waitForMatchStatus(t, tracker, mid, order.MakerSwapCast)
 	match, found := tracker.matches[mid]
 	if !found {
 		t.Fatalf("match not found")
@@ -5567,6 +5573,7 @@ func TestRefunds(t *testing.T) {
 	counterScript := encode.RandomBytes(36)
 	tEthWallet.swapReceipts = []asset.Receipt{&tReceipt{coin: &tCoin{id: counterSwapID}, contract: counterScript}}
 	rig.ws.queueResponse(msgjson.InitRoute, initAcker)
+	rig.queueActive(order.MakerSwapCast)
 	tCore.tickAsset(dc, tUTXOAssetB.ID)
 	newMatchStatus = <-rig.db.updateMatchChan // MakerSwapCast->TakerSwapCast (after taker's swap bcast)
 	if newMatchStatus != order.TakerSwapCast {
@@ -5814,7 +5821,7 @@ func TestResolveActiveTrades(t *testing.T) {
 	defer rig.shutdown()
 	tCore := rig.core
 
-	auth(rig.acct) // Short path through initializeDEXConnections
+	auth(rig.acct)
 
 	utxoAsset /* base */, acctAsset /* quote */ := tUTXOAssetB, tACCTAsset
 
@@ -5980,7 +5987,7 @@ func TestReReserveFunding(t *testing.T) {
 	defer rig.shutdown()
 	tCore := rig.core
 
-	auth(rig.acct) // Short path through initializeDEXConnections
+	auth(rig.acct)
 
 	utxoAsset /* base */, acctAsset /* quote */ := tUTXOAssetB, tACCTAsset
 
@@ -6199,7 +6206,7 @@ func TestCompareServerMatches(t *testing.T) {
 		oidMissing: trackerMissing,
 	}
 
-	exceptions, _ := dc.compareServerMatches(srvMatches)
+	exceptions, _ := dc.compareServerMatches(srvMatches, 0)
 	if len(exceptions) != 2 {
 		t.Fatalf("exceptions did not include both trades, just %d", len(exceptions))
 	}
@@ -8421,7 +8428,10 @@ func TestMatchStatusResolution(t *testing.T) {
 			tMatchResults.MakerContract = tBytes
 			tMatchResults.MakerSwap = tCoinID
 		}
-		if status == order.MakerSwapCast || status == order.TakerSwapCast {
+		switch status {
+		case order.MakerSwapCast:
+			tMatchResults.MakerTxData = tTxData
+		case order.TakerSwapCast:
 			tMatchResults.TakerTxData = tTxData
 		}
 		if status >= order.TakerSwapCast {
@@ -8469,7 +8479,11 @@ func TestMatchStatusResolution(t *testing.T) {
 			t.Fatalf("unexpected authDEX error: %v", err)
 		}
 		for i := 0; i < tt.countStatusUpdates; i++ {
-			<-rig.db.updateMatchChan
+			select {
+			case <-rig.db.updateMatchChan:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("(%s) %d match updates, want %d", testName(tt), i, tt.countStatusUpdates)
+			}
 		}
 		rig.db.updateMatchChan = nil
 		trade.mtx.Lock()
@@ -8513,6 +8527,24 @@ func TestMatchStatusResolution(t *testing.T) {
 		}
 		if match.MetaData.Proof.SelfRevoked {
 			t.Fatalf("(%s) match self-revoked during forward resolution", testName(tt))
+		}
+	}
+
+	// A contract that comes without its transaction changes nothing. The next
+	// login asks again, and the contract is audited once the transaction is there.
+	for _, tt := range forwardResolvers[:2] {
+		running := auditsRunning()
+		newStatus := runTest(&test{ours: tt.ours, servers: tt.servers, side: tt.side, tweaker: func() {
+			tMatchResults.MakerTxData, tMatchResults.TakerTxData = nil, nil
+		}})
+		waitForAudits(t, running)
+		trade.mtx.RLock()
+		if newStatus != tt.ours || match.Status != tt.ours || match.MetaData.Proof.IsRevoked() {
+			t.Errorf("(%s) without the transaction: status %v, revoked %t", testName(tt), match.Status, match.MetaData.Proof.IsRevoked())
+		}
+		trade.mtx.RUnlock()
+		if newStatus = runTest(tt); newStatus != tt.servers {
+			t.Errorf("(%s) with the transaction: status %v", testName(tt), newStatus)
 		}
 	}
 
@@ -9184,8 +9216,9 @@ func TestMaxSwapsRedeemsInTx(t *testing.T) {
 
 	newMatch := func(side order.MatchSide, status order.MatchStatus) *matchTracker {
 		return &matchTracker{
-			prefix: lo.Prefix(),
-			trade:  lo.Trade(),
+			prefix:      lo.Prefix(),
+			trade:       lo.Trade(),
+			activeAsked: time.Now(),
 			MetaMatch: db.MetaMatch{
 				MetaData: &db.MatchMetaData{
 					Proof: db.MatchProof{
@@ -9310,8 +9343,9 @@ func TestSuspectTrades(t *testing.T) {
 
 	newMatch := func(side order.MatchSide, status order.MatchStatus) *matchTracker {
 		return &matchTracker{
-			prefix: lo.Prefix(),
-			trade:  lo.Trade(),
+			prefix:      lo.Prefix(),
+			trade:       lo.Trade(),
+			activeAsked: time.Now(),
 			MetaMatch: db.MetaMatch{
 				MetaData: &db.MatchMetaData{
 					Proof: db.MatchProof{

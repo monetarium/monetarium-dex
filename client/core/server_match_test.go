@@ -528,7 +528,7 @@ func TestKnownMatchNotRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if exceptions, _ := a.rig.dc.compareServerMatches(matches); len(exceptions) != 0 {
+	if exceptions, _ := a.rig.dc.compareServerMatches(matches, 0); len(exceptions) != 0 {
 		t.Error("the match is taken for a missing one")
 	}
 	a.tracker.mtx.Lock()

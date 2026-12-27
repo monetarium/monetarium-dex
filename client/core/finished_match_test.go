@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"decred.org/dcrdex/client/db"
 	"decred.org/dcrdex/client/db/bolt"
@@ -51,6 +52,7 @@ func (a *tAudit) restart(t *testing.T) *trackedTrade {
 	tracker.changeLocked, tracker.readyToTick = true, true
 	for _, m := range tracker.matches {
 		m.counterSwap = a.to.auditInfo
+		m.activeAsked = time.Now()
 	}
 	a.rig.dc.trades = trackers
 	return tracker
@@ -89,7 +91,7 @@ func TestMatchOnRecordAfterRestart(t *testing.T) {
 					Address: a.match.Address, Side: uint8(side), Status: uint8(status), ServerTime: a.match.MetaData.Stamp,
 					FeeRateBase: tMaxFeeRate}
 				exceptions, _ := a.rig.dc.compareServerMatches(map[order.OrderID]*serverMatches{
-					oid: {tracker: tracker, msgMatches: []*msgjson.Match{msgMatch}}})
+					oid: {tracker: tracker, msgMatches: []*msgjson.Match{msgMatch}}}, 0)
 				if discreps := exceptions[oid]; discreps != nil {
 					t.Errorf("%d matches unknown, %d missing", len(discreps.extra), len(discreps.missing))
 					tracker.mtx.Lock()

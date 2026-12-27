@@ -10,8 +10,7 @@ import (
 
 // TestFailedReconnectLoginUnauths checks that a reconnect whose login succeeds
 // leaves the account logged in, and one whose login fails leaves it logged
-// out, so the next initializeDEXConnection (a Login after Logout) sends its
-// connect request instead of taking the account as already logged in.
+// out until the next initializeDEXConnection (a Login after Logout).
 func TestFailedReconnectLoginUnauths(t *testing.T) {
 	rig := newTestRig()
 	defer rig.shutdown()

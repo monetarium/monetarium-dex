@@ -462,11 +462,14 @@ func (a *Archiver) AllActiveUserMatches(aid account.AccountID) ([]*db.MatchData,
 	defer cancel()
 
 	var matches []*db.MatchData
-	for schema := range a.markets {
+	for schema, mkt := range a.markets {
 		matchesTableName := fullMatchesTableName(a.dbName, schema)
 		mdM, err := userMatches(ctx, a.db, matchesTableName, aid, false)
 		if err != nil {
 			return nil, err
+		}
+		for _, match := range mdM {
+			match.Base, match.Quote = mkt.Base, mkt.Quote
 		}
 
 		matches = append(matches, mdM...)

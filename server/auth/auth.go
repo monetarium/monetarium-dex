@@ -8,8 +8,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
+	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -109,17 +112,25 @@ type respHandler struct {
 	expire *time.Timer
 }
 
+// userRequests holds the response handlers of the requests sent to a user. When
+// the user logs in again, the new clientInfo shares it with the old one, which
+// running requests and their expirations still use.
+type userRequests struct {
+	reqMtx       sync.Mutex
+	respHandlers map[uint64]*respHandler
+}
+
 // clientInfo represents a DEX client, including account information and last
 // known comms.Link.
 type clientInfo struct {
 	acct *account.Account
 	conn comms.Link
+	*userRequests
 
-	mtx          sync.Mutex
-	respHandlers map[uint64]*respHandler
-	tier         int64
-	score        int32
-	bonds        []*db.Bond // only confirmed and active, not pending
+	mtx   sync.Mutex
+	tier  int64
+	score int32
+	bonds []*db.Bond // only confirmed and active, not pending
 }
 
 // not thread-safe
@@ -173,8 +184,8 @@ func (client *clientInfo) pruneBonds(lockTimeThresh int64) (pruned []*db.Bond, b
 }
 
 func (client *clientInfo) rmHandler(id uint64) bool {
-	client.mtx.Lock()
-	defer client.mtx.Unlock()
+	client.reqMtx.Lock()
+	defer client.reqMtx.Unlock()
 	_, found := client.respHandlers[id]
 	if found {
 		delete(client.respHandlers, id)
@@ -184,8 +195,8 @@ func (client *clientInfo) rmHandler(id uint64) bool {
 
 // logReq associates the specified response handler with the message ID.
 func (client *clientInfo) logReq(id uint64, f func(comms.Link, *msgjson.Message), expireTime time.Duration, expire func()) {
-	client.mtx.Lock()
-	defer client.mtx.Unlock()
+	client.reqMtx.Lock()
+	defer client.reqMtx.Unlock()
 	doExpire := func() {
 		// Delete the response handler, and call the provided expire function if
 		// (*clientInfo).respHandler has not already retrieved the handler
@@ -204,8 +215,8 @@ func (client *clientInfo) logReq(id uint64, f func(comms.Link, *msgjson.Message)
 // handler is found, it is also deleted from the map before being returned, and
 // the expiration Timer is stopped.
 func (client *clientInfo) respHandler(id uint64) *respHandler {
-	client.mtx.Lock()
-	defer client.mtx.Unlock()
+	client.reqMtx.Lock()
+	defer client.reqMtx.Unlock()
 
 	handler := client.respHandlers[id]
 	if handler == nil {
@@ -257,8 +268,13 @@ type AuthManager struct {
 	matchOutcomes  map[account.AccountID]*latestMatchOutcomes
 	preimgOutcomes map[account.AccountID]*latestPreimageOutcomes
 	orderOutcomes  map[account.AccountID]*latestOrders // cancel/complete, was in clientInfo.recentOrders
+	logins         map[account.AccountID]int           // running logins, which keep the user's outcomes
 
 	txDataSources map[uint32]TxDataSource
+	txLookupMtx   sync.Mutex
+	txLookups     map[txLookupKey][]*txLookup             // the running ones, oldest first
+	lateTxs       map[account.AccountID]map[string][]byte // by asset and coin ID
+	lateTxsSize   map[account.AccountID]int
 
 	prepaidBondMtx sync.Mutex
 }
@@ -438,7 +454,11 @@ func NewAuthManager(cfg *Config) *AuthManager {
 		matchOutcomes:    make(map[account.AccountID]*latestMatchOutcomes),
 		preimgOutcomes:   make(map[account.AccountID]*latestPreimageOutcomes),
 		orderOutcomes:    make(map[account.AccountID]*latestOrders),
+		logins:           make(map[account.AccountID]int),
 		txDataSources:    cfg.TxDataSources,
+		txLookups:        make(map[txLookupKey][]*txLookup),
+		lateTxs:          make(map[account.AccountID]map[string][]byte),
+		lateTxsSize:      make(map[account.AccountID]int),
 	}
 
 	// Unauthenticated
@@ -760,7 +780,7 @@ func (auth *AuthManager) integrateOutcomes(
 		piMissCount = preimgOutcomes.misses()
 		score += ViolationPreimageMiss.Score() * piMissCount
 	}
-	if !auth.freeCancels {
+	if !auth.freeCancels && orderOutcomes != nil {
 		totalOrds, cancels := orderOutcomes.counts() // completions := totalOrds - cancels
 		if totalOrds > auth.GraceLimit() {
 			cancelRate := float64(cancels) / float64(totalOrds)
@@ -1088,6 +1108,9 @@ func (auth *AuthManager) ForgiveMatchFail(user account.AccountID, mid order.Matc
 	// Reload outcomes from DB. NOTE: This does not use loadUserScore because we
 	// also need to update the matchOutcomes map if the user is online.
 	latestMatches, latestPreimageResults, latestFinished, err := auth.loadUserOutcomes(user)
+	if err != nil {
+		return
+	}
 	auth.violationMtx.Lock()
 	_, online := auth.matchOutcomes[user]
 	if online {
@@ -1349,10 +1372,34 @@ func (auth *AuthManager) removeClient(client *clientInfo) {
 	auth.unbookers[user] = time.AfterFunc(auth.miaUserTimeout, func() { auth.unbookUserOrders(user) })
 
 	auth.violationMtx.Lock()
+	if auth.logins[user] == 0 { // else loginDone deletes them
+		auth.deleteOutcomes(user)
+	}
+	auth.violationMtx.Unlock()
+}
+
+// deleteOutcomes must be called with the violationMtx locked.
+func (auth *AuthManager) deleteOutcomes(user account.AccountID) {
 	delete(auth.matchOutcomes, user)
 	delete(auth.preimgOutcomes, user)
 	delete(auth.orderOutcomes, user)
-	auth.violationMtx.Unlock()
+}
+
+// loginDone ends a login that was counted in the logins map. If it was the
+// user's last one running and left them offline, their outcomes are deleted.
+func (auth *AuthManager) loginDone(user account.AccountID) {
+	auth.connMtx.RLock()
+	defer auth.connMtx.RUnlock()
+	auth.violationMtx.Lock()
+	defer auth.violationMtx.Unlock()
+	auth.logins[user]--
+	if auth.logins[user] > 0 {
+		return
+	}
+	delete(auth.logins, user)
+	if auth.users[user] == nil {
+		auth.deleteOutcomes(user)
+	}
 }
 
 func matchStatusToViol(status order.MatchStatus) Violation {
@@ -1533,12 +1580,9 @@ func (auth *AuthManager) handleConnect(conn comms.Link, msg *msgjson.Message) *m
 	}
 
 	// Check to see if there is already an existing client for this account.
-	respHandlers := make(map[uint64]*respHandler)
-	oldClient := auth.user(acctInfo.ID)
-	if oldClient != nil {
-		oldClient.mtx.Lock()
-		respHandlers = oldClient.respHandlers
-		oldClient.mtx.Unlock()
+	reqs := &userRequests{respHandlers: make(map[uint64]*respHandler)}
+	if oldClient := auth.user(acctInfo.ID); oldClient != nil {
+		reqs = oldClient.userRequests
 	}
 
 	// Compute the user's score, loading the preimage/order/match outcomes.
@@ -1559,8 +1603,11 @@ func (auth *AuthManager) handleConnect(conn comms.Link, msg *msgjson.Message) *m
 	log.Debugf("User %v score = %d:%d (%d successes) - %d (violations) - %d (%d preimage misses) ",
 		user, score, successScore, successCount, -violationScore, -piMissScore, piMissCount)
 
-	// Make outcome entries for the user.
+	// Make outcome entries for the user. An old link that goes down during this
+	// login does not delete them.
 	auth.violationMtx.Lock()
+	auth.logins[user]++
+	defer auth.loginDone(user)
 	auth.matchOutcomes[user] = latestMatches
 	auth.preimgOutcomes[user] = latestPreimageResults
 	auth.orderOutcomes[user] = latestFinished
@@ -1569,7 +1616,7 @@ func (auth *AuthManager) handleConnect(conn comms.Link, msg *msgjson.Message) *m
 	client := &clientInfo{
 		acct:         acctInfo,
 		conn:         conn,
-		respHandlers: respHandlers,
+		userRequests: reqs,
 	}
 
 	// Get the list of active orders for this user.
@@ -1707,8 +1754,89 @@ func (auth *AuthManager) handleConnect(conn comms.Link, msg *msgjson.Message) *m
 		"bond tier = %v, score = %v",
 		user, conn.Addr(), len(msgOrderStatuses), len(msgMatches), client.tier, bondTier, score)
 	auth.addClient(client)
+	auth.updateScore(client)
+	auth.sendMissedRevokes(user, matches)
 
 	return nil
+}
+
+// updateScore counts the outcomes that were recorded since the score of a new
+// client was computed. If they change it, the user is told, and penalized if it
+// lowers their tier below 1. A newer login of the user does this itself.
+func (auth *AuthManager) updateScore(client *clientInfo) {
+	user := client.acct.ID
+	if auth.user(user) != client {
+		return
+	}
+	client.mtx.Lock()
+	auth.violationMtx.Lock()
+	score := auth.userScore(user)
+	auth.violationMtx.Unlock()
+	rep := auth.userReputation(client.bondTier(), score)
+	wasTier, tier := client.tier, rep.EffectiveTier()
+	scoreChanged := client.score != score
+	client.tier, client.score = tier, score
+	client.mtx.Unlock()
+
+	const reason = "outcomes recorded during the login"
+	if tier < wasTier && tier < 1 {
+		auth.Penalize(user, account.FailureToAct, reason)
+	}
+	if tier != wasTier {
+		auth.sendTierChanged(user, rep, reason)
+	} else if scoreChanged {
+		auth.sendScoreChanged(user, rep)
+	}
+}
+
+// sendMissedRevokes sends a revoke_match for each of the user's matches that was
+// revoked since it was read as active for the connect response. The user was no
+// client yet, so the message sent then may have reached nobody.
+func (auth *AuthManager) sendMissedRevokes(user account.AccountID, matches []*db.MatchData) {
+	type market struct{ base, quote uint32 }
+	matchIDs := make(map[market][]order.MatchID)
+	matchData := make(map[order.MatchID]*db.MatchData, len(matches))
+	for _, match := range matches {
+		mkt := market{match.Base, match.Quote}
+		matchIDs[mkt] = append(matchIDs[mkt], match.ID)
+		matchData[match.ID] = match
+	}
+
+	sendRevoke := func(matchID order.MatchID, oid order.OrderID) {
+		rev := &msgjson.RevokeMatch{
+			OrderID: oid[:],
+			MatchID: matchID[:],
+		}
+		auth.Sign(rev)
+		ntfn, err := msgjson.NewNotification(msgjson.RevokeMatchRoute, rev)
+		if err != nil {
+			log.Errorf("Failed to create '%s' notification for user %v, match %v: %v",
+				msgjson.RevokeMatchRoute, user, matchID, err)
+			return
+		}
+		auth.Notify(user, ntfn)
+	}
+
+	for mkt, ids := range matchIDs {
+		statuses, err := auth.storage.MatchStatuses(user, mkt.base, mkt.quote, ids)
+		if err != nil {
+			log.Errorf("MatchStatuses error after login: acct = %v, base = %d, quote = %d, matchIDs = %v: %v",
+				user, mkt.base, mkt.quote, ids, err)
+			continue
+		}
+		for _, status := range statuses {
+			if status.Active || status.Status >= order.MatchComplete {
+				continue // a completed match is inactive too
+			}
+			match := matchData[status.ID]
+			if match.MakerAcct == user {
+				sendRevoke(match.ID, match.Maker)
+			}
+			if match.TakerAcct == user {
+				sendRevoke(match.ID, match.Taker)
+			}
+		}
+	}
 }
 
 func (auth *AuthManager) loadRecentFinishedOrders(aid account.AccountID, N int) (*latestOrders, error) {
@@ -1801,13 +1929,158 @@ func (mm *marketMatches) idList() []order.MatchID {
 	return ids
 }
 
-// getTxData gets the tx data for the coin ID.
-func (auth *AuthManager) getTxData(assetID uint32, coinID []byte) ([]byte, error) {
+// txLookupTimeout is how long a match_status request waits for transactions from
+// the nodes, for all its matches together and with their DB queries. It holds up
+// all other messages of its client meanwhile.
+var txLookupTimeout = 2 * time.Second
+
+const (
+	// maxTxLookups is how many lookups of an asset's transactions a user has at a
+	// time, with those whose node does not answer. Bitcoin's client sends one
+	// request at a time, so they hold up the server's other requests, such as the
+	// check of another user's swap.
+	maxTxLookups = 3
+	// txLookupRetry is after how long a coin's lookup is started once more. That is
+	// for a call that never returns, so it is longer than a slow node's line of
+	// requests: 60 of them at 3 s each. The client has 12 minutes on mainnet.
+	txLookupRetry = 3 * time.Minute
+	// maxLateTxsSize is how many bytes of late transactions are kept.
+	maxLateTxsSize = 16 << 20
+)
+
+type txLookupKey struct {
+	user    account.AccountID
+	assetID uint32
+}
+
+// txLookup is a running request for a transaction. txData and err are set once done is
+// closed.
+type txLookup struct {
+	coin    string // asset and coin ID
+	started time.Time
+	done    chan struct{}
+	txData  []byte
+	err     error
+}
+
+// getTxData gets the tx data for the user's coin ID, or an error once ctx has
+// ended. Not every backend can cancel a request to a node that hangs, so a lookup
+// runs on, and its result is kept for the next request. Once ctx has ended, or
+// while one of the user's lookups for the asset is late, others start but are not
+// waited for.
+func (auth *AuthManager) getTxData(ctx context.Context, user account.AccountID, assetID uint32, coinID []byte) ([]byte, error) {
 	txDataSrc, found := auth.txDataSources[assetID]
 	if !found {
 		return nil, fmt.Errorf("no tx data source for asset ID %d", assetID)
 	}
-	return txDataSrc(coinID)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	key := txLookupKey{user, assetID}
+	lookup := &txLookup{
+		coin:    dex.BipIDSymbol(assetID) + string(coinID),
+		started: time.Now(),
+		done:    make(chan struct{}),
+	}
+	auth.txLookupMtx.Lock()
+	if txData, found := auth.lateTxs[user][lookup.coin]; found {
+		auth.txLookupMtx.Unlock()
+		return txData, nil
+	}
+	running := auth.txLookups[key]
+	var sameCoin int
+	var newest *txLookup // of the coin
+	for _, other := range running {
+		if time.Since(other.started) >= txLookupTimeout {
+			cancel()
+		}
+		if other.coin == lookup.coin {
+			sameCoin++
+			newest = other
+		}
+	}
+	switch {
+	// The last place is for another coin.
+	case newest != nil && (sameCoin == maxTxLookups-1 || time.Since(newest.started) < txLookupRetry):
+		lookup = newest
+	case len(running) >= maxTxLookups:
+		auth.txLookupMtx.Unlock()
+		return nil, errors.New("the node does not answer earlier requests")
+	default:
+		auth.txLookups[key] = append(running, lookup)
+		go auth.runTxLookup(ctx, key, lookup, func() ([]byte, error) { return txDataSrc(coinID) })
+	}
+	auth.txLookupMtx.Unlock()
+
+	select {
+	case <-lookup.done:
+		return lookup.txData, lookup.err
+	case <-ctx.Done():
+		return nil, errors.New("timed out waiting for the node")
+	}
+}
+
+// runTxLookup runs a lookup of getTxData. The result is kept if ctx has ended, as
+// the request that started it does not wait then.
+func (auth *AuthManager) runTxLookup(ctx context.Context, key txLookupKey, lookup *txLookup, get func() ([]byte, error)) {
+	defer func() {
+		if pv := recover(); pv != nil { // as for a panic in the request's handler
+			log.Criticalf("Panic in a tx data lookup: %v\n\nStack:\n\n%s", pv, debug.Stack())
+			lookup.err = errors.New("internal error")
+		}
+		auth.txLookupMtx.Lock()
+		defer auth.txLookupMtx.Unlock()
+		running := slices.DeleteFunc(auth.txLookups[key], func(other *txLookup) bool { return other == lookup })
+		if auth.txLookups[key] = running; len(running) == 0 {
+			delete(auth.txLookups, key)
+		}
+		if lookup.err == nil && ctx.Err() != nil {
+			auth.keepLateTx(key.user, lookup.coin, lookup.txData)
+		}
+		close(lookup.done)
+	}()
+	lookup.txData, lookup.err = get()
+}
+
+// keepLateTx keeps a transaction for the user's next request. When there is no room,
+// the user who holds the most loses as many as needed, in no fixed order. The
+// txLookupMtx must be held.
+func (auth *AuthManager) keepLateTx(user account.AccountID, coin string, txData []byte) {
+	if _, found := auth.lateTxs[user][coin]; found {
+		return
+	}
+	size := len(coin) + len(txData)
+	for {
+		var total int
+		var most account.AccountID
+		for holder, held := range auth.lateTxsSize {
+			total += held
+			if held > auth.lateTxsSize[most] {
+				most = holder
+			}
+		}
+		if total == 0 || total+size <= maxLateTxsSize {
+			break
+		}
+		for oldCoin, oldTxData := range auth.lateTxs[most] {
+			if total+size <= maxLateTxsSize {
+				break
+			}
+			oldSize := len(oldCoin) + len(oldTxData)
+			delete(auth.lateTxs[most], oldCoin)
+			auth.lateTxsSize[most] -= oldSize
+			total -= oldSize
+		}
+		if len(auth.lateTxs[most]) == 0 {
+			delete(auth.lateTxs, most)
+			delete(auth.lateTxsSize, most)
+		}
+	}
+	if auth.lateTxs[user] == nil {
+		auth.lateTxs[user] = make(map[string][]byte)
+	}
+	auth.lateTxs[user][coin] = txData
+	auth.lateTxsSize[user] += size
 }
 
 // handleMatchStatus handles requests to the 'match_status' route.
@@ -1851,7 +2124,10 @@ func (auth *AuthManager) handleMatchStatus(conn comms.Link, msg *msgjson.Message
 		}
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), txLookupTimeout)
+	defer cancel()
 	results := make([]*msgjson.MatchStatusResult, 0, count) // should be non-nil even for count==0
+	var noTxData []string
 	for _, mm := range mkts {
 		statuses, err := auth.storage.MatchStatuses(client.acct.ID, mm.base, mm.quote, mm.idList())
 		// no results is not an error
@@ -1861,6 +2137,7 @@ func (auth *AuthManager) handleMatchStatus(conn comms.Link, msg *msgjson.Message
 			return msgjson.NewError(msgjson.RPCInternalError, "DB error")
 		}
 		for _, status := range statuses {
+			// Without the transaction the client still learns the status.
 			var makerTxData, takerTxData []byte
 			var assetID uint32
 			switch {
@@ -1869,22 +2146,20 @@ func (auth *AuthManager) handleMatchStatus(conn comms.Link, msg *msgjson.Message
 				if status.TakerSell {
 					assetID = mm.quote
 				}
-				makerTxData, err = auth.getTxData(assetID, status.MakerSwap)
+				makerTxData, err = auth.getTxData(ctx, client.acct.ID, assetID, status.MakerSwap)
 				if err != nil {
-					log.Errorf("failed to get maker tx data for %s %s: %v", dex.BipIDSymbol(assetID),
-						coinIDString(assetID, status.MakerSwap), err)
-					return msgjson.NewError(msgjson.RPCInternalError, "blockchain retrieval error")
+					noTxData = append(noTxData, fmt.Sprintf("maker's %s %s: %v", dex.BipIDSymbol(assetID),
+						coinIDString(assetID, status.MakerSwap), err))
 				}
 			case status.IsMaker && status.Status == order.TakerSwapCast:
 				assetID = mm.quote
 				if status.TakerSell {
 					assetID = mm.base
 				}
-				takerTxData, err = auth.getTxData(assetID, status.TakerSwap)
+				takerTxData, err = auth.getTxData(ctx, client.acct.ID, assetID, status.TakerSwap)
 				if err != nil {
-					log.Errorf("failed to get taker tx data for %s %s: %v", dex.BipIDSymbol(assetID),
-						coinIDString(assetID, status.TakerSwap), err)
-					return msgjson.NewError(msgjson.RPCInternalError, "blockchain retrieval error")
+					noTxData = append(noTxData, fmt.Sprintf("taker's %s %s: %v", dex.BipIDSymbol(assetID),
+						coinIDString(assetID, status.TakerSwap), err))
 				}
 			}
 
@@ -1905,6 +2180,10 @@ func (auth *AuthManager) handleMatchStatus(conn comms.Link, msg *msgjson.Message
 		}
 	}
 
+	if len(noTxData) > 0 {
+		log.Errorf("no tx data for %d of %d match statuses, acct = %s, first the %s",
+			len(noTxData), len(results), client.acct.ID, noTxData[0])
+	}
 	log.Tracef("%d results for %d requested match statuses, acct = %s",
 		len(results), len(matchReqs), client.acct.ID)
 
