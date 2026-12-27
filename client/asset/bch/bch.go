@@ -37,12 +37,14 @@ const (
 	BipID = 145
 	// The default fee is passed to the user as part of the asset.WalletInfo
 	// structure.
-	defaultFee         = 100
-	minNetworkVersion  = 270000 // v27.0.0-49ad6a9a9
-	walletTypeRPC      = "bitcoindRPC"
-	walletTypeSPV      = "SPV"
-	walletTypeLegacy   = ""
-	walletTypeElectrum = "electrumRPC"
+	defaultFee = 100
+	// defaultFeeRateLimit is the default value for the feeratelimit.
+	defaultFeeRateLimit = 1400
+	minNetworkVersion   = 270000 // v27.0.0-49ad6a9a9
+	walletTypeRPC       = "bitcoindRPC"
+	walletTypeSPV       = "SPV"
+	walletTypeLegacy    = ""
+	walletTypeElectrum  = "electrumRPC"
 )
 
 var (
@@ -57,14 +59,14 @@ var (
 		Tab:               "External",
 		Description:       "Connect to bitcoind",
 		DefaultConfigPath: dexbtc.SystemConfigPath("bitcoin"), // Same as bitcoin. That's dumb.
-		ConfigOpts:        append(btc.RPCConfigOpts("Bitcoin Cash", ""), btc.CommonConfigOpts("BCH", true)...),
+		ConfigOpts:        append(btc.RPCConfigOpts("Bitcoin Cash", ""), btc.CommonConfigOpts("BCH", true, defaultFee, defaultFeeRateLimit)...),
 		MultiFundingOpts:  btc.MultiFundingOpts,
 	}
 	spvWalletDefinition = &asset.WalletDefinition{
 		Type:             walletTypeSPV,
 		Tab:              "Native",
 		Description:      "Use the built-in SPV wallet",
-		ConfigOpts:       btc.CommonConfigOpts("BCH", true),
+		ConfigOpts:       btc.CommonConfigOpts("BCH", true, defaultFee, defaultFeeRateLimit),
 		Seeded:           true,
 		MultiFundingOpts: btc.MultiFundingOpts,
 	}
@@ -74,7 +76,7 @@ var (
 		Tab:         "Electron Cash  (external)",
 		Description: "Use an external Electron Cash (BCH Electrum fork) Wallet",
 		// json: DefaultConfigPath: filepath.Join(btcutil.AppDataDir("electrom-cash", false), "config"), // maybe?
-		ConfigOpts:       btc.CommonConfigOpts("BCH", true),
+		ConfigOpts:       btc.CommonConfigOpts("BCH", true, defaultFee, defaultFeeRateLimit),
 		MultiFundingOpts: btc.MultiFundingOpts,
 	}
 
@@ -208,6 +210,7 @@ func NewWallet(cfg *asset.WalletConfig, logger dex.Logger, network dex.Network) 
 		ChainParams:          cloneParams,
 		Ports:                netPorts,
 		DefaultFallbackFee:   defaultFee,
+		DefaultFeeRateLimit:  defaultFeeRateLimit,
 		Segwit:               false,
 		InitTxSizeBase:       dexbtc.InitTxSizeBase,
 		InitTxSize:           dexbtc.InitTxSize,

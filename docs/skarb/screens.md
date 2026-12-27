@@ -338,9 +338,8 @@ Over DCRDEX's native SPV wallets in core (plan.md step 5). Each page has:
   transaction takes it when neither the book nor the server gives a rate
   ([`client/core/core.go:5327-5378`][dex:client/core/core.go:5327-5378],
   [`client/asset/btc/btc.go:2519-2524`][dex:client/asset/btc/btc.go:2519-2524]). The fallback is 100
-  sat/vB for BTC and LTC alike, since LTC's SPV wallet takes BTC's options and defaults
-  ([`:53`][dex:client/asset/btc/btc.go:53], [`:242`][dex:client/asset/btc/btc.go:242],
-  [`:465-467`][dex:client/asset/btc/btc.go:465-467]).
+  sat/vB for BTC ([`:53`][dex:client/asset/btc/btc.go:53]) and 10 litoshi/vB for LTC
+  (`defaultFee` in `client/asset/ltc/ltc.go`).
 
 **Tests:**
 
@@ -704,8 +703,6 @@ Coinpaprika's two "LTC" entries, fetched on 2026-11-29.
 [skarb:ui/page/root/wallet_selector_page.go:406]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/root/wallet_selector_page.go#L406
 [skarb:ui/page/send/page.go:633]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/send/page.go#L633
 [skarb:ui/page/wallet/single_wallet_main_page.go:366]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/wallet/single_wallet_main_page.go#L366
-[dex:client/asset/btc/btc.go:242]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L242
-[dex:client/asset/btc/btc.go:465-467]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L465-L467
 [dex:client/asset/btc/btc.go:5342]: https://github.com/monetarium/monetarium-dex/blob/c5ba192eea790672e1a3037daa03159f4fac5b4e/client/asset/btc/btc.go#L5342
 [skarb:ui/page/components/coinformat.go:106-108]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/components/coinformat.go#L106-L108
 [skarb:ui/page/root/wallet_selector_page.go:404-409]: https://github.com/monetarium/skarb-wallet/blob/97cac0abbb2bfbcc118f0683dbe68685b18c6443/ui/page/root/wallet_selector_page.go#L404-L409

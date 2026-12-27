@@ -6485,6 +6485,9 @@ func TestSPVEstimateChangeDustRate(t *testing.T) {
 		WalletInfo:  WalletInfo,
 		Segwit:      true,
 		DustRate:    10,
+
+		DefaultFallbackFee:  defaultFee,
+		DefaultFeeRateLimit: defaultFeeRateLimit,
 	}, func(string, *WalletConfig, *chaincfg.Params, dex.Logger) BTCWallet { return &tBtcWallet{} })
 	if err != nil {
 		t.Fatal(err)
