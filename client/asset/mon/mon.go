@@ -1329,12 +1329,13 @@ func (dcr *ExchangeWallet) feeRate(confTarget uint64) (uint64, error) {
 		return 0, fmt.Errorf("fee rate estimation unavailable and external API is disabled")
 	}
 
-	now := time.Now()
-
 	dcr.oracleFeesMtx.Lock()
 	defer dcr.oracleFeesMtx.Unlock()
+	now := time.Now() // with the lock, so that no stamp is later
 	oracleFee := dcr.oracleFees[confTarget]
-	if now.Sub(oracleFee.stamp) < freshFeeAge {
+	// By the wall clock, as the monotonic one stands still in a computer's sleep
+	// on some systems. A clock set back gives an age below 0.
+	if age := now.Round(0).Sub(oracleFee.stamp); age >= 0 && age < freshFeeAge {
 		return oracleFee.rate, nil
 	}
 	if dcr.oracleFailing {

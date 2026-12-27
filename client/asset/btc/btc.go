@@ -762,6 +762,14 @@ type feeRateCache struct {
 	lastError  error
 }
 
+// stampedWithin is whether the stamp is less than d old by the wall clock, as
+// the monotonic one stands still in a computer's sleep on some systems. A stamp
+// in the future, left by a clock set back, is not.
+func stampedWithin(stamp time.Time, d time.Duration) bool {
+	age := time.Since(stamp.Round(0)) // Round strips the monotonic reading
+	return age >= 0 && age < d
+}
+
 func (c *feeRateCache) rate(ctx context.Context, net dex.Network) (uint64, error) {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
@@ -770,11 +778,11 @@ func (c *feeRateCache) rate(ctx context.Context, net dex.Network) (uint64, error
 	if c.shelfLife > 0 {
 		shelfLife = c.shelfLife
 	}
-	if time.Since(c.fetchStamp) < shelfLife {
+	if stampedWithin(c.fetchStamp, shelfLife) {
 		return c.lastRate, nil
 	}
 	const errorDelay = time.Minute
-	if time.Since(c.errorStamp) < errorDelay {
+	if stampedWithin(c.errorStamp, errorDelay) {
 		return 0, c.lastError
 	}
 	feeRate, err := c.f(ctx, net)
