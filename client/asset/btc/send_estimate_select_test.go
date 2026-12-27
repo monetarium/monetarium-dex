@@ -146,22 +146,20 @@ func testSubtractEstimateAtChangeDustRule(t *testing.T, segwit bool, walletType 
 	changeScript := pkScript // the change address is of the wallet's kind
 	trAddr, _ := btcutil.NewAddressTaproot(randBytes(32), &chaincfg.MainNetParams)
 	for _, dest := range []btcutil.Address{btcAddr(segwit), trAddr, btcAddr(!segwit)} {
-		destScript, _ := txscript.PayToAddrScript(dest)
 		for _, below := range []bool{true, false} {
 			wallet, node, shutdown := tNewWallet(segwit, walletType)
 			node.signFunc = func(tx *wire.MsgTx) { signFunc(tx, 0, wallet.segwit) }
 			node.changeAddr = addr.String()
-			// The smallest change the rule keeps, and how Withdraw's fee, which
-			// prices the destination as a change output, moves the change.
+			// The smallest change the rule keeps. Withdraw takes the whole fee
+			// off the amount, so the change is what the amount leaves.
 			edge := int64(sort.Search(1e7, func(v int) bool {
 				return !wallet.IsDust(wire.NewTxOut(int64(v), changeScript), max(feeRate, wallet.dustRate))
 			}))
-			offset := int64(wire.NewTxOut(0, changeScript).SerializeSize()-wire.NewTxOut(0, destScript).SerializeSize()) * feeRate
 			change := edge
 			if below {
 				change--
 			}
-			val := balance - uint64(change-offset)
+			val := balance - uint64(change)
 			tx := makeRawTx([]dex.Bytes{randBytes(5), pkScript}, []*wire.TxIn{dummyInput()})
 			txHash := tx.TxHash()
 			node.listUnspent = []*ListUnspentResult{{
@@ -190,8 +188,7 @@ func testSubtractEstimateAtChangeDustRule(t *testing.T, segwit bool, walletType 
 				out += uint64(txOut.Value)
 			}
 			// Without change, all the rest goes to the fee. With it, the fee is
-			// what comes off the amount; a larger destination's network fee
-			// comes out of the change.
+			// what comes off the amount.
 			taken, givenUp := val-uint64(sent.TxOut[0].Value), uint64(0)
 			if !kept {
 				givenUp = balance - out - taken

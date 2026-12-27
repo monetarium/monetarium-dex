@@ -200,7 +200,7 @@ func TestSendReservesLargerOutput(t *testing.T) {
 }
 
 func testSendReservesLargerOutput(t *testing.T, segwit bool, walletType string) {
-	const feeRate, val, reserves, excess = 10, uint64(50_000_000), uint64(30_000_000), uint64(100_000)
+	const feeRate, val, reserves, change = 10, uint64(50_000_000), uint64(30_000_000), uint64(100_000)
 	w := newTReservesWallet(t, segwit, walletType, reserves)
 	p2wsh, err := btcutil.NewAddressWitnessScriptHash(make([]byte, 32), &chaincfg.MainNetParams)
 	if err != nil {
@@ -210,10 +210,9 @@ func testSendReservesLargerOutput(t *testing.T, segwit bool, walletType string) 
 	if segwit {
 		inputSize, outSize = dexbtc.RedeemP2WPKHInputTotalSize, dexbtc.P2WPKHOutputSize
 	}
-	// The large output pays val and leaves excess over a fee that prices the
-	// destination as a change output; the 43-byte P2WSH output costs more.
-	fee := (dexbtc.MinimumTxOverhead + 2*outSize + inputSize) * feeRate
-	change := excess - (dexbtc.P2WSHOutputSize-outSize)*feeRate
+	// The large output pays val and leaves change after the fee, which counts
+	// the 43-byte P2WSH output.
+	fee := (dexbtc.MinimumTxOverhead + dexbtc.P2WSHOutputSize + outSize + inputSize) * feeRate
 
 	for _, s := range []struct {
 		name     string
@@ -221,8 +220,8 @@ func testSendReservesLargerOutput(t *testing.T, segwit bool, walletType string) 
 		subtract bool
 		large    uint64
 	}{
-		{"send", w.Send, false, val + fee + excess},
-		{"withdraw", w.Withdraw, true, val + excess},
+		{"send", w.Send, false, val + fee + change},
+		{"withdraw", w.Withdraw, true, val + change},
 	} {
 		send := func(_ string, val, feeRate uint64) (asset.Coin, error) {
 			return s.send(p2wsh.String(), val, feeRate)

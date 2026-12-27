@@ -81,19 +81,18 @@ func testSubtractEstimateMatchesWithdraw(t *testing.T, segwit bool, walletType s
 	}
 }
 
-// TestSubtractEstimateRefusesWhatWithdrawRefuses checks the case where the fee
-// Withdraw takes off is more than one change output above the transaction's: a
-// legacy wallet's whole balance to a P2WPKH output, smaller than its change
-// output. An amount Withdraw leaves nothing of must be refused as dust.
+// TestSubtractEstimateRefusesWhatWithdrawRefuses checks a legacy wallet's whole
+// balance to a P2WPKH output, smaller than its change output, when the fee takes
+// all of it: Withdraw leaves nothing, and the estimate must refuse it as dust.
 func TestSubtractEstimateRefusesWhatWithdrawRefuses(t *testing.T) {
 	wallet, node, shutdown := tNewWallet(false, walletTypeRPC)
 	defer shutdown()
-	const feeRate = 1000 // the 3 bytes Withdraw charges above one change output are not dust
+	const feeRate = 1000 // the 3 bytes between the two outputs' sizes are not dust
 
 	addr := btcAddr(false)
 	pkScript, _ := txscript.PayToAddrScript(addr)
 	inputSize := uint64(dexbtc.RedeemP2PKHInputSize)
-	withdrawFee := (dexbtc.MinimumTxOverhead + 2*dexbtc.P2PKHOutputSize + inputSize) * feeRate
+	withdrawFee := (dexbtc.MinimumTxOverhead + dexbtc.P2WPKHOutputSize + dexbtc.P2PKHOutputSize + inputSize) * feeRate
 	tx := makeRawTx([]dex.Bytes{randBytes(5), pkScript}, []*wire.TxIn{dummyInput()})
 	txHash := tx.TxHash()
 	node.listUnspent = []*ListUnspentResult{{
