@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -271,8 +272,9 @@ type AuthManager struct {
 
 	txDataSources map[uint32]TxDataSource
 	txLookupMtx   sync.Mutex
-	txLookups     map[uint32]*txLookup // the running one by asset
-	lateTxs       map[string][]byte    // by asset and coin ID
+	txLookups     map[txLookupKey][]*txLookup // the running ones, oldest first
+	lateTxs       map[string][]byte           // by asset and coin ID
+	lateTxsSize   int
 
 	prepaidBondMtx sync.Mutex
 }
@@ -454,7 +456,7 @@ func NewAuthManager(cfg *Config) *AuthManager {
 		orderOutcomes:    make(map[account.AccountID]*latestOrders),
 		logins:           make(map[account.AccountID]int),
 		txDataSources:    cfg.TxDataSources,
-		txLookups:        make(map[uint32]*txLookup),
+		txLookups:        make(map[txLookupKey][]*txLookup),
 		lateTxs:          make(map[string][]byte),
 	}
 
@@ -1931,80 +1933,120 @@ func (mm *marketMatches) idList() []order.MatchID {
 // all other messages of its client meanwhile.
 var txLookupTimeout = 2 * time.Second
 
-// maxLateTxs is how many late transactions are kept, see getTxData.
-const maxLateTxs = 100
+const (
+	// maxTxLookups is how many lookups of an asset's transactions a user has at a
+	// time, with those whose node does not answer. Bitcoin's client sends one
+	// request at a time, so they hold up the server's other requests, such as the
+	// check of another user's swap.
+	maxTxLookups = 3
+	// txLookupRetry is after how long a coin's lookup is started once more. That is
+	// for a call that never returns, so it is longer than a slow node's line of
+	// requests: 60 of them at 3 s each. The client has 12 minutes on mainnet.
+	txLookupRetry = 3 * time.Minute
+	// maxLateTxsSize is how many bytes of late transactions are kept.
+	maxLateTxsSize = 16 << 20
+)
+
+type txLookupKey struct {
+	user    account.AccountID
+	assetID uint32
+}
 
 // txLookup is a running request for a transaction. txData and err are set once done is
 // closed.
 type txLookup struct {
+	coin    string // key of lateTxs
 	started time.Time
 	done    chan struct{}
 	txData  []byte
 	err     error
 }
 
-// getTxData gets the tx data for the coin ID, or an error once ctx has ended. Not
-// every backend can cancel a request to a node that hangs, so only one lookup per
-// asset runs at a time, and once it is late the next ones fail right away. A
-// result that comes too late is kept for the next request.
-func (auth *AuthManager) getTxData(ctx context.Context, assetID uint32, coinID []byte) ([]byte, error) {
+// getTxData gets the tx data for the user's coin ID, or an error once ctx has
+// ended. Not every backend can cancel a request to a node that hangs, so a lookup
+// runs on, and its result is kept for the next request. Once ctx has ended, or
+// while one of the user's lookups for the asset is late, others start but are not
+// waited for.
+func (auth *AuthManager) getTxData(ctx context.Context, user account.AccountID, assetID uint32, coinID []byte) ([]byte, error) {
 	txDataSrc, found := auth.txDataSources[assetID]
 	if !found {
 		return nil, fmt.Errorf("no tx data source for asset ID %d", assetID)
 	}
-	lateKey := dex.BipIDSymbol(assetID) + string(coinID)
-	lookup := &txLookup{done: make(chan struct{})}
-	for {
-		if ctx.Err() != nil {
-			return nil, errors.New("no time left for the lookup")
-		}
-		auth.txLookupMtx.Lock()
-		if txData, found := auth.lateTxs[lateKey]; found {
-			auth.txLookupMtx.Unlock()
-			return txData, nil
-		}
-		running := auth.txLookups[assetID]
-		if running == nil {
-			lookup.started = time.Now()
-			auth.txLookups[assetID] = lookup
-			auth.txLookupMtx.Unlock()
-			break
-		}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	key := txLookupKey{user, assetID}
+	lookup := &txLookup{
+		coin:    dex.BipIDSymbol(assetID) + string(coinID),
+		started: time.Now(),
+		done:    make(chan struct{}),
+	}
+	auth.txLookupMtx.Lock()
+	if txData, found := auth.lateTxs[lookup.coin]; found {
 		auth.txLookupMtx.Unlock()
-		select {
-		case <-running.done:
-		case <-time.After(time.Until(running.started.Add(txLookupTimeout))):
-			return nil, errors.New("the node does not answer an earlier request")
-		case <-ctx.Done():
-			return nil, errors.New("timed out waiting for earlier requests to the node")
+		return txData, nil
+	}
+	running := auth.txLookups[key]
+	var sameCoin int
+	var newest *txLookup // of the coin
+	for _, other := range running {
+		if time.Since(other.started) >= txLookupTimeout {
+			cancel()
+		}
+		if other.coin == lookup.coin {
+			sameCoin++
+			newest = other
 		}
 	}
+	switch {
+	// The last place is for another coin.
+	case newest != nil && (sameCoin == maxTxLookups-1 || time.Since(newest.started) < txLookupRetry):
+		lookup = newest
+	case len(running) >= maxTxLookups:
+		auth.txLookupMtx.Unlock()
+		return nil, errors.New("the node does not answer earlier requests")
+	default:
+		auth.txLookups[key] = append(running, lookup)
+		go auth.runTxLookup(ctx, key, lookup, func() ([]byte, error) { return txDataSrc(coinID) })
+	}
+	auth.txLookupMtx.Unlock()
 
-	go func() {
-		defer func() {
-			if pv := recover(); pv != nil { // as for a panic in the request's handler
-				log.Criticalf("Panic in a tx data lookup: %v\n\nStack:\n\n%s", pv, debug.Stack())
-				lookup.err = errors.New("internal error")
-			}
-			auth.txLookupMtx.Lock()
-			delete(auth.txLookups, assetID)
-			if lookup.err == nil && ctx.Err() != nil {
-				if len(auth.lateTxs) >= maxLateTxs {
-					clear(auth.lateTxs)
-				}
-				auth.lateTxs[lateKey] = lookup.txData
-			}
-			auth.txLookupMtx.Unlock()
-			close(lookup.done)
-		}()
-		lookup.txData, lookup.err = txDataSrc(coinID)
-	}()
 	select {
 	case <-lookup.done:
 		return lookup.txData, lookup.err
 	case <-ctx.Done():
 		return nil, errors.New("timed out waiting for the node")
 	}
+}
+
+// runTxLookup runs a lookup of getTxData. The result is kept if ctx has ended, as
+// the request that started it does not wait then.
+func (auth *AuthManager) runTxLookup(ctx context.Context, key txLookupKey, lookup *txLookup, get func() ([]byte, error)) {
+	defer func() {
+		if pv := recover(); pv != nil { // as for a panic in the request's handler
+			log.Criticalf("Panic in a tx data lookup: %v\n\nStack:\n\n%s", pv, debug.Stack())
+			lookup.err = errors.New("internal error")
+		}
+		auth.txLookupMtx.Lock()
+		defer auth.txLookupMtx.Unlock()
+		running := slices.DeleteFunc(auth.txLookups[key], func(other *txLookup) bool { return other == lookup })
+		if auth.txLookups[key] = running; len(running) == 0 {
+			delete(auth.txLookups, key)
+		}
+		if lookup.err == nil && ctx.Err() != nil {
+			if _, found := auth.lateTxs[lookup.coin]; !found {
+				size := len(lookup.coin) + len(lookup.txData)
+				if auth.lateTxsSize+size > maxLateTxsSize {
+					clear(auth.lateTxs)
+					auth.lateTxsSize = 0
+				}
+				auth.lateTxs[lookup.coin] = lookup.txData
+				auth.lateTxsSize += size
+			}
+		}
+		close(lookup.done)
+	}()
+	lookup.txData, lookup.err = get()
 }
 
 // handleMatchStatus handles requests to the 'match_status' route.
@@ -2051,6 +2093,7 @@ func (auth *AuthManager) handleMatchStatus(conn comms.Link, msg *msgjson.Message
 	ctx, cancel := context.WithTimeout(context.Background(), txLookupTimeout)
 	defer cancel()
 	results := make([]*msgjson.MatchStatusResult, 0, count) // should be non-nil even for count==0
+	var noTxData []string
 	for _, mm := range mkts {
 		statuses, err := auth.storage.MatchStatuses(client.acct.ID, mm.base, mm.quote, mm.idList())
 		// no results is not an error
@@ -2069,20 +2112,20 @@ func (auth *AuthManager) handleMatchStatus(conn comms.Link, msg *msgjson.Message
 				if status.TakerSell {
 					assetID = mm.quote
 				}
-				makerTxData, err = auth.getTxData(ctx, assetID, status.MakerSwap)
+				makerTxData, err = auth.getTxData(ctx, client.acct.ID, assetID, status.MakerSwap)
 				if err != nil {
-					log.Errorf("failed to get maker tx data for %s %s: %v", dex.BipIDSymbol(assetID),
-						coinIDString(assetID, status.MakerSwap), err)
+					noTxData = append(noTxData, fmt.Sprintf("maker's %s %s: %v", dex.BipIDSymbol(assetID),
+						coinIDString(assetID, status.MakerSwap), err))
 				}
 			case status.IsMaker && status.Status == order.TakerSwapCast:
 				assetID = mm.quote
 				if status.TakerSell {
 					assetID = mm.base
 				}
-				takerTxData, err = auth.getTxData(ctx, assetID, status.TakerSwap)
+				takerTxData, err = auth.getTxData(ctx, client.acct.ID, assetID, status.TakerSwap)
 				if err != nil {
-					log.Errorf("failed to get taker tx data for %s %s: %v", dex.BipIDSymbol(assetID),
-						coinIDString(assetID, status.TakerSwap), err)
+					noTxData = append(noTxData, fmt.Sprintf("taker's %s %s: %v", dex.BipIDSymbol(assetID),
+						coinIDString(assetID, status.TakerSwap), err))
 				}
 			}
 
@@ -2103,6 +2146,10 @@ func (auth *AuthManager) handleMatchStatus(conn comms.Link, msg *msgjson.Message
 		}
 	}
 
+	if len(noTxData) > 0 {
+		log.Errorf("no tx data for %d of %d match statuses, acct = %s, first the %s",
+			len(noTxData), len(results), client.acct.ID, noTxData[0])
+	}
 	log.Tracef("%d results for %d requested match statuses, acct = %s",
 		len(results), len(matchReqs), client.acct.ID)
 
