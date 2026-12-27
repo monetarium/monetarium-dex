@@ -272,9 +272,9 @@ type AuthManager struct {
 
 	txDataSources map[uint32]TxDataSource
 	txLookupMtx   sync.Mutex
-	txLookups     map[txLookupKey][]*txLookup // the running ones, oldest first
-	lateTxs       map[string][]byte           // by asset and coin ID
-	lateTxsSize   int
+	txLookups     map[txLookupKey][]*txLookup             // the running ones, oldest first
+	lateTxs       map[account.AccountID]map[string][]byte // by asset and coin ID
+	lateTxsSize   map[account.AccountID]int
 
 	prepaidBondMtx sync.Mutex
 }
@@ -457,7 +457,8 @@ func NewAuthManager(cfg *Config) *AuthManager {
 		logins:           make(map[account.AccountID]int),
 		txDataSources:    cfg.TxDataSources,
 		txLookups:        make(map[txLookupKey][]*txLookup),
-		lateTxs:          make(map[string][]byte),
+		lateTxs:          make(map[account.AccountID]map[string][]byte),
+		lateTxsSize:      make(map[account.AccountID]int),
 	}
 
 	// Unauthenticated
@@ -1955,7 +1956,7 @@ type txLookupKey struct {
 // txLookup is a running request for a transaction. txData and err are set once done is
 // closed.
 type txLookup struct {
-	coin    string // key of lateTxs
+	coin    string // asset and coin ID
 	started time.Time
 	done    chan struct{}
 	txData  []byte
@@ -1982,7 +1983,7 @@ func (auth *AuthManager) getTxData(ctx context.Context, user account.AccountID, 
 		done:    make(chan struct{}),
 	}
 	auth.txLookupMtx.Lock()
-	if txData, found := auth.lateTxs[lookup.coin]; found {
+	if txData, found := auth.lateTxs[user][lookup.coin]; found {
 		auth.txLookupMtx.Unlock()
 		return txData, nil
 	}
@@ -2034,23 +2035,52 @@ func (auth *AuthManager) runTxLookup(ctx context.Context, key txLookupKey, looku
 			delete(auth.txLookups, key)
 		}
 		if lookup.err == nil && ctx.Err() != nil {
-			if _, found := auth.lateTxs[lookup.coin]; !found {
-				size := len(lookup.coin) + len(lookup.txData)
-				// As many as needed make room, in no fixed order.
-				for coin, txData := range auth.lateTxs {
-					if auth.lateTxsSize+size <= maxLateTxsSize {
-						break
-					}
-					delete(auth.lateTxs, coin)
-					auth.lateTxsSize -= len(coin) + len(txData)
-				}
-				auth.lateTxs[lookup.coin] = lookup.txData
-				auth.lateTxsSize += size
-			}
+			auth.keepLateTx(key.user, lookup.coin, lookup.txData)
 		}
 		close(lookup.done)
 	}()
 	lookup.txData, lookup.err = get()
+}
+
+// keepLateTx keeps a transaction for the user's next request. When there is no room,
+// the user who holds the most loses as many as needed, in no fixed order. The
+// txLookupMtx must be held.
+func (auth *AuthManager) keepLateTx(user account.AccountID, coin string, txData []byte) {
+	if _, found := auth.lateTxs[user][coin]; found {
+		return
+	}
+	size := len(coin) + len(txData)
+	for {
+		var total int
+		var most account.AccountID
+		for holder, held := range auth.lateTxsSize {
+			total += held
+			if held > auth.lateTxsSize[most] {
+				most = holder
+			}
+		}
+		if total == 0 || total+size <= maxLateTxsSize {
+			break
+		}
+		for oldCoin, oldTxData := range auth.lateTxs[most] {
+			if total+size <= maxLateTxsSize {
+				break
+			}
+			oldSize := len(oldCoin) + len(oldTxData)
+			delete(auth.lateTxs[most], oldCoin)
+			auth.lateTxsSize[most] -= oldSize
+			total -= oldSize
+		}
+		if len(auth.lateTxs[most]) == 0 {
+			delete(auth.lateTxs, most)
+			delete(auth.lateTxsSize, most)
+		}
+	}
+	if auth.lateTxs[user] == nil {
+		auth.lateTxs[user] = make(map[string][]byte)
+	}
+	auth.lateTxs[user][coin] = txData
+	auth.lateTxsSize[user] += size
 }
 
 // handleMatchStatus handles requests to the 'match_status' route.

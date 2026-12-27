@@ -1720,28 +1720,30 @@ func TestLateTxLookup(t *testing.T) {
 	}
 }
 
-// TestLateTxsKept checks that transactions that come too late are kept for more
-// than one client, up to 16 MB in all, and only those.
+// TestLateTxsKept checks that transactions that come too late are kept, up to 16 MB
+// in all, and only those, and that the user who holds the most makes room.
 func TestLateTxsKept(t *testing.T) {
-	sources, late, size := rig.mgr.txDataSources, rig.mgr.lateTxs, rig.mgr.lateTxsSize
-	defer func() { rig.mgr.txDataSources, rig.mgr.lateTxs, rig.mgr.lateTxsSize = sources, late, size }()
-	rig.mgr.lateTxs, rig.mgr.lateTxsSize = make(map[string][]byte), 0
+	sources, late, sizes := rig.mgr.txDataSources, rig.mgr.lateTxs, rig.mgr.lateTxsSize
+	defer func() { rig.mgr.txDataSources, rig.mgr.lateTxs, rig.mgr.lateTxsSize = sources, late, sizes }()
+	rig.mgr.lateTxs, rig.mgr.lateTxsSize = make(map[account.AccountID]map[string][]byte), make(map[account.AccountID]int)
 	started, release := make(chan struct{}), make(chan struct{})
 	data := make(map[string][]byte)
-	rig.mgr.txDataSources = map[uint32]TxDataSource{0: func(coinID []byte) ([]byte, error) {
+	node := map[uint32]TxDataSource{0: func(coinID []byte) ([]byte, error) {
 		started <- struct{}{}
 		<-release
 		return data[string(coinID)], nil
 	}}
-	lookUp := func(dataSize int, tooLate bool) []byte {
+	noNode := map[uint32]TxDataSource{0: func([]byte) ([]byte, error) { return nil, errors.New("test error") }}
+	lookUp := func(user account.AccountID, dataSize int, tooLate bool) []byte {
 		t.Helper()
+		rig.mgr.txDataSources = node
 		coinID := randBytes(36)
-		data[string(coinID)] = randBytes(dataSize)
+		data[string(coinID)] = append(randBytes(36), make([]byte, dataSize-36)...)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		answer := make(chan error, 1)
 		go func() {
-			_, err := rig.mgr.getTxData(ctx, account.AccountID{}, 0, coinID)
+			_, err := rig.mgr.getTxData(ctx, user, 0, coinID)
 			answer <- err
 		}()
 		<-started
@@ -1760,53 +1762,54 @@ func TestLateTxsKept(t *testing.T) {
 		waitTxLookups(t, 0)
 		return coinID
 	}
-	checkKept := func(coinIDs ...[]byte) {
+	kept := func(user account.AccountID, coinIDs ...[]byte) (n int) {
 		t.Helper()
-		if n := len(rig.mgr.lateTxs); n != len(coinIDs) {
-			t.Fatalf("%d transactions kept, want %d", n, len(coinIDs))
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
+		rig.mgr.txDataSources = noNode
 		for _, coinID := range coinIDs {
-			if txData, err := rig.mgr.getTxData(ctx, account.AccountID{1}, 0, coinID); err != nil || !bytes.Equal(txData, data[string(coinID)]) {
-				t.Fatalf("%d bytes of tx data, error %v, want %d", len(txData), err, len(data[string(coinID)]))
+			txData, err := rig.mgr.getTxData(context.Background(), user, 0, coinID)
+			if err != nil {
+				continue
 			}
+			if !bytes.Equal(txData, data[string(coinID)]) {
+				t.Fatalf("%d bytes of tx data, want %d", len(txData), len(data[string(coinID)]))
+			}
+			n++
 		}
+		waitTxLookups(t, 0)
+		return n
 	}
 
-	lookUp(300, false)
-	checkKept()
-	var coinIDs [][]byte
-	for range 200 {
-		coinIDs = append(coinIDs, lookUp(300, true))
+	one, other := account.AccountID(randBytes(32)), account.AccountID(randBytes(32))
+	if n := kept(one, lookUp(one, 300, false)); n != 0 {
+		t.Fatal("a transaction kept that was not late")
 	}
-	const large = 5 << 20 // three of them fit
-	for range 3 {
-		coinIDs = append(coinIDs, lookUp(large, true))
+	var small, large [][]byte
+	for range 100 {
+		small = append(small, lookUp(one, 300, true))
 	}
-	checkKept(coinIDs...)
-
-	// Each more takes the place of one, not of all.
-	for i := range 5 {
-		newest := lookUp(large, true)
-		var size, larges int
-		for coin, txData := range rig.mgr.lateTxs {
+	if n := kept(one, small...); n != len(small) {
+		t.Fatalf("%d transactions kept, want %d", n, len(small))
+	}
+	others := [][]byte{lookUp(other, 300, true), lookUp(other, 2<<20, true)}
+	for range 60 {
+		large = append(large, lookUp(one, 3<<19, true))
+	}
+	if n := kept(other, others...); n != len(others) {
+		t.Errorf("%d transactions of another user kept, want %d", n, len(others))
+	}
+	if n := kept(one, large...); n != 9 { // with the 2 MB of the other user
+		t.Errorf("%d large transactions kept, want 9", n)
+	}
+	if kept(one, large[len(large)-1]) != 1 {
+		t.Error("the newest transaction is not kept")
+	}
+	for user, txs := range rig.mgr.lateTxs {
+		var size int
+		for coin, txData := range txs {
 			size += len(coin) + len(txData)
-			if len(txData) == large {
-				larges++
-			}
 		}
-		if larges != 3 {
-			t.Fatalf("%d large transactions kept, want 3", larges)
-		}
-		if i == 0 && len(rig.mgr.lateTxs) == larges {
-			t.Fatal("no small transaction kept")
-		}
-		if size != rig.mgr.lateTxsSize {
-			t.Fatalf("%d bytes kept, counted %d", size, rig.mgr.lateTxsSize)
-		}
-		if _, found := rig.mgr.lateTxs[dex.BipIDSymbol(0)+string(newest)]; !found {
-			t.Fatal("the newest transaction is not kept")
+		if counted := rig.mgr.lateTxsSize[user]; size != counted {
+			t.Errorf("%d bytes kept for a user, counted %d", size, counted)
 		}
 	}
 }
@@ -2002,11 +2005,14 @@ func TestTxLookupsTimeUp(t *testing.T) {
 	stuck := randBytes(36)
 	node := newTTxNode(append(coinIDs, stuck)...)
 	ask := newTTxAsk(t, node)
-	ask(connectedTUser(t), coinIDs...)
+	user := connectedTUser(t)
+	ask(user, coinIDs...)
 	waitTxLookups(t, len(coinIDs))
-	node.hangs[string(coinIDs[2])] <- nil
-	waitTxLookups(t, len(coinIDs)-1)
-	if tx := ask(connectedTUser(t), stuck, coinIDs[2])[1]; !bytes.Equal(tx, coinIDs[2]) {
+	for _, coinID := range coinIDs {
+		node.hangs[string(coinID)] <- nil
+	}
+	waitTxLookups(t, 0)
+	if tx := ask(user, stuck, coinIDs[2])[1]; !bytes.Equal(tx, coinIDs[2]) {
 		t.Errorf("tx data %x after a slow lookup, want %x", tx, coinIDs[2])
 	}
 }
