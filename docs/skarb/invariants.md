@@ -30,16 +30,17 @@ accepted risks below on 2026-11-26. SKA trading is a separate, later stage.
   app seed.
 - **VAR trading wallet:** one Skarb wallet, fixed for the life of the DEX data, trading from a
   dedicated account that Skarb creates and the user funds by an ordinary transaction from within
-  that wallet, so its staking is untouched. The trading account buys no tickets: Skarb's ticket
-  purchase excludes it. Changing the trading wallet is a reset of the DEX data.
+  that wallet, so its staking is untouched. While trading is on, the trading account buys no
+  tickets: Skarb's ticket purchase excludes it. Changing the trading wallet is a reset of the DEX
+  data.
 - **VAR seam:** `client/asset/mon` wraps Skarb's in-process `monetarium-wallet` wallet, so the
   Monetarium rules of the driver's SPV wallet apply unchanged. Skarb does not re-implement them.
 - **DEX login:** Skarb logs in to the DEX when it starts, with its startup passphrase as the DEX app
   password. Trading requires a startup passphrase, which Skarb otherwise leaves optional and core
-  requires (DEX [`client/core/core.go:4525-4526`][dex:client/core/core.go:4525-4526]), and a change
-  to it changes the DEX password ([`:3493`][dex:client/core/core.go:3493]). So trades resume with
-  the app once login succeeds; after a failed login the user may continue without trading, and swaps
-  and bond refunds then wait until trading starts (plan.md step 5).
+  requires (DEX [`client/core/core.go:4525-4526`][dex:client/core/core.go:4525-4526]), not a PIN,
+  and a change to it changes the DEX password ([`:3493`][dex:client/core/core.go:3493]). So trades
+  resume with the app once login succeeds; after a failed login the user may continue without
+  trading, and swaps and bond refunds then wait until trading starts (plan.md step 5).
 - **Lock times:** on mainnet, DCRDEX's defaults, 8 hours for the taker and 20 hours for the maker
   (DEX [`dex/asset.go:17-18`][dex:dex/asset.go:17-18]). They are global and fixed on mainnet, so VAR
   cannot have its own. On testnet they are 4 and 10 hours (plan.md step 5).
@@ -51,7 +52,7 @@ accepted risks below on 2026-11-26. SKA trading is a separate, later stage.
   the lid is closed, the computer is shut down, restarted (an operating-system update included) or
   loses power, Skarb is forced to quit or crashes, or the network is lost (item 15). A maker
   redeeming a BTC or LTC contract just before the taker's lock time can lose its coins by the same
-  causes; the plan narrows that case with a margin, and accepts what remains: a redeem sent before
+  causes; core narrows that case with a margin, and what remains is accepted: a redeem sent before
   the margin and still unconfirmed when the taker can refund. Idle sleep after the computer refuses
   Skarb's sleep inhibitor is accepted too (item 15). Two installs restored from one seed and run at
   once share one DEX account and the same coins (item 13); Skarb's user-facing text says to trade
@@ -135,32 +136,34 @@ Moved here from the PoC file; the number is kept.
   [`:943`][skarb:libwallet/assets/dcr/txauthor.go:943]), and the wallet skips locked coins only
   when it gets none
   ([`_vendored/monetarium-wallet/wallet/createtx.go:206-211`][skarb:_vendored/monetarium-wallet/wallet/createtx.go:206-211]).
-  Two gaps remain:
+  Two gaps, both closed by plan.md step 5:
   - **Before login:** the wallet keeps locks in memory only (WAL
-    [`wallet/wallet.go:183`][wallet:wallet/wallet.go:183]). After a restart they are set again
-    only when DEX core logs in and resumes its trades (DEX
-    [`client/core/core.go:7752`][dex:client/core/core.go:7752]). A send from the trading
-    account between Skarb's start and DEX login can spend them.
+    [`wallet/wallet.go:183`][wallet:wallet/wallet.go:183]). After a restart they are set again only
+    when DEX core logs in and resumes its trades (DEX
+    [`client/core/core.go:7752`][dex:client/core/core.go:7752]). A send from the trading account
+    between Skarb's start and DEX login could spend them; now no wallet page opens before login, and
+    such a send is refused while core is not running.
   - **Between listing a send's coins and its publish:** Skarb lists the coins, the user may pick
-    from them, Skarb builds the send without locking its inputs (SKARB
+    from them, Skarb built the send without locking its inputs (SKARB
     [`libwallet/assets/dcr/txauthor.go:560`][skarb:libwallet/assets/dcr/txauthor.go:560]) and
-    publishes it later ([`:651`][skarb:libwallet/assets/dcr/txauthor.go:651]). Until then those
-    coins still list as unspent, so a DEX funding call in between can select the same coin.
+    published it later ([`:651`][skarb:libwallet/assets/dcr/txauthor.go:651]). Until then those
+    coins still listed as unspent, so a DEX funding call in between could select the same coin; now
+    Skarb locks them from the build to the publish.
 
-  A matched order then fails when its swap is due: the match is revoked and the account's score
-  drops. No coins are lost, but a counterparty that already swapped waits for its lock time to
-  refund. A booked order whose coins are gone at login is canceled when core connects to the
-  server (DEX [`client/core/core.go:7115-7136`][dex:client/core/core.go:7115-7136]).
-  Each wallet unlock also retries unpaid VSP fees in the background (SKARB
-  [`libwallet/assets/dcr/ticket.go:410-425`][skarb:libwallet/assets/dcr/ticket.go:410-425]),
-  which would spend from a ticket's account before DEX login; the trading account buys no
-  tickets, so it has none.
+  A matched order whose coins are gone fails when its swap is due: the match is revoked and the
+  account's score drops. No coins are lost, but a counterparty that already swapped waits for its
+  lock time to refund. A booked order whose coins are gone at login is canceled when core connects
+  to the server (DEX [`client/core/core.go:7115-7136`][dex:client/core/core.go:7115-7136]). A wallet
+  unlock, other than a send's, also retries unpaid VSP fees in the background (SKARB
+  [`libwallet/assets/dcr/ticket.go:410-425`][skarb:libwallet/assets/dcr/ticket.go:410-425]), which
+  would spend from a ticket's account before DEX login; while trading is on the trading account buys
+  none, so it can hold only one bought while trading was off.
 - **Accepted risk:** two installs restored from one seed and run at once: the locks of one do
   not exist in the other, so each can spend what the other locked. Skarb's user-facing text
   says to trade from one install at a time.
 - **Exposed by:** an order booked, Skarb restarted, and a send from the trading account before
   DEX login; a DEX `FundOrder` between Skarb listing a send's coins and its publish, from the
-  same account; a ticket purchase from the trading account, which Skarb refuses.
+  same account; a ticket purchase from the trading account, which Skarb refuses while trading is on.
 
 ### 14. Funds the DEX holds are recoverable from the trading wallet's seed, or Skarb keeps them
 
@@ -172,27 +175,26 @@ Moved here from the PoC file; the number is kept.
   - **The derivation:** if a later Skarb version derives the DEX app seed differently, a
     restore yields another seed, and the BTC and LTC funds and the bonds do not show up. Nothing
     reports it.
-  - **Bonds:** after a restore, core rebuilds the bonds the server reports and finds their keys
-    from the app seed. The server reports a bond only while its lock time is more than the
-    server's bond expiry (30 days on mainnet) away (DEX
+  - **Bonds:** after a restore, core rebuilds the bonds the server reports and finds their keys from
+    the app seed. The server reports a bond only while its lock time is more than the server's bond
+    expiry (30 days on mainnet) away (DEX
     [`server/auth/auth.go:1513`][dex:server/auth/auth.go:1513],
     [`dex/asset.go:22`][dex:dex/asset.go:22],
-    [`client/core/core.go:6705-6733`][dex:client/core/core.go:6705-6733]). So after a seed
-    restore, a bond in its last ~30 days is not found, and its coins are lost. With bond renewal
-    on there is usually one such bond. Two conditions hold this up, both closed by the plan (a
-    third, a suspended account, is accepted below): on a fresh profile core keeps a reported bond
-    only with the plan's core fix, since `findBond` saves it before the restored account is in the
-    DB and drops it on the error (DEX
+    [`client/core/core.go:6705-6733`][dex:client/core/core.go:6705-6733]). So after a seed restore,
+    a bond in its last ~30 days is not found, and its coins are lost. With bond renewal on there is
+    usually one such bond. Two conditions held this up, both closed (a third, a suspended account,
+    is accepted below): on a fresh profile core dropped a reported bond, since `findBond` saved it
+    before the restored account was in the DB (DEX
     [`client/core/core.go:6747-6751`][dex:client/core/core.go:6747-6751],
-    [`:4301-4306`][dex:client/core/core.go:4301-4306]); and core refunds a bond only while its
-    wallet is unlocked, which `Login` does only for the current bond asset's wallet on an
-    enabled account with a target tier set
+    [`:4301-4306`][dex:client/core/core.go:4301-4306]), which plan.md step 7's fix changed; and core
+    refunds a bond only while its wallet is unlocked, which `Login` does only for the current bond
+    asset's wallet on an enabled account with a target tier set
     ([`client/core/core.go:5234-5252`][dex:client/core/core.go:5234-5252],
-    [`client/core/bond.go:523-527`][dex:client/core/bond.go:523-527]), so Skarb unlocks its
-    trading wallets after `Login`. A bond broadcast but not yet stored by the server, until it
-    has the server's bond confirmations and the client's postbond has reached the server (longer
-    while the server cannot be reached, and again with each renewal), is reported by nobody, and
-    a restore from the seed loses it.
+    [`client/core/bond.go:523-527`][dex:client/core/bond.go:523-527]), so Skarb unlocks its trading
+    wallets after `Login`. A bond broadcast but not yet stored by the server, until it has the
+    server's bond confirmations and the client's postbond has reached the server (longer while the
+    server cannot be reached, and again with each renewal), is reported by nobody, and a restore
+    from the seed loses it.
   - **Swaps in flight** need the DEX database: a fresh instance "lacks any order or match
     history" (DEX [`client/core/core.go:4253-4255`][dex:client/core/core.go:4253-4255]).
 
@@ -200,22 +202,22 @@ Moved here from the PoC file; the number is kept.
   can strand funds that a seed restore does not bring back.
 - **Accepted risk:** losing the DEX database outside the app (a lost device, a wiped app directory)
   while a swap is in flight or a bond is in its last ~30 days. There is no database export. Skarb
-  states this limit in its user-facing text, and a deletion, reset or switch with no active match,
-  no unrefunded bond and no BTC or LTC balance that one send can move out, by plan.md step 5's rule,
-  goes ahead only after a confirm that says it deletes this computer's trading data, with a line for
-  each BTC or LTC remainder too small to send. Also accepted: if the server goes away while an order
-  is booked, the account cannot be disabled and the order cannot be canceled, so the bond stays
-  locked until the server returns. Also accepted: a bond broadcast but not yet stored by the server
-  is lost on a restore from the seed. Also accepted: discovery after a restore waits for the BTC and
-  LTC syncs, so a stalled sync can hold it until the server no longer reports a bond, which is then
-  lost (plan.md step 7). Also accepted: discovery after a seed restore skips the key of an account
-  the server has suspended. With no record of the server in core's DB yet, core drops that account's
-  bonds and does not refund them. Skarb stores a view-only record before discovery, and with it core
-  refunds such a bond after its lock time, once core has restarted. Until that bond expires on the
-  server (its lock time minus the server's bond expiry), core offers it to the server at login and
-  reconnect, which the server refuses, and counts it as a tier of the account in use: with
-  `penaltyComps` 0 that account's renewal comes late if its own bond is the older one, and with
-  `penaltyComps` 1 core can post one bond it does not need (`TestSkippedBondRestore`).
+  states this limit in its user-facing text, and a deletion, reset or switch with none of plan.md
+  step 5's blockers goes ahead only after a confirm that says it deletes this computer's trading
+  data, with a line for each BTC or LTC remainder too small to send. Also accepted: if the server
+  goes away while an order is booked, the account cannot be disabled and the order cannot be
+  canceled, so the bond stays locked until the server returns. Also accepted: a bond broadcast but
+  not yet stored by the server is lost on a restore from the seed. Also accepted: discovery after a
+  restore waits for the BTC and LTC syncs, so a stalled sync can hold it until the server no longer
+  reports a bond, which is then lost (plan.md step 7). Also accepted: discovery after a seed restore
+  skips the key of an account the server has suspended. With no record of the server in core's DB
+  yet, core drops that account's bonds and does not refund them. Skarb stores a view-only record
+  before discovery, and with it core refunds such a bond after its lock time, once core has
+  restarted. Until that bond expires on the server (its lock time minus the server's bond expiry),
+  core offers it to the server at login and reconnect, which the server refuses, and counts it as a
+  tier of the account in use: with `penaltyComps` 0 that account's renewal comes late if its own
+  bond is the older one, and with `penaltyComps` 1 core can post one bond it does not need
+  (`TestSkippedBondRestore`).
 - **Exposed by:**
   - a fixed test vector: a given trading-wallet seed gives a given DEX app seed in every
     version;
@@ -269,11 +271,11 @@ Moved here from the PoC file; the number is kept.
   spending passphrase, Skarb updates the password the DEX stores for it (DEX
   [`client/core/core.go:3912`][dex:client/core/core.go:3912]) and, with the account locked, has core
   reopen the VAR wallet so that its cached copy is the new one (plan.md step 5).
-- **Accepted risk:** a closed lid, a shutdown or restart (an operating-system update included),
-  a power loss, a forced quit, a crash or a network loss that keeps Skarb from running a redeem
-  before its deadline; idle sleep after the computer refuses Skarb's sleep inhibitor; and the
-  maker's late BTC or LTC redeem above only when it was sent before the margin the plan guards
-  it with and is still unconfirmed when the taker can refund.
+- **Accepted risk:** a closed lid, a shutdown or restart (an operating-system update included), a
+  power loss, a forced quit, a crash or a network loss that keeps Skarb from running a redeem before
+  its deadline; idle sleep after the computer refuses Skarb's sleep inhibitor; and the maker's late
+  BTC or LTC redeem above only when it was sent before the margin and is still unconfirmed when the
+  taker can refund.
 - **Exposed by:** quitting Skarb, or turning off the trading wallet's sync, with an active match:
   the user is told which swap and until when, and the action waits for confirmation; the computer's
   idle sleep held off while any match is active and released after the last one ends; removing the
