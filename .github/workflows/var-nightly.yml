@@ -1,7 +1,8 @@
 # Nightly VAR trade tests on the BTC, LTC and dcrdex harnesses: docs/var-port/plan.md,
 # step 1a. They need other chains' nodes and long runs, so they stay out of the per-PR job.
 # A PR that edits this file, a harness it starts, VAR code it builds (the VAR assets, networks and
-# the server's VAR fee bounds), the trade tests or the swap lock times (dex/asset.go) runs it too:
+# the server's VAR fee bounds), the trade tests, the swap lock times (dex/asset.go) or
+# client/core/trade.go, whose refund logic the trade test refundwon covers, runs it too:
 # the required per-PR job runs neither the trade tests nor the load runs, and such a change
 # reaches them. A new push cancels the PR's run still going. A VAR asset's tests do not reach the
 # runs, save the harness-tagged simnet_test.go's TestLargeSwapUnderLoad: a later pattern overrides
@@ -14,10 +15,10 @@ on:
   pull_request:
     branches: [main]
     paths: [.github/workflows/var-nightly.yml, dex/testing/var/**, 'dex/testing/dcrdex/*.sh',
-      'dex/testing/btc/*.sh', 'dex/testing/ltc/*.sh', dex/asset.go, client/core/simnet_trade.go,
-      client/cmd/simnet-trade-tests/**, client/asset/mon/**, server/asset/mon/**, dex/networks/mon/**,
-      server/dex/var.go, '!client/asset/mon/**_test.go', '!server/asset/mon/**_test.go',
-      '!dex/networks/mon/**_test.go', client/asset/mon/simnet_test.go]
+      'dex/testing/btc/*.sh', 'dex/testing/ltc/*.sh', dex/asset.go, client/core/trade.go,
+      client/core/simnet_trade.go, client/cmd/simnet-trade-tests/**, client/asset/mon/**,
+      server/asset/mon/**, dex/networks/mon/**, server/dex/var.go, '!client/asset/mon/**_test.go',
+      '!server/asset/mon/**_test.go', '!dex/networks/mon/**_test.go', client/asset/mon/simnet_test.go]
 concurrency:
   group: var-nightly-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
