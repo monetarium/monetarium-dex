@@ -1022,9 +1022,6 @@ func (auth *AuthManager) PreimageSuccess(user account.AccountID, epochEnd time.T
 // MissedPreimage registers a missed preimage violation by the user.
 func (auth *AuthManager) MissedPreimage(user account.AccountID, epochEnd time.Time, oid order.OrderID) {
 	score := auth.registerPreimageOutcome(user, true, oid, epochEnd)
-	if score < auth.penaltyThreshold {
-		return
-	}
 
 	// Recompute tier.
 	rep, tierChanged, scoreChanged := auth.computeUserReputation(user, score)
