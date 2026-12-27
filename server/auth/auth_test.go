@@ -1733,7 +1733,8 @@ func TestLateTxsKept(t *testing.T) {
 		<-release
 		return data[string(coinID)], nil
 	}}
-	noNode := map[uint32]TxDataSource{0: func([]byte) ([]byte, error) { return nil, errors.New("test error") }}
+	noTx := func([]byte) ([]byte, error) { return nil, errors.New("test error") }
+	noNode := map[uint32]TxDataSource{0: noTx, 1: noTx}
 	lookUp := func(user account.AccountID, dataSize int, tooLate bool) []byte {
 		t.Helper()
 		rig.mgr.txDataSources = node
@@ -1790,6 +1791,9 @@ func TestLateTxsKept(t *testing.T) {
 	if n := kept(one, small...); n != len(small) {
 		t.Fatalf("%d transactions kept, want %d", n, len(small))
 	}
+	if _, err := rig.mgr.getTxData(context.Background(), one, 1, small[0]); err == nil {
+		t.Error("a transaction of another asset")
+	}
 	others := [][]byte{lookUp(other, 300, true), lookUp(other, 2<<20, true)}
 	for range 60 {
 		large = append(large, lookUp(one, 3<<19, true))
@@ -1802,6 +1806,11 @@ func TestLateTxsKept(t *testing.T) {
 	}
 	if kept(one, large[len(large)-1]) != 1 {
 		t.Error("the newest transaction is not kept")
+	}
+	third := account.AccountID(randBytes(32))
+	thirds := lookUp(third, 3<<19, true)
+	if kept(third, thirds) != 1 || kept(other, others...) != len(others) || kept(one, large...) != 8 {
+		t.Error("the user who holds the most did not make room for a third user")
 	}
 	for user, txs := range rig.mgr.lateTxs {
 		var size int
