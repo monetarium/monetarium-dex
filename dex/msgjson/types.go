@@ -532,7 +532,8 @@ type MatchStatusResult struct {
 	Secret        Bytes `json:"secret,omitempty"`
 	Active        bool  `json:"active"`
 	// MakerTxData and TakerTxData will only be populated by the server when the
-	// match status is MakerSwapCast and TakerSwapCast, respectively.
+	// match status is MakerSwapCast and TakerSwapCast, respectively. They may be
+	// missing even then, if the server's node fails or is slow.
 	MakerTxData Bytes `json:"makertx,omitempty"`
 	TakerTxData Bytes `json:"takertx,omitempty"`
 }
