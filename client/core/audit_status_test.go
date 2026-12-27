@@ -425,7 +425,7 @@ func TestTwoAuditsAtOnce(t *testing.T) {
 				defer a.tracker.mtx.Unlock()
 				a.rig.core.resolveConflictWithServerData(a.rig.dc, a.tracker, a.match, &msgjson.MatchStatusResult{
 					MatchID: a.match.MatchID[:], Status: uint8(order.MakerSwapCast), Active: true,
-					MakerSwap: a.coinID, MakerContract: a.contract})
+					MakerSwap: a.coinID, MakerContract: a.contract, MakerTxData: a.contract})
 			}
 			first, second := byStatus, byMessage
 			if statusFirst {

@@ -164,6 +164,11 @@ type matchTracker struct {
 	// Guarded by exceptionMtx.
 	activeAsked time.Time
 
+	// txDataWaits counts the waits before we ask the server again for the
+	// counterparty's transaction. Only the last one asks, see askForTxDataLater.
+	// Guarded by the trade's mtx.
+	txDataWaits int
+
 	// revokeHandled is whether revokeMatch has told the user and unlocked the
 	// match's reserves. Guarded by the trade's mtx.
 	revokeHandled bool
