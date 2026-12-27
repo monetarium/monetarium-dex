@@ -2036,9 +2036,13 @@ func (auth *AuthManager) runTxLookup(ctx context.Context, key txLookupKey, looku
 		if lookup.err == nil && ctx.Err() != nil {
 			if _, found := auth.lateTxs[lookup.coin]; !found {
 				size := len(lookup.coin) + len(lookup.txData)
-				if auth.lateTxsSize+size > maxLateTxsSize {
-					clear(auth.lateTxs)
-					auth.lateTxsSize = 0
+				// As many as needed make room, in no fixed order.
+				for coin, txData := range auth.lateTxs {
+					if auth.lateTxsSize+size <= maxLateTxsSize {
+						break
+					}
+					delete(auth.lateTxs, coin)
+					auth.lateTxsSize -= len(coin) + len(txData)
 				}
 				auth.lateTxs[lookup.coin] = lookup.txData
 				auth.lateTxsSize += size

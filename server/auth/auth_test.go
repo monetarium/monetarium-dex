@@ -1785,10 +1785,29 @@ func TestLateTxsKept(t *testing.T) {
 		coinIDs = append(coinIDs, lookUp(large, true))
 	}
 	checkKept(coinIDs...)
-	coinIDs = nil
-	for range 3 {
-		coinIDs = append(coinIDs, lookUp(large, true))
-		checkKept(coinIDs...)
+
+	// Each more takes the place of one, not of all.
+	for i := range 5 {
+		newest := lookUp(large, true)
+		var size, larges int
+		for coin, txData := range rig.mgr.lateTxs {
+			size += len(coin) + len(txData)
+			if len(txData) == large {
+				larges++
+			}
+		}
+		if larges != 3 {
+			t.Fatalf("%d large transactions kept, want 3", larges)
+		}
+		if i == 0 && len(rig.mgr.lateTxs) == larges {
+			t.Fatal("no small transaction kept")
+		}
+		if size != rig.mgr.lateTxsSize {
+			t.Fatalf("%d bytes kept, counted %d", size, rig.mgr.lateTxsSize)
+		}
+		if _, found := rig.mgr.lateTxs[dex.BipIDSymbol(0)+string(newest)]; !found {
+			t.Fatal("the newest transaction is not kept")
+		}
 	}
 }
 
