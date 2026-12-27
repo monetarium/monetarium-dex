@@ -184,14 +184,14 @@ var (
 		Tab:               "External",
 		Description:       "Connect to bitcoind",
 		DefaultConfigPath: dexbtc.SystemConfigPath("bitcoin"),
-		ConfigOpts:        append(RPCConfigOpts("Bitcoin", "8332"), CommonConfigOpts("BTC", false)...),
+		ConfigOpts:        append(RPCConfigOpts("Bitcoin", "8332"), CommonConfigOpts("BTC", false, defaultFee, defaultFeeRateLimit)...),
 		MultiFundingOpts:  MultiFundingOpts,
 	}
 	spvWalletDefinition = &asset.WalletDefinition{
 		Type:             walletTypeSPV,
 		Tab:              "Native",
 		Description:      "Use the built-in SPV wallet",
-		ConfigOpts:       CommonConfigOpts("BTC", true),
+		ConfigOpts:       CommonConfigOpts("BTC", true, defaultFee, defaultFeeRateLimit),
 		Seeded:           true,
 		MultiFundingOpts: MultiFundingOpts,
 	}
@@ -201,7 +201,7 @@ var (
 		Tab:         "Electrum (external)",
 		Description: "Use an external Electrum Wallet",
 		// json: DefaultConfigPath: filepath.Join(btcutil.AppDataDir("electrum", false), "config"), // e.g. ~/.electrum/config
-		ConfigOpts:       append(ElectrumConfigOpts, CommonConfigOpts("BTC", false)...),
+		ConfigOpts:       append(ElectrumConfigOpts, CommonConfigOpts("BTC", false, defaultFee, defaultFeeRateLimit)...),
 		MultiFundingOpts: MultiFundingOpts,
 	}
 
@@ -231,15 +231,16 @@ func apiFallbackOpt(defaultV bool) *asset.ConfigOption {
 	}
 }
 
-// CommonConfigOpts are the common options that the Wallets recognize.
-func CommonConfigOpts(symbol string /* upper-case */, withApiFallback bool) []*asset.ConfigOption {
+// CommonConfigOpts are the common options that the Wallets recognize. The
+// fallback fee and the fee rate limit are the coin's defaults, in sats/byte.
+func CommonConfigOpts(symbol string /* upper-case */, withApiFallback bool, fallbackFee, feeRateLimit uint64) []*asset.ConfigOption {
 	opts := []*asset.ConfigOption{
 		{
 			Key:         "fallbackfee",
 			DisplayName: "Fallback fee rate",
 			Description: fmt.Sprintf("The fee rate to use for sending or withdrawing funds and fee payment when"+
 				" estimatesmartfee is not available. Units: %s/kB", symbol),
-			DefaultValue: strconv.FormatFloat(defaultFee*1000/1e8, 'f', -1, 64),
+			DefaultValue: strconv.FormatFloat(float64(fallbackFee)*1000/1e8, 'f', -1, 64),
 		},
 		{
 			Key:         "feeratelimit",
@@ -248,7 +249,7 @@ func CommonConfigOpts(symbol string /* upper-case */, withApiFallback bool) []*a
 				"pay on swap transactions. If feeratelimit is lower than a market's "+
 				"maxfeerate, you will not be able to trade on that market with this "+
 				"wallet.  Units: %s/kB", symbol),
-			DefaultValue: strconv.FormatFloat(defaultFeeRateLimit*1000/1e8, 'f', -1, 64),
+			DefaultValue: strconv.FormatFloat(float64(feeRateLimit)*1000/1e8, 'f', -1, 64),
 		},
 		{
 			Key:         "redeemconftarget",
@@ -462,15 +463,17 @@ type WalletConfig struct {
 	ApiFeeFallback   bool    `ini:"apifeefallback"`
 }
 
-func readBaseWalletConfig(walletCfg *WalletConfig) (*baseWalletConfig, error) {
+// readBaseWalletConfig validates the settings. fallbackFee and feeRateLimit are
+// the coin's defaults, in sats/byte.
+func readBaseWalletConfig(walletCfg *WalletConfig, fallbackFee, feeRateLimit uint64) (*baseWalletConfig, error) {
 	cfg := &baseWalletConfig{}
 	// if values not specified, use defaults. As they are validated as BTC/KB,
 	// we need to convert first.
 	if walletCfg.FallbackFeeRate == 0 {
-		walletCfg.FallbackFeeRate = float64(defaultFee) * 1000 / 1e8
+		walletCfg.FallbackFeeRate = float64(fallbackFee) * 1000 / 1e8
 	}
 	if walletCfg.FeeRateLimit == 0 {
-		walletCfg.FeeRateLimit = float64(defaultFeeRateLimit) * 1000 / 1e8
+		walletCfg.FeeRateLimit = float64(feeRateLimit) * 1000 / 1e8
 	}
 	if walletCfg.RedeemConfTarget == 0 {
 		walletCfg.RedeemConfTarget = defaultRedeemConfTarget
@@ -605,7 +608,7 @@ func (d *Driver) Create(params *asset.CreateWalletParams) error {
 		return err
 	}
 
-	_, err = readBaseWalletConfig(&cfg.WalletConfig)
+	_, err = readBaseWalletConfig(&cfg.WalletConfig, defaultFee, defaultFeeRateLimit)
 	if err != nil {
 		return err
 	}
@@ -759,6 +762,14 @@ type feeRateCache struct {
 	lastError  error
 }
 
+// stampedWithin is whether the stamp is less than d old by the wall clock, as
+// the monotonic one stands still in a computer's sleep on some systems. A stamp
+// in the future, left by a clock set back, is not.
+func stampedWithin(stamp time.Time, d time.Duration) bool {
+	age := time.Since(stamp.Round(0)) // Round strips the monotonic reading
+	return age >= 0 && age < d
+}
+
 func (c *feeRateCache) rate(ctx context.Context, net dex.Network) (uint64, error) {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
@@ -767,11 +778,11 @@ func (c *feeRateCache) rate(ctx context.Context, net dex.Network) (uint64, error
 	if c.shelfLife > 0 {
 		shelfLife = c.shelfLife
 	}
-	if time.Since(c.fetchStamp) < shelfLife {
+	if stampedWithin(c.fetchStamp, shelfLife) {
 		return c.lastRate, nil
 	}
 	const errorDelay = time.Minute
-	if time.Since(c.errorStamp) < errorDelay {
+	if stampedWithin(c.errorStamp, errorDelay) {
 		return 0, c.lastError
 	}
 	feeRate, err := c.f(ctx, net)
@@ -1257,7 +1268,7 @@ func newUnconnectedWallet(cfg *BTCCloneCFG, walletCfg *WalletConfig) (*baseWalle
 		return nil, fmt.Errorf("error creating wallet directory: %w", err)
 	}
 
-	baseCfg, err := readBaseWalletConfig(walletCfg)
+	baseCfg, err := readBaseWalletConfig(walletCfg, cfg.DefaultFallbackFee, cfg.DefaultFeeRateLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -1743,7 +1754,7 @@ func (btc *baseWallet) Reconfigure(ctx context.Context, cfg *asset.WalletConfig,
 	// this validates the configuration parameters, preventing an ugly surprise
 	// when the caller attempts to open the wallet. If no restart is required,
 	// we'll swap out the configuration parameters right away.
-	newCfg, err := readBaseWalletConfig(walletCfg)
+	newCfg, err := readBaseWalletConfig(walletCfg, btc.cloneParams.DefaultFallbackFee, btc.cloneParams.DefaultFeeRateLimit)
 	if err != nil {
 		return false, err
 	}
@@ -2483,7 +2494,7 @@ func (btc *baseWallet) FundOrder(ord *asset.Order) (asset.Coins, []dex.Bytes, ui
 	if btc.feeRateLimit() < ord.MaxFeeRate {
 		return nil, nil, 0, fmt.Errorf(
 			"%v: server's max fee rate %v higher than configued fee rate limit %v",
-			dex.BipIDSymbol(BipID), ord.MaxFeeRate, btc.feeRateLimit())
+			btc.symbol, ord.MaxFeeRate, btc.feeRateLimit())
 	}
 
 	customCfg := new(swapOptions)
@@ -5715,7 +5726,7 @@ func (btc *baseWallet) FundMultiOrder(mo *asset.MultiOrder, maxLock uint64) ([]a
 	if btc.feeRateLimit() < mo.MaxFeeRate {
 		return nil, nil, 0, fmt.Errorf(
 			"%v: server's max fee rate %v higher than configued fee rate limit %v",
-			dex.BipIDSymbol(BipID), mo.MaxFeeRate, btc.feeRateLimit())
+			btc.symbol, mo.MaxFeeRate, btc.feeRateLimit())
 	}
 
 	bal, err := btc.Balance()

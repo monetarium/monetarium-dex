@@ -2222,8 +2222,7 @@ func btcCloneWallet(assetID uint32, node string, wt SimWalletType) (*tWallet, er
 		cfg["walletname"] = node
 	}
 
-	// doge fees are slightly higher than others. Leaving this as 0 will
-	// apply bitcoin limits.
+	// doge fees are slightly higher than others.
 	switch assetID {
 	case doge.BipID:
 		cfg["fallbackfee"] = fmt.Sprintf("%f", dexdoge.DefaultFee*1000/1e8)

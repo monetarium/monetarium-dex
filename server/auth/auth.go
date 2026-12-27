@@ -509,17 +509,17 @@ func (auth *AuthManager) RecordCancel(user account.AccountID, oid, target order.
 	effectiveTier := rep.EffectiveTier()
 	log.Debugf("RecordCancel: user %v strikes %d, bond tier %v => trading tier %v",
 		user, score, rep.BondedTier, effectiveTier)
-	// If their tier sinks below 1, unbook their orders and send a note.
+	if tierChanged {
+		auth.sendTierChanged(user, rep, "excessive, cancellation rate")
+	} else if scoreChanged {
+		auth.sendScoreChanged(user, rep)
+	}
+	// If their tier sinks below 1, unbook their orders and send a note. This is
+	// last, as an unbooked order can change the tier again, with a note of its own.
 	if tierChanged && effectiveTier < 1 {
 		details := fmt.Sprintf("excessive cancellation rate, new tier = %d", effectiveTier)
 		auth.Penalize(user, account.CancellationRate, details)
 	}
-	if tierChanged {
-		go auth.sendTierChanged(user, rep, "excessive, cancellation rate")
-	} else if scoreChanged {
-		go auth.sendScoreChanged(user, rep)
-	}
-
 }
 
 // RecordCompletedOrder records a user's completed order, where completed means
@@ -1016,30 +1016,31 @@ func (auth *AuthManager) registerPreimageOutcome(user account.AccountID, miss bo
 // PreimageSuccess registers an accepted preimage for the user.
 func (auth *AuthManager) PreimageSuccess(user account.AccountID, epochEnd time.Time, oid order.OrderID) {
 	score := auth.registerPreimageOutcome(user, false, oid, epochEnd)
-	auth.computeUserReputation(user, score) // may raise tier, but no action needed
+	rep, tierChanged, _ := auth.computeUserReputation(user, score) // may raise tier
+	if tierChanged {
+		auth.sendTierChanged(user, rep, "preimage provided")
+	}
 }
 
 // MissedPreimage registers a missed preimage violation by the user.
 func (auth *AuthManager) MissedPreimage(user account.AccountID, epochEnd time.Time, oid order.OrderID) {
 	score := auth.registerPreimageOutcome(user, true, oid, epochEnd)
-	if score < auth.penaltyThreshold {
-		return
-	}
 
 	// Recompute tier.
 	rep, tierChanged, scoreChanged := auth.computeUserReputation(user, score)
 	effectiveTier := rep.EffectiveTier()
 	log.Debugf("MissedPreimage: user %v strikes %d, bond tier %v => trading tier %v", user, score, rep.BondedTier, effectiveTier)
-	// If their tier sinks below 1, unbook their orders and send a note.
+	if tierChanged {
+		reason := fmt.Sprintf("preimage not provided upon request for order %v", oid)
+		auth.sendTierChanged(user, rep, reason)
+	} else if scoreChanged {
+		auth.sendScoreChanged(user, rep)
+	}
+	// If their tier sinks below 1, unbook their orders and send a note. Last, as
+	// in RecordCancel.
 	if tierChanged && effectiveTier < 1 {
 		details := fmt.Sprintf("preimage for order %v not provided upon request: new tier = %d", oid, effectiveTier)
 		auth.Penalize(user, account.PreimageReveal, details)
-	}
-	if tierChanged {
-		reason := fmt.Sprintf("preimage not provided upon request for order %v", oid)
-		go auth.sendTierChanged(user, rep, reason)
-	} else if scoreChanged {
-		go auth.sendScoreChanged(user, rep)
 	}
 }
 
@@ -1164,7 +1165,9 @@ func (auth *AuthManager) conn(conn comms.Link) *clientInfo {
 	return auth.conns[conn.ID()]
 }
 
-// sendTierChanged sends a tierchanged notification to an account.
+// sendTierChanged sends a tierchanged notification to an account. An epoch's
+// revoked orders, preimage misses and successes are recorded one right after the
+// other, so these do not use a goroutine: the older note could arrive last.
 func (auth *AuthManager) sendTierChanged(acctID account.AccountID, rep *account.Reputation, reason string) {
 	effectiveTier := rep.EffectiveTier()
 	log.Debugf("Sending tierchanged notification to %v, new tier = %d, reason = %v",

@@ -1329,12 +1329,13 @@ func (dcr *ExchangeWallet) feeRate(confTarget uint64) (uint64, error) {
 		return 0, fmt.Errorf("fee rate estimation unavailable and external API is disabled")
 	}
 
-	now := time.Now()
-
 	dcr.oracleFeesMtx.Lock()
 	defer dcr.oracleFeesMtx.Unlock()
+	now := time.Now() // with the lock, so that no stamp is later
 	oracleFee := dcr.oracleFees[confTarget]
-	if now.Sub(oracleFee.stamp) < freshFeeAge {
+	// By the wall clock, as the monotonic one stands still in a computer's sleep
+	// on some systems. A clock set back gives an age below 0.
+	if age := now.Round(0).Sub(oracleFee.stamp); age >= 0 && age < freshFeeAge {
 		return oracleFee.rate, nil
 	}
 	if dcr.oracleFailing {
@@ -5288,12 +5289,12 @@ func (dcr *ExchangeWallet) signTxAndAddChange(baseTx *wire.MsgTx, feeRate uint64
 	var changeAddress stdaddr.Address
 	var changeOutput *wire.TxOut
 	minFeeWithChange := (size + dexmon.P2PKHOutputSize) * feeRate
-	if remaining > minFeeWithChange {
-		changeValue := remaining - minFeeWithChange
-		if subtractFrom >= 0 {
-			// Subtract the additional fee needed for the added change output
-			// from the specified existing output.
-			changeValue = remaining
+	// The fee, with that for the added change output, is subtracted from the
+	// specified existing output if there is one, and from the change if not.
+	if subtractFrom >= 0 || remaining > minFeeWithChange {
+		changeValue := remaining
+		if subtractFrom < 0 {
+			changeValue -= minFeeWithChange
 		}
 		if !dexmon.IsDustVal(dexmon.P2PKHOutputSize, changeValue, feeRate) {
 			if subtractFrom >= 0 { // only subtract after dust check
