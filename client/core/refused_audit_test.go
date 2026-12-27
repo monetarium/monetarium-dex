@@ -320,6 +320,24 @@ func TestMissingTxDataAskedAgain(t *testing.T) {
 					q = nextQuestion(t, questions)
 					srvData := answer([]byte{1})
 					srvData.Active = false
+					// A wallet is replaced meanwhile, as in updateAssetWalletRefs, for
+					// the race detector.
+					from, to := a.tracker.wallets.fromWallet, a.tracker.wallets.toWallet
+					stop, stopped := make(chan struct{}), make(chan struct{})
+					defer func() { close(stop); <-stopped }()
+					go func() {
+						defer close(stopped)
+						for {
+							select {
+							case <-stop:
+								return
+							default:
+								a.tracker.mtx.Lock()
+								a.tracker.wallets.fromWallet, a.tracker.wallets.toWallet = from, to
+								a.tracker.mtx.Unlock()
+							}
+						}
+					}()
 					q.answer([]*msgjson.MatchStatusResult{srvData}, nil)
 					waitUntil(t, "revoked match", func() bool {
 						a.tracker.mtx.RLock()

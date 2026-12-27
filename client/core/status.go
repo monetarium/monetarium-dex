@@ -363,7 +363,7 @@ func (c *Core) askForTxDataLater(dc *dexConnection, trade *trackedTrade, match *
 			return
 		}
 		if c.settleActiveMatch(trade, match, status, resMap[match.MatchID], asked) {
-			c.updateBalances(assetMap{trade.wallets.fromWallet.AssetID: struct{}{}, trade.wallets.toWallet.AssetID: struct{}{}})
+			c.updateBalances(assetMap{trade.Base(): struct{}{}, trade.Quote(): struct{}{}})
 		}
 	}()
 }
