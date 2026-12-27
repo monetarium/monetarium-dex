@@ -4154,6 +4154,7 @@ func testSendFeeFloor(t *testing.T, segwit bool, walletType string) {
 		inputSize, outSize = dexbtc.RedeemP2WPKHInputTotalSize, dexbtc.P2WPKHOutputSize
 	}
 	fees := (dexbtc.MinimumTxOverhead + 2*outSize + inputSize) * feeRate
+	feesP2PKH := (dexbtc.MinimumTxOverhead + dexbtc.P2PKHOutputSize + outSize + inputSize) * feeRate
 
 	for _, rate := range []uint64{1, 10} {
 		// Rate 1 runs first, on the rate a clone without DustRate gets.
@@ -4180,8 +4181,8 @@ func testSendFeeFloor(t *testing.T, segwit bool, walletType string) {
 			{name: "fee equals amount", subtract: true, val: fees, errHas: "leave nothing"},
 			{name: "output one below dust", subtract: true, val: fees + minOut - 1, errHas: "dust"},
 			{name: "smallest output", subtract: true, val: fees + minOut, expSent: minOut},
-			{name: "P2PKH output one below dust", subtract: true, legacy: true, val: fees + minP2PKH - 1, errHas: "dust"},
-			{name: "smallest P2PKH output", subtract: true, legacy: true, val: fees + minP2PKH, expSent: minP2PKH},
+			{name: "P2PKH output one below dust", subtract: true, legacy: true, val: feesP2PKH + minP2PKH - 1, errHas: "dust"},
+			{name: "smallest P2PKH output", subtract: true, legacy: true, val: feesP2PKH + minP2PKH, expSent: minP2PKH},
 			{name: "exact send of dust", val: minOut - 1, errHas: "dust"},
 			{name: "exact send of smallest output", val: minOut, expSent: minOut},
 		}

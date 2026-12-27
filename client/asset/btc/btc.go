@@ -4602,17 +4602,18 @@ func (btc *baseWallet) ValidateSecret(secret, secretHash []byte) bool {
 
 // fundSend picks the coins a send of val at feeRate to pkScript spends, keeping
 // the bond reserves, without locking them. baseSize is the size the send prices
-// besides its inputs: the destination and a change output, as two change
-// outputs.
+// besides its inputs: the output to pkScript and a change output.
 func (btc *baseWallet) fundSend(pkScript []byte, val, feeRate uint64, subtract bool) (coins asset.Coins, inputsSize, sum, baseSize uint64, err error) {
 	changeSize := uint64(dexbtc.P2PKHOutputSize)
 	if btc.segwit {
 		changeSize = dexbtc.P2WPKHOutputSize
 	}
-	baseSize = dexbtc.MinimumTxOverhead + 2*changeSize
+	tx := wire.NewMsgTx(btc.txVersion())
+	tx.AddTxOut(wire.NewTxOut(0, pkScript))
+	baseSize = btc.calcTxSize(tx) + changeSize
 
 	sendEnough := SendEnough(val, feeRate, subtract, baseSize, btc.segwit, false)
-	sendChange := btc.sendChange(pkScript, feeRate)
+	sendChange := btc.sendChange(baseSize, feeRate)
 	// Only the change signTxAndAddChange makes counts toward the reserves.
 	enough := func(inputCount, inputsSize, sum uint64) (bool, uint64) {
 		if ok, _ := sendEnough(inputCount, inputsSize, sum); !ok {
@@ -4642,19 +4643,16 @@ func (btc *baseWallet) fundSend(pkScript []byte, val, feeRate uint64, subtract b
 	return coins, inputsSize, sum, baseSize, err
 }
 
-// sendChange returns the change signTxAndAddChange adds to a send to pkScript at
-// feeRate, from the value sent and its inputs' size and sum: 0 when the change
-// would be dust, which leaves all that is over toSend to the fee.
-func (btc *baseWallet) sendChange(pkScript []byte, feeRate uint64) func(toSend, inputsSize, sum uint64) uint64 {
-	changeSize, changeScript := uint64(dexbtc.P2PKHOutputSize), dummyP2PKHScript
+// sendChange returns the change signTxAndAddChange adds to a send of fundSend's
+// baseSize at feeRate, from the value sent and its inputs' size and sum: 0 when
+// the change would be dust, which leaves all that is over toSend to the fee.
+func (btc *baseWallet) sendChange(baseSize, feeRate uint64) func(toSend, inputsSize, sum uint64) uint64 {
+	changeScript := dummyP2PKHScript
 	if btc.segwit {
-		changeSize, changeScript = dexbtc.P2WPKHOutputSize, dummyP2WPKHScript
+		changeScript = dummyP2WPKHScript
 	}
-	tx := wire.NewMsgTx(btc.txVersion())
-	tx.AddTxOut(wire.NewTxOut(0, pkScript))
-	noChangeSize := btc.calcTxSize(tx)
 	return func(toSend, inputsSize, sum uint64) uint64 {
-		fee := feeRate * (noChangeSize + inputsSize + changeSize)
+		fee := feeRate * (inputsSize + baseSize)
 		if sum < toSend+fee || btc.IsDust(wire.NewTxOut(int64(sum-toSend-fee), changeScript), max(feeRate, btc.dustRate)) {
 			return 0
 		}
@@ -5187,7 +5185,7 @@ func (btc *intermediaryWallet) EstimateSendTxFee(address string, sendAmount, fee
 		toSend = sendAmount - fee
 	}
 	// Without change, all that is left goes to the fee.
-	change := btc.sendChange(pkScript, feeRate)(toSend, inputsSize, sum)
+	change := btc.sendChange(baseSize, feeRate)(toSend, inputsSize, sum)
 	if subtract && change > 0 {
 		return fee, isValidAddress, nil
 	}
