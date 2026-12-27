@@ -5289,12 +5289,12 @@ func (dcr *ExchangeWallet) signTxAndAddChange(baseTx *wire.MsgTx, feeRate uint64
 	var changeAddress stdaddr.Address
 	var changeOutput *wire.TxOut
 	minFeeWithChange := (size + dexmon.P2PKHOutputSize) * feeRate
-	if remaining > minFeeWithChange {
-		changeValue := remaining - minFeeWithChange
-		if subtractFrom >= 0 {
-			// Subtract the additional fee needed for the added change output
-			// from the specified existing output.
-			changeValue = remaining
+	// The fee, with that for the added change output, is subtracted from the
+	// specified existing output if there is one, and from the change if not.
+	if subtractFrom >= 0 || remaining > minFeeWithChange {
+		changeValue := remaining
+		if subtractFrom < 0 {
+			changeValue -= minFeeWithChange
 		}
 		if !dexmon.IsDustVal(dexmon.P2PKHOutputSize, changeValue, feeRate) {
 			if subtractFrom >= 0 { // only subtract after dust check
