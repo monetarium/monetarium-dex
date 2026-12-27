@@ -800,8 +800,8 @@ func (w *TXCWallet) Balance() (*asset.Balance, error) {
 	if w.balErr != nil {
 		return nil, w.balErr
 	}
-	if w.bal == nil {
-		w.bal = new(asset.Balance)
+	if w.bal == nil { // not stored: calls may run at the same time
+		return new(asset.Balance), nil
 	}
 	return w.bal, nil
 }
