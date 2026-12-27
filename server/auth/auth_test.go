@@ -1602,6 +1602,24 @@ func TestMatchStatusNodeDown(t *testing.T) {
 				t.Fatalf("tx data %x from a lookup that panics", txData)
 			}
 
+			// The time limit is for all matches of a request together.
+			const matches, lookupTime = 50, 20 * time.Millisecond
+			rig.storage.matchStatuses = nil
+			for range matches {
+				other := *status
+				other.MakerSwap, other.TakerSwap = randBytes(len(status.MakerSwap)), randBytes(len(status.TakerSwap))
+				rig.storage.matchStatuses = append(rig.storage.matchStatuses, &other)
+			}
+			rig.mgr.txDataSources[makerAsset] = func([]byte) ([]byte, error) {
+				time.Sleep(lookupTime)
+				return []byte{0x04}, nil
+			}
+			if txData, took := ask(t, makerAsset); len(txData) == 0 || len(txData) > int(txLookupTimeout/lookupTime) || took >= matches*lookupTime {
+				t.Errorf("%d transactions from a slow node after %v", len(txData), took)
+			}
+			waitTxLookups(t, 0) // the last one may still run
+			rig.storage.matchStatuses = []*db.MatchStatus{status}
+
 			// The coin's lookup hangs, and is not late yet.
 			rig.mgr.txDataSources[makerAsset] = hung.txData
 			coinID := append(status.MakerSwap, status.TakerSwap...)
@@ -1637,25 +1655,6 @@ func TestMatchStatusNodeDown(t *testing.T) {
 			if txData, _ := ask(t, makerAsset); !bytes.Equal(txData, []byte{0x02}) || len(hung.started) != 1 {
 				t.Errorf("tx data %x once the node is back, %d lookups", txData, len(hung.started))
 			}
-
-			// The time limit is for all matches of a request together.
-			const matches, lookupTime = 50, 20 * time.Millisecond
-			rig.storage.matchStatuses = nil
-			for range matches {
-				other := *status
-				other.MakerSwap, other.TakerSwap = randBytes(len(status.MakerSwap)), randBytes(len(status.TakerSwap))
-				rig.storage.matchStatuses = append(rig.storage.matchStatuses, &other)
-			}
-			rig.mgr.txDataSources[makerAsset] = func([]byte) ([]byte, error) {
-				time.Sleep(lookupTime)
-				return []byte{0x04}, nil
-			}
-			if txData, took := ask(t, makerAsset); len(txData) == 0 || len(txData) > int(txLookupTimeout/lookupTime) || took >= matches*lookupTime {
-				t.Errorf("%d transactions from a slow node after %v", len(txData), took)
-			}
-
-			// The last lookup may still run. Its late result is not for another test.
-			waitTxLookups(t, 0)
 		})
 	}
 }
@@ -1718,6 +1717,81 @@ func TestLateTxLookup(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestKeepLateTx checks how a full store makes room.
+func TestKeepLateTx(t *testing.T) {
+	const mb = 1 << 20
+	one, other := account.AccountID{1}, account.AccountID{2}
+	var mgr *AuthManager
+	reset := func() {
+		mgr = &AuthManager{
+			lateTxs:     make(map[account.AccountID]map[string][]byte),
+			lateTxsSize: make(map[account.AccountID]int),
+		}
+	}
+	// keep keeps transactions that take size bytes each with their coins.
+	keep := func(user account.AccountID, size int, coins ...string) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for _, coin := range coins {
+				mgr.keepLateTx(user, coin, make([]byte, size-len(coin)))
+			}
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("no end to making room")
+		}
+	}
+	check := func(name string, user account.AccountID, wantTxs, wantTotal int) {
+		t.Helper()
+		if n := len(mgr.lateTxs[user]); n != wantTxs {
+			t.Errorf("%s: %d transactions of the user kept, want %d", name, n, wantTxs)
+		}
+		var total int
+		for holder, txs := range mgr.lateTxs {
+			var size int
+			for coin, txData := range txs {
+				size += len(coin) + len(txData)
+			}
+			if size == 0 || size != mgr.lateTxsSize[holder] {
+				t.Errorf("%s: %d bytes kept for a user, counted %d", name, size, mgr.lateTxsSize[holder])
+			}
+			total += size
+		}
+		if total != wantTotal || len(mgr.lateTxs) != len(mgr.lateTxsSize) {
+			t.Errorf("%s: %d bytes kept in all, want %d", name, total, wantTotal)
+		}
+	}
+
+	reset()
+	keep(one, 4*mb, "a", "b", "c", "d")
+	check("exact fit", one, 4, 16*mb)
+	keep(one, 4*mb, "e")
+	check("one more", one, 4, 16*mb)
+	keep(one, 4*mb, "e")
+	check("the same again", one, 4, 16*mb)
+
+	reset()
+	keep(one, 300, "a", "b", "c", "d", "e", "f")
+	keep(other, 4*mb, "a", "b", "c", "d")
+	check("bytes count, not transactions", one, 6, 12*mb+6*300)
+
+	reset()
+	keep(one, 300, "a")
+	keep(other, 4*mb-75, "a", "b", "c", "d") // now it is full
+	keep(one, 300, "b")
+	check("not the user's own first", one, 2, 12*mb-3*75+2*300)
+
+	reset()
+	for i := range 32 {
+		keep(account.AccountID{3, byte(i)}, mb/2, "a")
+	}
+	keep(one, 4*mb, "a")
+	check("many users make room", one, 1, 16*mb)
 }
 
 // TestLateTxsKept checks that transactions that come too late are kept, up to 16 MB

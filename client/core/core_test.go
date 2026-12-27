@@ -8479,7 +8479,11 @@ func TestMatchStatusResolution(t *testing.T) {
 			t.Fatalf("unexpected authDEX error: %v", err)
 		}
 		for i := 0; i < tt.countStatusUpdates; i++ {
-			<-rig.db.updateMatchChan
+			select {
+			case <-rig.db.updateMatchChan:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("(%s) %d match updates, want %d", testName(tt), i, tt.countStatusUpdates)
+			}
 		}
 		rig.db.updateMatchChan = nil
 		trade.mtx.Lock()
