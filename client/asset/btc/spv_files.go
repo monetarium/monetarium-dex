@@ -2,6 +2,7 @@ package btc
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"decred.org/dcrdex/client/asset"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/lightninglabs/neutrino/headerfs"
 	"go.etcd.io/bbolt"
 )
 
@@ -40,14 +42,65 @@ func CheckSPVFiles(dir string, timeout time.Duration) error {
 		return fmt.Errorf("%s is missing or empty", neutrinoDBName)
 	}
 	return checkDB(neutrinoDB, timeout, func(tx *bbolt.Tx) error {
-		index := tx.Bucket([]byte("header-index"))
-		for file, tip := range map[string]string{headersFileName: "bitcoin", filterHeadersFileName: "regular"} {
-			if fileSize(filepath.Join(dir, file)) != 0 && (index == nil || len(index.Get([]byte(tip))) != chainhash.HashSize) {
-				return fmt.Errorf("%s has no index in %s", file, neutrinoDBName)
-			}
-		}
-		return nil
+		return checkHeaderFiles(dir, tx.Bucket([]byte("header-index")))
 	})
+}
+
+// checkHeaderFiles refuses files of headers that end before their index does, or
+// block headers behind the filter headers. The chain service fails on them too,
+// but leaves the files open, and on Windows an open file cannot be moved away to
+// repair the wallet. A file may be longer than its index, as a header is written
+// before its index is: the chain service cuts it to the index, so the heights of
+// the two tips are compared, not the files.
+func checkHeaderFiles(dir string, index *bbolt.Bucket) error {
+	var blocks int64
+	for _, f := range []struct {
+		name, tip  string
+		headerSize int64
+	}{
+		{headersFileName, "bitcoin", headerfs.BlockHeaderSize},
+		{filterHeadersFileName, "regular", headerfs.RegularFilterHeaderSize},
+	} {
+		size := fileSize(filepath.Join(dir, f.name))
+		if size == 0 {
+			continue // the chain service starts it again from the genesis block
+		}
+		height, ok := indexedHeight(index, f.tip)
+		if !ok {
+			return fmt.Errorf("%s has no index in %s", f.name, neutrinoDBName)
+		}
+		if size/f.headerSize <= height {
+			return fmt.Errorf("%s is damaged: cut short", f.name)
+		}
+		if f.name == headersFileName {
+			blocks = height
+		} else if height > blocks {
+			return fmt.Errorf("%s is missing or behind %s", headersFileName, f.name)
+		}
+	}
+	return nil
+}
+
+// indexedHeight is the height of the block whose hash the index has as the tip.
+func indexedHeight(index *bbolt.Bucket, tip string) (int64, bool) {
+	if index == nil {
+		return 0, false
+	}
+	hash := index.Get([]byte(tip))
+	if len(hash) != chainhash.HashSize {
+		return 0, false
+	}
+	var height []byte
+	if b := index.Bucket(hash[:2]); b != nil {
+		height = b.Get(hash)
+	}
+	if height == nil {
+		height = index.Get(hash) // where old versions wrote it
+	}
+	if len(height) != 4 {
+		return 0, false
+	}
+	return int64(binary.BigEndian.Uint32(height)), true
 }
 
 // fileSize is zero for a missing file.

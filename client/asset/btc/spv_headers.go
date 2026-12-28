@@ -19,9 +19,9 @@ import (
 //
 // shortcut: neutrino (through v0.17.1) and ltcwallet's spv copy have no Close
 // for a header store, so this reaches each store's unexported `file *os.File`
-// through reflect and unsafe. A start that fails inside NewChainService, before
-// it returns a ChainService, still leaves block_headers.bin open. Drop this for
-// a Close upstream once one exists.
+// through reflect and unsafe. A start that fails inside NewChainService, on
+// something that CheckSPVFiles does not refuse, still leaves the files open. Drop
+// this for a Close upstream once one exists.
 func CloseHeaderFiles(stores ...any) error {
 	osFileType := reflect.TypeOf((*os.File)(nil))
 	var errs []error
