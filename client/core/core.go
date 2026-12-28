@@ -2664,6 +2664,9 @@ func (c *Core) CreateWallet(appPW, walletPW []byte, form *WalletForm) error {
 	if exists {
 		return fmt.Errorf("%s wallet already exists", symbol)
 	}
+	if c.walletCreationPending(assetID) { // RecoverWallet is replacing it
+		return fmt.Errorf("creation already pending for %s", symbol)
+	}
 
 	crypter, err := c.encryptionKey(appPW)
 	if err != nil {
@@ -2943,6 +2946,7 @@ func (c *Core) createSeededWallet(assetID uint32, crypter encrypt.Crypter, form 
 		Net:      c.net,
 		Logger:   c.log.SubLogger(unbip(assetID)),
 	}); err != nil {
+		encode.ClearBytes(pw)
 		return nil, fmt.Errorf("Error creating wallet: %w", err)
 	}
 
@@ -3374,7 +3378,11 @@ func (c *Core) updateWallet(assetID uint32, wallet *xcWallet) {
 // a wallet recovery with active orders unless the wallet db is definitely
 // corrupted and even a rescan will not save it.
 //
-// DO NOT MAKE CONCURRENT CALLS TO THIS FUNCTION WITH THE SAME ASSET.
+// The new wallet connects and takes over the active trades before this returns,
+// but still has to sync. If this fails, it can be called again. On the error
+// asset.ErrWalletInUse another program holds the wallet's files, which are left
+// alone, and has to let go of them first. A second call during the first is
+// refused.
 func (c *Core) RecoverWallet(assetID uint32, appPW []byte, force bool) error {
 	crypter, err := c.encryptionKey(appPW)
 	if err != nil {
@@ -3390,10 +3398,24 @@ func (c *Core) RecoverWallet(assetID uint32, appPW []byte, force bool) error {
 		}
 	}
 
+	if err = c.setWalletCreationPending(assetID); err != nil {
+		return fmt.Errorf("RecoverWallet: %w", err)
+	}
+	defer c.setWalletCreationComplete(assetID)
+
+	// A stop closes the wallets it finds in the map. Until one is back there, it
+	// has to wait.
+	release, err := c.holdStop()
+	if err != nil {
+		return fmt.Errorf("RecoverWallet: %w", err)
+	}
+	release = sync.OnceFunc(release)
+	defer release()
+
 	oldWallet, found := c.wallet(assetID)
 	if !found {
-		return fmt.Errorf("RecoverWallet: wallet not found for %d -> %s: %w",
-			assetID, unbip(assetID), err)
+		return newError(missingWalletErr, "RecoverWallet: wallet not found for %d -> %s",
+			assetID, unbip(assetID))
 	}
 
 	recoverer, isRecoverer := oldWallet.Wallet.(asset.Recoverer)
@@ -3415,14 +3437,8 @@ func (c *Core) RecoverWallet(assetID uint32, appPW []byte, force bool) error {
 		return fmt.Errorf("error retrieving DB wallet: %w", err)
 	}
 
-	seed, pw, err := c.assetSeedAndPass(assetID, crypter)
-	if err != nil {
-		return err
-	}
-	defer encode.ClearBytes(seed)
-	defer encode.ClearBytes(pw)
-
-	if oldWallet.connected() {
+	wasConnected := oldWallet.connected()
+	if wasConnected {
 		if recoveryCfg, err := recoverer.GetRecoveryCfg(); err != nil {
 			c.log.Errorf("RecoverWallet: unable to get recovery config: %v", err)
 		} else {
@@ -3436,22 +3452,33 @@ func (c *Core) RecoverWallet(assetID uint32, appPW []byte, force bool) error {
 	// Before we pull the plug, remove the wallet from wallets map. Otherwise,
 	// connectedWallet would try to connect it.
 	c.removeWallet(assetID)
+	defer func() {
+		if _, found := c.wallet(assetID); found {
+			return
+		}
+		c.updateWallet(assetID, oldWallet) // or there is no wallet to recover the next time
+		if wasConnected {
+			// Trades resumed in the background could open it during the next
+			// recovery.
+			if _, err := c.connectWalletResumeTrades(oldWallet, false); err != nil {
+				c.log.Errorf("Failed to reconnect the %s wallet after a failed recovery: %v", unbip(assetID), err)
+			}
+		}
+	}()
 
 	if err = recoverer.Move(c.assetDataBackupDirectory(assetID)); err != nil {
 		return fmt.Errorf("failed to move wallet data to backup folder: %w", err)
 	}
 
-	if err = asset.CreateWallet(assetID, &asset.CreateWalletParams{
-		Type:     dbWallet.Type,
-		Seed:     seed,
-		Pass:     pw,
-		Settings: dbWallet.Settings,
-		DataDir:  c.assetDataDirectory(assetID),
-		Net:      c.net,
-		Logger:   c.log.SubLogger(unbip(assetID)),
-	}); err != nil {
-		return fmt.Errorf("error creating wallet: %w", err)
+	pw, err := c.createSeededWallet(assetID, crypter, &WalletForm{
+		AssetID: assetID,
+		Type:    dbWallet.Type,
+		Config:  dbWallet.Settings,
+	})
+	if err != nil {
+		return err
 	}
+	encode.ClearBytes(pw)
 
 	newWallet, err := c.loadWallet(dbWallet)
 	if err != nil {
@@ -3463,7 +3490,9 @@ func (c *Core) RecoverWallet(assetID uint32, appPW []byte, force bool) error {
 	if newWallet.isDisabled() {
 		c.updateWallet(assetID, newWallet)
 	} else {
-		_, err = c.connectWallet(newWallet)
+		// The trades still have the old wallet. To resume them now would open
+		// the new files with it.
+		_, err = c.connectWalletResumeTrades(newWallet, false)
 		if err != nil {
 			return err
 		}
@@ -3471,10 +3500,13 @@ func (c *Core) RecoverWallet(assetID uint32, appPW []byte, force bool) error {
 
 		c.updateAssetWalletRefs(newWallet)
 
-		err = c.unlockWallet(crypter, newWallet)
+		err = c.unlockWalletResumeTrades(crypter, newWallet, false)
 		if err != nil {
 			return err
 		}
+		c.clearTickGovernors(assetID)
+		release() // resumeTrades may wait for other wallets
+		c.resumeTrades(crypter)
 	}
 
 	c.notify(newWalletStateNote(newWallet.state()))
@@ -3710,29 +3742,6 @@ func (c *Core) ReconfigureWallet(appPW, newWalletPW []byte, form *WalletForm) er
 		return nil
 	}
 
-	clearTickGovernors := func() {
-		for _, dc := range c.dexConnections() {
-			for _, t := range dc.trackedTrades() {
-				if t.Base() != assetID && t.Quote() != assetID {
-					continue
-				}
-				isFromAsset := t.wallets.fromWallet.AssetID == assetID
-				t.mtx.RLock()
-				for _, m := range t.matches { // maybe range t.activeMatches()
-					m.exceptionMtx.Lock()
-					if m.tickGovernor != nil &&
-						((m.suspectSwap && isFromAsset) || (m.suspectRedeem && !isFromAsset)) {
-
-						m.tickGovernor.Stop()
-						m.tickGovernor = nil
-					}
-					m.exceptionMtx.Unlock()
-				}
-				t.mtx.RUnlock()
-			}
-		}
-	}
-
 	// See if the wallet offers a quick path.
 	if configurer, is := oldWallet.Wallet.(asset.LiveReconfigurer); is && oldWallet.walletType == walletDef.Type && oldWallet.connected() {
 		form.Config[asset.SpecialSettingActivelyUsed] = strconv.FormatBool(c.assetHasActiveOrders(dbWallet.AssetID))
@@ -3763,7 +3772,7 @@ func (c *Core) ReconfigureWallet(appPW, newWalletPW []byte, form *WalletForm) er
 			if err = storeWithBalance(oldWallet, dbWallet); err != nil {
 				return err
 			}
-			clearTickGovernors()
+			c.clearTickGovernors(assetID)
 			c.log.Infof("%s wallet configuration updated without a restart 👍", unbip(assetID))
 			return nil
 		}
@@ -3936,11 +3945,36 @@ func (c *Core) ReconfigureWallet(appPW, newWalletPW []byte, form *WalletForm) er
 		go oldWallet.Disconnect()
 	}
 
-	clearTickGovernors()
+	c.clearTickGovernors(assetID)
 
 	c.resumeTrades(crypter)
 
 	return nil
+}
+
+// clearTickGovernors ends the delays before the next try of swaps and redeems
+// that failed with an asset's wallet, for when the wallet was changed.
+func (c *Core) clearTickGovernors(assetID uint32) {
+	for _, dc := range c.dexConnections() {
+		for _, t := range dc.trackedTrades() {
+			if t.Base() != assetID && t.Quote() != assetID {
+				continue
+			}
+			t.mtx.RLock()
+			isFromAsset := t.wallets.fromWallet.AssetID == assetID
+			for _, m := range t.matches { // maybe range t.activeMatches()
+				m.exceptionMtx.Lock()
+				if m.tickGovernor != nil &&
+					((m.suspectSwap && isFromAsset) || (m.suspectRedeem && !isFromAsset)) {
+
+					m.tickGovernor.Stop()
+					m.tickGovernor = nil
+				}
+				m.exceptionMtx.Unlock()
+			}
+			t.mtx.RUnlock()
+		}
+	}
 }
 
 // updateAssetWalletRefs sets all references of an asset's wallet to newWallet.

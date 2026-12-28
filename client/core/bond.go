@@ -927,7 +927,10 @@ func (c *Core) monitorBondConfs(dc *dexConnection, bond *asset.Bond, reqConfs ui
 
 	trigger := func() (bool, error) {
 		// Retrieve the current wallet in case it was reconfigured.
-		wallet, _ := c.wallet(assetID) // We already know the wallet is there by now.
+		wallet, found := c.wallet(assetID)
+		if !found || !wallet.connected() { // it is being recovered
+			return false, nil
+		}
 		confs, err := wallet.RegFeeConfirmations(c.ctx, coinID)
 		if err != nil && !errors.Is(err, asset.CoinNotFoundError) {
 			return false, fmt.Errorf("Error getting confirmations for %s: %w", coinIDStr, err)

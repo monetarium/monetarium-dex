@@ -7464,6 +7464,10 @@ func TestReconfigureWallet(t *testing.T) {
 	if err = tCore.ReconfigureWallet(tPW, nil, form); err != nil {
 		t.Fatalf("ReconfigureWallet error for short path: %v", err)
 	}
+	if match.tickGovernor != nil {
+		t.Fatalf("tickGovernor not removed by the short path")
+	}
+	match.delayTicks(time.Hour)
 
 	// But restart = true should still fail for live orders.
 	liveReconfigurer.restart = true
