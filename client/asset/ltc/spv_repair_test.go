@@ -9,12 +9,12 @@ import (
 	"decred.org/dcrdex/dex"
 	"decred.org/dcrdex/dex/encode"
 	dexltc "decred.org/dcrdex/dex/networks/ltc"
+	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/dcrlabs/ltcwallet/snacl"
 	"github.com/dcrlabs/ltcwallet/waddrmgr"
 	"github.com/dcrlabs/ltcwallet/wallet"
 	"github.com/dcrlabs/ltcwallet/walletdb"
-	"github.com/ltcsuite/ltcd/btcec/v2"
 	ltcchaincfg "github.com/ltcsuite/ltcd/chaincfg"
 	"github.com/ltcsuite/ltcd/ltcutil"
 )
