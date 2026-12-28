@@ -57,6 +57,10 @@ const (
 	dbTimeout             = 20 * time.Second
 )
 
+// keySearchGap is how many addresses past the last one known to the wallet
+// PrivKeyForAddress tries. A variable for the tests.
+var keySearchGap uint32 = 2000
+
 var (
 	waddrmgrNamespace = []byte("waddrmgr")
 	wtxmgrNamespace   = []byte("wtxmgr")
@@ -587,13 +591,72 @@ func (w *ltcSPVWallet) NewAddress(account uint32, _ waddrmgr.KeyScope) (btcutil.
 	return w.addrLTC2BTC(ltcAddr)
 }
 
+// privKeyForAddress is the wallet's PrivKeyForAddress, but also finds the key of
+// an external address that a wallet made again from its seed does not have. Its
+// recovery stores the addresses up to the last one paid on chain, and those
+// stored while the wallet is unlocked have no private key until a restart. A
+// swap contract names an address that is never paid. Nothing is stored here
+// either.
+func (w *ltcSPVWallet) privKeyForAddress(a ltcutil.Address) (*btcec.PrivateKey, error) {
+	key, walletErr := w.Wallet.PrivKeyForAddress(a)
+	// Not w.Locked(), which never returns once the wallet has stopped.
+	if walletErr == nil || w.Manager.IsLocked() {
+		return key, walletErr
+	}
+	scope := ltcwaddrmgr.KeyScopeBIP0084WithBitcoinCoinID
+	mgr, err := w.Manager.FetchScopedKeyManager(scope)
+	if err != nil {
+		return nil, err
+	}
+	props, err := w.Wallet.AccountProperties(scope, defaultAcctNum)
+	if err != nil {
+		return nil, err
+	}
+	// The search needs public keys only. One private key is derived, of the match.
+	branch, err := props.AccountPubKey.Derive(ltcwaddrmgr.ExternalBranch)
+	if err != nil {
+		return nil, err
+	}
+	for i := range props.ExternalKeyCount + keySearchGap {
+		child, err := branch.Derive(i)
+		if err != nil {
+			return nil, err
+		}
+		pubKey, err := child.ECPubKey()
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(ltcutil.Hash160(pubKey.SerializeCompressed()), a.ScriptAddress()) {
+			continue
+		}
+		err = walletdb.View(w.Database(), func(dbtx walletdb.ReadTx) error {
+			ma, err := mgr.DeriveFromKeyPath(dbtx.ReadBucket(waddrmgrNamespace), ltcwaddrmgr.DerivationPath{
+				InternalAccount: defaultAcctNum,
+				Branch:          ltcwaddrmgr.ExternalBranch,
+				Index:           i,
+			})
+			if err != nil {
+				return err
+			}
+			pkAddr, is := ma.(ltcwaddrmgr.ManagedPubKeyAddress)
+			if !is {
+				return walletErr
+			}
+			key, err = pkAddr.PrivKey()
+			return err
+		})
+		return key, err
+	}
+	return nil, walletErr
+}
+
 func (w *ltcSPVWallet) PrivKeyForAddress(a btcutil.Address) (*btcec.PrivateKey, error) {
 	ltcAddr, err := w.addrBTC2LTC(a)
 	if err != nil {
 		return nil, err
 	}
 
-	ltcKey, err := w.Wallet.PrivKeyForAddress(ltcAddr)
+	ltcKey, err := w.privKeyForAddress(ltcAddr)
 	if err != nil {
 		return nil, err
 	}
