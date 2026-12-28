@@ -1,6 +1,7 @@
 package btc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -31,6 +32,10 @@ import (
 const (
 	dbTimeout = 20 * time.Second
 )
+
+// keySearchGap is how many addresses past the last one known to the wallet
+// PrivKeyForAddress tries. A variable for the tests.
+var keySearchGap uint32 = 2000
 
 // btcSPVWallet implements BTCWallet for Bitcoin.
 type btcSPVWallet struct {
@@ -238,6 +243,9 @@ func (w *btcSPVWallet) Start() (SPVService, error) {
 	if !exists {
 		return nil, errors.New("wallet not found")
 	}
+	if err := CheckSPVFiles(w.dir, dbTimeout); err != nil {
+		return nil, err
+	}
 
 	w.log.Debug("Starting native BTC wallet...")
 	btcw, err := w.loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase), false)
@@ -303,6 +311,64 @@ func (w *btcSPVWallet) Start() (SPVService, error) {
 	w.peerManager.ConnectToInitialWalletPeers()
 
 	return &btcChainService{w.cl}, nil
+}
+
+// PrivKeyForAddress is the wallet's, but also finds the key of an external
+// address that a wallet made again from its seed does not have. Its recovery
+// stores the addresses up to the last one paid on chain, and those stored while
+// the wallet is unlocked have no private key until a restart. A swap contract
+// names an address that is never paid. Nothing is stored here either.
+func (w *btcSPVWallet) PrivKeyForAddress(a btcutil.Address) (*btcec.PrivateKey, error) {
+	key, walletErr := w.Wallet.PrivKeyForAddress(a)
+	// Not w.Locked(), which never returns once the wallet has stopped.
+	if walletErr == nil || w.Manager.IsLocked() {
+		return key, walletErr
+	}
+	scope := waddrmgr.KeyScopeBIP0084
+	mgr, err := w.Manager.FetchScopedKeyManager(scope)
+	if err != nil {
+		return nil, err
+	}
+	props, err := w.AccountProperties(scope, defaultAcctNum)
+	if err != nil {
+		return nil, err
+	}
+	// The search needs public keys only. One private key is derived, of the match.
+	branch, err := props.AccountPubKey.Derive(waddrmgr.ExternalBranch)
+	if err != nil {
+		return nil, err
+	}
+	for i := range props.ExternalKeyCount + keySearchGap {
+		child, err := branch.Derive(i)
+		if err != nil {
+			return nil, err
+		}
+		pubKey, err := child.ECPubKey()
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(btcutil.Hash160(pubKey.SerializeCompressed()), a.ScriptAddress()) {
+			continue
+		}
+		err = walletdb.View(w.Database(), func(dbtx walletdb.ReadTx) error {
+			ma, err := mgr.DeriveFromKeyPath(dbtx.ReadBucket(wAddrMgrBkt), waddrmgr.DerivationPath{
+				InternalAccount: defaultAcctNum,
+				Branch:          waddrmgr.ExternalBranch,
+				Index:           i,
+			})
+			if err != nil {
+				return err
+			}
+			pkAddr, is := ma.(waddrmgr.ManagedPubKeyAddress)
+			if !is {
+				return walletErr
+			}
+			key, err = pkAddr.PrivKey()
+			return err
+		})
+		return key, err
+	}
+	return nil, walletErr
 }
 
 // Stop stops the wallet and database threads.

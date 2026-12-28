@@ -6698,7 +6698,8 @@ func NewAddressRecycler(recyclePath string, log dex.Logger) (*AddressRecycler, e
 	// Try to load any cached unused redemption addresses.
 	b, err := os.ReadFile(recyclePath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("error looking for recycled address file: %w", err)
+		// Only the reuse of these addresses is lost.
+		log.Errorf("Error reading the recycled address file: %v", err)
 	}
 	addrs := strings.Split(string(b), "\n")
 	recycledAddrs := make(map[string]struct{}, len(addrs))

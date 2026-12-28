@@ -248,6 +248,9 @@ const (
 	// ErrWalletTypeDisabled indicates that a wallet type is no longer
 	// available.
 	ErrWalletTypeDisabled = dex.ErrorKind("wallet type has been disabled")
+	// ErrWalletInUse is returned when another program holds the files of a
+	// built-in wallet. They are not damaged, and must not be moved or replaced.
+	ErrWalletInUse = dex.ErrorKind("wallet files are in use by another program")
 	// ErrInsufficientBalance is returned when there is insufficient available
 	// balance for an operation, such as reserving funds for future bonds.
 	ErrInsufficientBalance = dex.ErrorKind("insufficient available balance")
