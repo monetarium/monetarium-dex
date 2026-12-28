@@ -243,6 +243,9 @@ func (w *btcSPVWallet) Start() (SPVService, error) {
 	if !exists {
 		return nil, errors.New("wallet not found")
 	}
+	if err := CheckSPVFiles(w.dir, dbTimeout); err != nil {
+		return nil, err
+	}
 
 	w.log.Debug("Starting native BTC wallet...")
 	btcw, err := w.loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase), false)

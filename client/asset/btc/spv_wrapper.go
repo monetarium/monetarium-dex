@@ -947,7 +947,13 @@ func (w *spvWallet) Connect(ctx context.Context, wg *sync.WaitGroup) (err error)
 // moveWalletData will move all wallet files to a backup directory, but leaving
 // the logs folder.
 func (w *spvWallet) moveWalletData(backupDir string) error {
-	timeString := time.Now().Format("2006-01-02T15_04_05")
+	// The other program would go on writing to the files in the backup.
+	if err := checkNotInUse(w.dir); err != nil {
+		return err
+	}
+
+	// To the nanosecond, so that a second move does not replace files of the first.
+	timeString := time.Now().Format("2006-01-02T15_04_05.000000000")
 	backupFolder := filepath.Join(backupDir, w.chainParams.Name, timeString)
 	err := os.MkdirAll(backupFolder, 0744)
 	if err != nil {
@@ -957,12 +963,15 @@ func (w *spvWallet) moveWalletData(backupDir string) error {
 	// Copy wallet logs folder since we do not move it.
 	backupLogDir := filepath.Join(backupFolder, logDirName)
 	walletLogDir := filepath.Join(w.dir, logDirName)
-	if err := copyDir(walletLogDir, backupLogDir); err != nil {
+	if err := copyDir(walletLogDir, backupLogDir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 
 	// Move contents of the wallet dir, except the logs folder.
 	return filepath.WalkDir(w.dir, func(path string, d fs.DirEntry, err error) error {
+		if path == w.dir && errors.Is(err, os.ErrNotExist) {
+			return nil // nothing to move
+		}
 		if err != nil {
 			return err
 		}

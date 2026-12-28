@@ -264,6 +264,9 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 	if !exists {
 		return nil, errors.New("wallet not found")
 	}
+	if err := btc.CheckSPVFiles(w.dir, dbTimeout); err != nil {
+		return nil, err
+	}
 
 	w.log.Debug("Starting native LTC wallet...")
 	w.Wallet, err = w.loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase), false)
