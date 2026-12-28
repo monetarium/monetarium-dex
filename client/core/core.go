@@ -2322,6 +2322,9 @@ func (c *Core) connectAndUnlock(crypter encrypt.Crypter, wallet *xcWallet) error
 // db.Balance plus order/contract locked amounts. The data is not stored. Use
 // updateWalletBalance instead to also update xcWallet.balance and the DB.
 func (c *Core) walletBalance(wallet *xcWallet) (*WalletBalance, error) {
+	if !wallet.connected() { // a built-in wallet that never was panics
+		return nil, errWalletNotConnected
+	}
 	bal, err := wallet.Balance()
 	if err != nil {
 		return nil, err
