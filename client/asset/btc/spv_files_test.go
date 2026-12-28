@@ -19,6 +19,8 @@ import (
 	"decred.org/dcrdex/dex/encode"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/btcsuite/btcwallet/walletdb"
+	"github.com/lightninglabs/neutrino"
 	"go.etcd.io/bbolt"
 )
 
@@ -280,6 +282,204 @@ func TestDamagedWalletFiles(t *testing.T) {
 		t.Fatalf("no chain data yet: %v", err)
 	}
 	w.Stop()
+}
+
+// openCount is how often this process has the file open.
+func openCount(t *testing.T, path string) (n int) {
+	t.Helper()
+	want, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	for fd := range 256 {
+		name := fmt.Sprintf("/dev/fd/%d", fd)
+		if fi, err := os.Stat(name); err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		f, err := os.Open(name) // macOS gives the file's own identity only so
+		if err != nil {
+			continue
+		}
+		if fi, err := f.Stat(); err == nil && os.SameFile(fi, want) {
+			n++
+		}
+		f.Close()
+	}
+	return n
+}
+
+// TestShortHeaderFiles checks that files of headers with which the chain service
+// fails are refused before it opens them, as it leaves them open, and that those
+// it can start with are not refused.
+func TestShortHeaderFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("cannot list the open files")
+	}
+	const tip, block, filter = 10, 80, 32
+	net := repairTestNet(t)
+	sound := newWalletFiles(t, net)
+	writeChain(t, sound, net, tip)
+
+	type change func(t *testing.T, dir string)
+	resize := func(file string, size int64) change {
+		return func(t *testing.T, dir string) {
+			if err := os.Truncate(filepath.Join(dir, file), size); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	remove := func(file string) change {
+		return func(t *testing.T, dir string) {
+			if err := os.Remove(filepath.Join(dir, file)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	index := func(f func(*bbolt.Bucket) error) change {
+		return func(t *testing.T, dir string) {
+			updateDB(t, filepath.Join(dir, neutrinoDBName), func(tx *bbolt.Tx) error {
+				return f(tx.Bucket([]byte("header-index")))
+			})
+		}
+	}
+	// The index of the file goes back to the genesis block.
+	toGenesis := func(key string) change {
+		return index(func(b *bbolt.Bucket) error { return b.Put([]byte(key), net.GenesisHash[:]) })
+	}
+	tipEntry := func(f func(root, b *bbolt.Bucket, hash []byte) error) change {
+		return index(func(root *bbolt.Bucket) error {
+			hash := bytes.Clone(root.Get([]byte("bitcoin")))
+			return f(root, root.Bucket(hash[:2]), hash)
+		})
+	}
+	// Old versions wrote the heights to the index itself, not to buckets in it.
+	oldIndex := tipEntry(func(root, b *bbolt.Bucket, hash []byte) error {
+		height := bytes.Clone(b.Get(hash))
+		if err := b.Delete(hash); err != nil {
+			return err
+		}
+		return root.Put(hash, height)
+	})
+	noNewIndex := index(func(root *bbolt.Bucket) error {
+		return root.DeleteBucket(root.Get([]byte("bitcoin"))[:2])
+	})
+	for _, tt := range []struct {
+		name    string
+		changes []change
+		ok      bool
+	}{
+		{"sound", nil, true},
+		// A program stopped between a write to a file and one to its index: a new
+		// header leaves the file longer, a reorg leaves it shorter.
+		{"block headers one longer", []change{resize(headersFileName, (tip+2)*block)}, true},
+		{"filter headers one longer", []change{resize(filterHeadersFileName, (tip+2)*filter)}, true},
+		{"block headers one shorter", []change{resize(headersFileName, tip*block)}, false},
+		{"filter headers one shorter", []change{resize(filterHeadersFileName, tip*filter)}, false},
+
+		{"part of a block header more", []change{resize(headersFileName, (tip+1)*block+1)}, true},
+		{"part of a filter header more", []change{resize(filterHeadersFileName, (tip+1)*filter+1)}, true},
+		{"part of the last block header", []change{resize(headersFileName, (tip+1)*block-1)}, false},
+		{"part of the last filter header", []change{resize(filterHeadersFileName, (tip+1)*filter-1)}, false},
+		{"part of the first block header", []change{resize(headersFileName, 1), remove(filterHeadersFileName)}, false},
+		{"part of the first filter header", []change{resize(filterHeadersFileName, 1)}, false},
+
+		// Filter headers are fetched again; block headers only if there are no
+		// filter headers for them.
+		{"no filter headers", []change{remove(filterHeadersFileName)}, true},
+		{"no block headers", []change{remove(headersFileName)}, false},
+		{"neither", []change{remove(headersFileName), remove(filterHeadersFileName)}, true},
+		{"no block headers, first filter header", []change{
+			remove(headersFileName), resize(filterHeadersFileName, filter), toGenesis("regular"),
+		}, true},
+		{"filter headers behind", []change{resize(filterHeadersFileName, filter), toGenesis("regular")}, true},
+		// The chain service makes these of a wallet with no block headers.
+		{"block headers started again", []change{resize(headersFileName, block), toGenesis("bitcoin")}, false},
+		{"index of block headers behind", []change{toGenesis("bitcoin")}, false},
+
+		{"index of block headers one behind", []change{index(func(b *bbolt.Bucket) error {
+			hash := bytes.Repeat([]byte{1}, 32)
+			if err := b.Put(hash, []byte{0, 0, 0, tip - 1}); err != nil {
+				return err
+			}
+			return b.Put([]byte("bitcoin"), hash)
+		})}, false},
+
+		{"tip in the index of an old version", []change{oldIndex}, true},
+		{"index of an old version", []change{oldIndex, noNewIndex}, true},
+		{"index of an old version, block headers one shorter", []change{
+			oldIndex, noNewIndex, resize(headersFileName, tip*block),
+		}, false},
+		{"height too high", []change{tipEntry(func(_, b *bbolt.Bucket, hash []byte) error {
+			return b.Put(hash, []byte{0x80, 0, 0, 0})
+		})}, false},
+		{"tip without a height", []change{tipEntry(func(_, b *bbolt.Bucket, hash []byte) error { return b.Delete(hash) })}, false},
+		{"height cut short", []change{tipEntry(func(_, b *bbolt.Bucket, hash []byte) error { return b.Put(hash, []byte{0}) })}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "wallet")
+			if err := copyDir(sound, dir); err != nil {
+				t.Fatal(err)
+			}
+			for _, change := range tt.changes {
+				change(t, dir)
+			}
+			// The chain service without the check, to see that both agree.
+			unchecked := filepath.Join(t.TempDir(), "wallet")
+			if err := copyDir(dir, unchecked); err != nil {
+				t.Fatal(err)
+			}
+			if err := startChainService(t, unchecked, net); (err == nil) != tt.ok {
+				t.Errorf("the chain service: %v", err)
+			}
+			if err := CheckSPVFiles(dir, time.Second); (err == nil) != tt.ok {
+				t.Errorf("error %v", err)
+			}
+			w := openSPVWallet(dir, nil, net, tLogger)
+			if _, err := w.Start(); (err == nil) != tt.ok {
+				t.Errorf("start: %v", err)
+			} else if err == nil {
+				w.Stop()
+			}
+			for _, file := range []string{headersFileName, filterHeadersFileName} {
+				path := filepath.Join(dir, file)
+				if n := openCount(t, path); n != 0 {
+					t.Errorf("%s is open %d times", file, n)
+				}
+				if fileSize(path) == 0 {
+					continue
+				}
+				f, err := os.Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n := openCount(t, path); n != 1 {
+					t.Errorf("%s, opened by the test, counts %d times", file, n)
+				}
+				f.Close()
+			}
+		})
+	}
+}
+
+// startChainService gives the error of a chain service with the wallet's files.
+func startChainService(t *testing.T, dir string, net *chaincfg.Params) (err error) {
+	t.Helper()
+	db, err := walletdb.Open("bdb", filepath.Join(dir, neutrinoDBName), true, dbTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	cl, err := neutrino.NewChainService(neutrino.Config{DataDir: dir, Database: db, ChainParams: *net})
+	if err != nil {
+		return err
+	}
+	// Not Stop, which hangs on a service that was not started.
+	return CloseHeaderFiles(cl.BlockHeaders, cl.RegFilterHeaders)
 }
 
 // TestWalletFilesInUse checks that files held by another program are told from
