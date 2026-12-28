@@ -388,3 +388,19 @@ func TestMoveTwice(t *testing.T) {
 		t.Fatalf("%d backups of wallet.db, want %d", len(files), moves)
 	}
 }
+
+// TestUnreadableRecycledAddrs checks that a wallet loads without its file of
+// addresses to use again.
+func TestUnreadableRecycledAddrs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "recycled-addrs.txt")
+	if err := os.Mkdir(path, 0700); err != nil { // cannot be read as a file
+		t.Fatal(err)
+	}
+	ar, err := NewAddressRecycler(path, tLogger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ar.addrs) != 0 {
+		t.Fatalf("addresses %v", ar.addrs)
+	}
+}
