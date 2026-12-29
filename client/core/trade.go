@@ -373,6 +373,7 @@ type trackedTrade struct {
 	// before that. See sendUnsentSwaps. Both are protected by mtx.
 	changeSought bool
 	unsentInputs asset.Coins // that this process has locked for the unsent swap
+	unsentChange asset.Coins // the same, of its change
 	cancelAt     time.Time   // when an order that stays unfunded is canceled
 }
 
@@ -2725,6 +2726,9 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 		// It may be out. From here on this transaction is sent and no other.
 		t.coinsLocked, t.changeLocked, t.change = false, false, nil
 		t.changeSought, t.unsentInputs = true, inputs
+		if err == nil && lockChange && change != nil {
+			t.unsentChange = asset.Coins{change}
+		}
 		t.lockUnsentInputs(matches[0].MetaData.Proof.UnsentSwap)
 		if err == nil {
 			err = errors.New("the wallet does not have it")
@@ -3030,13 +3034,17 @@ func (c *Core) sendUnsentSwapAndFindChange(t *trackedTrade) (unfunded bool) {
 		t.changeSought = t.metaData.Status < order.OrderStatusExecuted // until it is canceled
 		return true
 	}
+	if !t.maySwapLater() { // the change is free, and may pay for something else by now
+		t.returnUnsentChange()
+		t.coins, t.changeSought = make(map[string]asset.Coin), false
+		return false
+	}
 	coins, err := t.wallets.fromWallet.FundingCoins([]dex.Bytes{dex.Bytes(t.metaData.ChangeCoin)})
 	if err != nil || len(coins) == 0 {
 		c.log.Debugf("The change of the last swap of order %s is not found yet: %v", t.ID(), err)
 		return t.wallets.fromWallet.checkPeersAndSyncStatus() == nil
 	}
-	t.coins, t.coinsLocked, t.changeSought = mapifyCoins(coins), true, false
-	t.maybeReturnCoins()
+	t.coins, t.coinsLocked, t.changeSought, t.unsentChange = mapifyCoins(coins), true, false, nil
 	return false
 }
 
@@ -3072,6 +3080,11 @@ func (c *Core) sendUnsentSwap(t *trackedTrade, matches []*matchTracker, until ti
 	err := t.lookUpSwap(c.ctx, matches[0])
 	if err == nil {
 		c.log.Infof("The %s swap transaction for order %v, which failed before, is sent", wallet.Symbol, t.ID())
+		if expired && len(t.unsentInputs) > 0 { // spent, and unlocked by a send before
+			if err := wallet.ReturnCoins(t.unsentInputs); err != nil {
+				c.log.Debugf("The inputs of the swap for order %v were not unlocked: %v", t.ID(), err)
+			}
+		}
 		t.unsentInputs, t.changeSought = nil, true
 		if err := t.storeSwapsSent(matches); err != nil {
 			c.log.Errorf("Error storing a sent swap: %v", err)
@@ -3103,13 +3116,16 @@ func (c *Core) sendUnsentSwap(t *trackedTrade, matches []*matchTracker, until ti
 // lockUnsentInputs locks the coins that an unsent swap transaction spends, unless
 // they are locked. They are not after a restart, in a wallet that was made again,
 // or if the wallet has said that it sent the transaction and does not have it. If
-// it has the transaction after all, the change is locked.
+// it has the transaction after all, the change is locked, if the order may need it.
 //
 // This method MUST be called with the trackedTrade mutex lock held for writes.
 func (t *trackedTrade) lockUnsentInputs(unsent *db.UnsentSwap) {
-	if change := t.metaData.ChangeCoin; len(change) > 0 {
-		if _, err := t.wallets.fromWallet.FundingCoins([]dex.Bytes{dex.Bytes(change)}); err != nil {
+	if change := t.metaData.ChangeCoin; len(change) > 0 && t.maySwapLater() {
+		coins, err := t.wallets.fromWallet.FundingCoins([]dex.Bytes{dex.Bytes(change)})
+		if err != nil {
 			t.dc.log.Debugf("The change of the last swap of order %s is not locked: %v", t.ID(), err)
+		} else {
+			t.unsentChange = coins
 		}
 	}
 	var locked asset.Coins
@@ -3128,6 +3144,18 @@ func (t *trackedTrade) lockUnsentInputs(unsent *db.UnsentSwap) {
 	}
 }
 
+// returnUnsentChange unlocks the change of a swap that failed, if this process has
+// locked it.
+func (t *trackedTrade) returnUnsentChange() {
+	if len(t.unsentChange) == 0 {
+		return
+	}
+	if err := t.wallets.fromWallet.ReturnCoins(t.unsentChange); err != nil {
+		t.dc.log.Warnf("Unable to return the change of a swap of order %s: %v", t.ID(), err)
+	}
+	t.unsentChange = nil
+}
+
 // dropUnsentSwap ends the wait for the change of a swap transaction that is not
 // sent any more, and returns its inputs. Without the change there is nothing to
 // pay the order's other swaps with.
@@ -3135,6 +3163,7 @@ func (t *trackedTrade) lockUnsentInputs(unsent *db.UnsentSwap) {
 // This method modifies match fields and MUST be called with the trackedTrade
 // mutex lock held for writes.
 func (t *trackedTrade) dropUnsentSwap() {
+	t.returnUnsentChange()
 	if len(t.unsentInputs) > 0 {
 		if err := t.wallets.fromWallet.ReturnCoins(t.unsentInputs); err != nil {
 			t.dc.log.Warnf("Unable to return the coins of an unsent swap of order %s: %v", t.ID(), err)
@@ -4741,12 +4770,25 @@ func (t *trackedTrade) processMakersRedemption(match *matchTracker, coinID, secr
 // This method modifies match fields and MUST be called with the trackedTrade
 // mutex lock held for writes.
 func (t *trackedTrade) maybeReturnCoins() bool {
+	if t.maySwapLater() {
+		return false
+	}
+
+	// Safe to unlock coins now.
+	t.returnCoins()
+	return true
+}
+
+// maySwapLater is whether the order may still have a swap to send.
+//
+// This method MUST be called with the trackedTrade mutex lock held for reads.
+func (t *trackedTrade) maySwapLater() bool {
 	// Status of the order itself.
 	if t.metaData.Status < order.OrderStatusExecuted {
 		// Booked and epoch orders may get matched any moment from
 		// now, keep the coins locked.
 		t.dc.log.Tracef("Not unlocking coins for order with status %s", t.metaData.Status)
-		return false
+		return true
 	}
 
 	// Status of all matches for the order. If a match exists for
@@ -4764,13 +4806,10 @@ func (t *trackedTrade) maybeReturnCoins() bool {
 			// Match is active (not revoked, not refunded) and client
 			// is yet to execute swap. Keep coins locked.
 			t.dc.log.Tracef("Not unlocking coins for order %v with match side %s, status %s", t.ID(), side, status)
-			return false
+			return true
 		}
 	}
-
-	// Safe to unlock coins now.
-	t.returnCoins()
-	return true
+	return false
 }
 
 // returnCoins unlocks this trade's funding coins (if unspent) or the change

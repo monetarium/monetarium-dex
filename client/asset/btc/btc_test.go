@@ -2165,6 +2165,11 @@ func testAvailableFund(t *testing.T, segwit bool, walletType string) {
 	if bal.Locked != lockedVal {
 		t.Fatalf("expected locked = %d, got %d", lockedVal, bal.Locked)
 	}
+	node.listUnspent, bals.Mine.Trusted = nil, float64(lockedVal-1)/1e8
+	if bal, err = wallet.Balance(); err != nil || bal.Available != 0 {
+		t.Fatalf("more locked than there is: available %d, error %v", bal.Available, err)
+	}
+	node.listUnspent, bals.Mine.Trusted = unspents, float64(littleFunds)/1e8
 
 	var lottaLots uint64 = 100
 	lottaOrder := tLotSize * lottaLots

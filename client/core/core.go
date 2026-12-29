@@ -8028,7 +8028,7 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 
 		// Balances should be updated for any orders with locked wallet coins,
 		// or orders with funds locked in contracts.
-		if isActive || needsCoins || tracker.unspentContractAmounts() > 0 {
+		if isActive || needsCoins || tracker.changeSought || tracker.unspentContractAmounts() > 0 {
 			relocks.count(tracker.wallets.fromWallet.AssetID)
 			if _, is := tracker.accountRedeemer(); is {
 				relocks.count(tracker.wallets.toWallet.AssetID)

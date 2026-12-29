@@ -1845,8 +1845,11 @@ func (btc *baseWallet) balance() (*asset.Balance, error) {
 		return nil, err
 	}
 
+	// More is locked than there is while the inputs of a swap that the wallet has not
+	// stored yet are locked beside its change.
+	trusted := toSatoshi(balances.Mine.Trusted)
 	return &asset.Balance{
-		Available: toSatoshi(balances.Mine.Trusted) - locked,
+		Available: trusted - min(locked, trusted),
 		Immature:  toSatoshi(balances.Mine.Immature + balances.Mine.Untrusted),
 		Locked:    locked,
 		Other:     make(map[asset.BalanceCategory]asset.CustomBalance),

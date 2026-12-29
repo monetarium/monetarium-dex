@@ -255,8 +255,12 @@ func (a *tAudit) restartOrder(t *testing.T) {
 	a.rig.dc.trades = trackers
 	a.rig.dc.tradeMtx.Unlock()
 	a.tracker, a.match = tracker, tracker.matches[a.match.MatchID]
-	if !a.rig.core.resumeTrade(tracker, a.rig.crypter, make(map[uint32]bool), make(assetMap)) {
+	relocks := make(assetMap)
+	if !a.rig.core.resumeTrade(tracker, a.rig.crypter, make(map[uint32]bool), relocks) {
 		t.Fatal("the order is not resumed")
+	}
+	if _, updated := relocks[tracker.wallets.fromWallet.AssetID]; tracker.changeSought && !updated {
+		t.Error("the balance is not updated after the coins are locked")
 	}
 	tracker.redeemFeeSuggestion.stamp = time.Now()
 	for _, m := range tracker.matches { // the login has shown that the server has it
@@ -892,6 +896,63 @@ func TestUnsentSwapChangeLocked(t *testing.T) {
 	a.rig.core.tick(a.tracker)
 	if !w.locked[w.txs[0].change.ID().String()] {
 		t.Fatal("the change is free")
+	}
+}
+
+// TestUnsentSwapChangeNotNeeded checks that the change of the last swap of an order
+// is left alone once the wallet has the swap, since another order may have taken it,
+// unless this order has locked it when it still needed it.
+func TestUnsentSwapChangeNotNeeded(t *testing.T) {
+	for _, booked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("booked=%t", booked), func(t *testing.T) {
+			a, w, _ := newTNetAudit(t, order.Maker)
+			a.tracker.metaData.Status = order.OrderStatusExecuted
+			if booked {
+				a.tracker.metaData.Status = order.OrderStatusBooked
+			}
+			w.set(true, false, nil) // the wallet stores it later
+			a.rig.core.tick(a.tracker)
+			change := w.txs[0].change.ID().String()
+			if locked := len(a.tracker.unsentChange) > 0; locked != booked {
+				t.Fatalf("the change is ours: %t", locked)
+			}
+			w.locked[change] = true // by Swap for this order, or for another one
+			a.tracker.metaData.Status = order.OrderStatusExecuted
+			w.set(true, true, nil)
+			a.tryAgain(t)
+			if a.match.MetaData.Proof.UnsentSwap != nil || a.tracker.changeSought || a.tracker.hasFundingCoins() {
+				t.Fatal("not sent, or still funded")
+			}
+			if w.locked[change] == booked {
+				t.Fatalf("the change is locked: %t", w.locked[change])
+			}
+		})
+	}
+}
+
+// TestUnsentSwapDropped checks that no lock is left of a swap after its bound,
+// whether the wallet has it or never gets it.
+func TestUnsentSwapDropped(t *testing.T) {
+	for _, stored := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stored=%t", stored), func(t *testing.T) {
+			a, w, _ := newTNetAudit(t, order.Maker)
+			a.tracker.metaData.Status = order.OrderStatusBooked
+			w.set(stored, false, nil)
+			a.rig.core.tick(a.tracker)
+			input, change := w.txs[0].inputs[0], w.txs[0].change.ID().String()
+			w.locked[change] = true // by Swap
+			if !w.locked[input] {
+				t.Fatal("the input is free")
+			}
+			a.tracker.metaData.Status = order.OrderStatusExecuted
+			a.matchedAgo(a.tracker.lockTimeMaker + time.Minute)
+			w.txs[0].stored = stored
+			a.tryAgain(t)
+			a.tryAgain(t)
+			if w.locked[input] || w.locked[change] {
+				t.Fatalf("locked: input %t, change %t", w.locked[input], w.locked[change])
+			}
+		})
 	}
 }
 
