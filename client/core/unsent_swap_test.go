@@ -140,8 +140,8 @@ func (w *tNetWallet) RegFeeConfirmations(_ context.Context, coinID dex.Bytes) (u
 	return 0, nil
 }
 
-func (w *tNetWallet) SwapConfirmations(_ context.Context, coinID, _ dex.Bytes, since time.Time) (uint32, bool, error) {
-	if w.asked != nil {
+func (w *tNetWallet) SwapConfirmations(ctx context.Context, coinID, _ dex.Bytes, since time.Time) (uint32, bool, error) {
+	if w.asked != nil && ctx.Err() == nil {
 		w.asked[coinID.String()] = since
 	}
 	if tx := w.find(coinID); tx == nil || !tx.out {
@@ -711,7 +711,9 @@ func TestSwapNotStored(t *testing.T) {
 				failing := &tFailingDB{boltDB, errors.New("test error")}
 				tr.db = failing
 				change, paid, status, changeCoin := tr.change, tr.metaData.SwapFeesPaid, a.match.Status, tr.metaData.ChangeCoin
-				a.rig.core.tick(tr)
+				if _, err := a.rig.core.tick(tr); err == nil {
+					t.Error("no error for a swap that is not stored")
+				}
 				for _, m := range tr.matches {
 					proof := &m.MetaData.Proof
 					if len(w.txs) > 0 || len(proof.ContractData) > 0 || proof.UnsentSwap != nil || m.Status != status ||
@@ -1329,15 +1331,74 @@ func TestUnsentSwapYounger(t *testing.T) {
 	}
 }
 
-// TestMarketOrderNotCanceled checks that a market order without its change is no
-// standing order.
-func TestMarketOrderNotCanceled(t *testing.T) {
+// TestCancelUnfunded checks which orders without coins are canceled: those that the
+// server may still match.
+func TestCancelUnfunded(t *testing.T) {
+	limit := func(force order.TimeInForce, status order.OrderStatus) func(*trackedTrade) {
+		return func(tr *trackedTrade) {
+			tr.Order.(*order.LimitOrder).Force, tr.metaData.Status = force, status
+		}
+	}
+	for _, tt := range []struct {
+		name     string
+		set      func(*trackedTrade)
+		canceled bool
+	}{
+		{"booked", limit(order.StandingTiF, order.OrderStatusBooked), true},
+		{"in an epoch", limit(order.StandingTiF, order.OrderStatusEpoch), true},
+		{"executed", limit(order.StandingTiF, order.OrderStatusExecuted), false},
+		{"immediate", limit(order.ImmediateTiF, order.OrderStatusEpoch), false},
+		{"market", func(tr *trackedTrade) { tr.Order = &order.MarketOrder{} }, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a, _, _ := newTNetAudit(t, order.Maker)
+			a.rig.queueCancel(nil)
+			tt.set(a.tracker)
+			a.tracker.cancelAt = time.Now().Add(-time.Minute)
+			a.rig.core.cancelUnfunded(a.tracker)
+			a.rig.core.wg.Wait()
+			if canceled := a.tracker.cancel != nil; canceled != tt.canceled {
+				t.Fatalf("canceled: %t", canceled)
+			}
+		})
+	}
+}
+
+// TestTooLateToSwap checks until when a swap is made, or its server told of it.
+func TestTooLateToSwap(t *testing.T) {
 	a, _, _ := newTNetAudit(t, order.Maker)
-	a.tracker.Order, a.tracker.cancelAt = &order.MarketOrder{}, time.Now().Add(-time.Minute)
-	a.rig.core.cancelUnfunded(a.tracker)
-	a.rig.core.wg.Wait()
-	if a.tracker.cancel != nil {
-		t.Fatal("canceled")
+	taker := a.tracker.lockTimeTaker
+	for _, tt := range []struct {
+		side order.MatchSide
+		left time.Duration // until the taker's lock time
+		want bool
+	}{
+		{order.Maker, taker/8 + time.Minute, false},
+		{order.Maker, taker/8 - time.Minute, true},
+		{order.Taker, time.Minute, false},
+		{order.Taker, -time.Minute, true},
+	} {
+		a.match.Side = tt.side
+		a.matchedAgo(taker - tt.left)
+		if late := a.tracker.tooLateToSwap(a.match); late != tt.want {
+			t.Errorf("%v, %v left: too late: %t", tt.side, tt.left, late)
+		}
+	}
+}
+
+// TestUnsentSwapChangeNeeded checks that an order which is matched to the end keeps
+// the change of its unsent swap for a match that is not swapped yet.
+func TestUnsentSwapChangeNeeded(t *testing.T) {
+	a, w, boltDB := newTNetAudit(t, order.Maker)
+	w.set(false, false, errors.New("test error"))
+	a.rig.core.tick(a.tracker)
+	a.addOurMatch(t, order.Maker, boltDB)
+	a.tracker.metaData.Status = order.OrderStatusExecuted
+	w.set(true, true, nil)
+	a.tryAgain(t)
+	a.tryAgain(t)
+	if w.swapCounter != 2 || !bytes.Equal(w.lastSwaps[1].Inputs[0].ID(), w.txs[0].change.id) {
+		t.Fatalf("%d swaps", w.swapCounter)
 	}
 }
 
