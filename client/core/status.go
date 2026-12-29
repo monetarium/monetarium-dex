@@ -4,6 +4,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -368,6 +369,43 @@ func (c *Core) askForTxDataLater(dc *dexConnection, trade *trackedTrade, match *
 	}()
 }
 
+// resolveMissedAudit audits the counterparty's contract from the server's
+// match_status data, in the background, unless that is under way: the server can
+// tell us of the same contract at each login and each tick, and the audit may wait
+// long for the contract or for our wallet.
+//
+// This function MUST be called with the trackedTrade mutex lock held.
+func resolveMissedAudit(dc *dexConnection, trade *trackedTrade, match *matchTracker, coinID, contract, txData []byte) {
+	if bytes.Equal(match.statusAudit, contract) {
+		return
+	}
+	match.statusAudit = contract
+	status, logID := match.Status, statusResolutionID(dc, trade, match)
+	go func() {
+		err := trade.auditContract(match, coinID, contract, txData)
+		trade.mtx.Lock()
+		defer trade.mtx.Unlock()
+		if bytes.Equal(match.statusAudit, contract) {
+			match.statusAudit = nil
+		}
+		if err == nil {
+			return
+		}
+		dc.log.Errorf("auditContract error during match status resolution. %s: %v", logID, err)
+		if !errors.Is(err, errAuditRefused) {
+			return // most likely not found, or no way to look: the next audit may pass
+		}
+		if match.Status != status {
+			return // moved on by another audit meanwhile
+		}
+		match.MetaData.Proof.SelfRevoked = true
+		err = trade.db.UpdateMatch(&match.MetaMatch)
+		if err != nil {
+			dc.log.Errorf("Error updating database for match %s: %v", match, err)
+		}
+	}()
+}
+
 // resolveMissedMakerAudit is a matchConflictResolver to handle the case when
 // our status is NewlyMatched, but the server is at MakerSwapCast. If we are the
 // taker, we likely missed an audit request and we can process the match_status
@@ -397,25 +435,7 @@ func resolveMissedMakerAudit(dc *dexConnection, trade *trackedTrade, match *matc
 		return
 	}
 
-	go func() {
-		err := trade.auditContract(match, srvData.MakerSwap, srvData.MakerContract, srvData.MakerTxData)
-		if err != nil {
-			dc.log.Errorf("auditContract error during match status resolution. %s: %v", logID, err)
-			if !errors.Is(err, errAuditRefused) {
-				return // most likely not found, or no way to look: the next audit may pass
-			}
-			trade.mtx.Lock()
-			defer trade.mtx.Unlock()
-			if match.Status != order.NewlyMatched {
-				return // moved on by another audit meanwhile
-			}
-			match.MetaData.Proof.SelfRevoked = true
-			err = trade.db.UpdateMatch(&match.MetaMatch)
-			if err != nil {
-				trade.dc.log.Errorf("Error updating database for match %s: %v", match, err)
-			}
-		}
-	}()
+	resolveMissedAudit(dc, trade, match, srvData.MakerSwap, srvData.MakerContract, srvData.MakerTxData)
 }
 
 // resolveMissedTakerAudit is a matchConflictResolver to handle the case when
@@ -446,25 +466,7 @@ func resolveMissedTakerAudit(dc *dexConnection, trade *trackedTrade, match *matc
 		return
 	}
 
-	go func() {
-		err := trade.auditContract(match, srvData.TakerSwap, srvData.TakerContract, srvData.TakerTxData)
-		if err != nil {
-			dc.log.Errorf("auditContract error during match status resolution. %s: %v", logID, err)
-			if !errors.Is(err, errAuditRefused) {
-				return // most likely not found, or no way to look: the next audit may pass
-			}
-			trade.mtx.Lock()
-			defer trade.mtx.Unlock()
-			if match.Status != order.MakerSwapCast {
-				return // moved on by another audit meanwhile
-			}
-			match.MetaData.Proof.SelfRevoked = true
-			err = trade.db.UpdateMatch(&match.MetaMatch)
-			if err != nil {
-				trade.dc.log.Errorf("Error updating database for match %s: %v", match, err)
-			}
-		}
-	}()
+	resolveMissedAudit(dc, trade, match, srvData.TakerSwap, srvData.TakerContract, srvData.TakerTxData)
 }
 
 // resolveServerMissedMakerInit is a matchConflictResolver to handle the case

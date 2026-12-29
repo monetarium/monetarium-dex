@@ -13,6 +13,7 @@ import (
 
 	"decred.org/dcrdex/client/asset"
 	"decred.org/dcrdex/client/db"
+	"decred.org/dcrdex/dex"
 	"decred.org/dcrdex/dex/encode"
 	"decred.org/dcrdex/dex/msgjson"
 	"decred.org/dcrdex/dex/order"
@@ -33,11 +34,23 @@ func newTFirstAudit(t *testing.T, side order.MatchSide, err error, failures int3
 	return a, w
 }
 
-// audit has the contract audited, as the server's audit message or its match
-// status on a reconnect does, and waits for the end.
+// audit has the contract audited and waits for the end.
 func (a *tAudit) audit(t *testing.T, byStatus bool) {
 	t.Helper()
 	running := auditsRunning()
+	a.startAudit(t, byStatus)
+	waitForAudits(t, running)
+	a.tracker.mtx.Lock() // for the race detector: the audit's writes come before
+	a.tracker.mtx.Unlock()
+}
+
+// tAuditTxData is the transaction that startAudit gives with the contract.
+var tAuditTxData = dex.Bytes{1, 2, 3}
+
+// startAudit has the contract audited, as the server's audit message or its match
+// status on a reconnect does.
+func (a *tAudit) startAudit(t *testing.T, byStatus bool) {
+	t.Helper()
 	coinID, contract := a.coinID, a.contract
 	if byStatus {
 		resolve := resolveMissedMakerAudit
@@ -45,21 +58,24 @@ func (a *tAudit) audit(t *testing.T, byStatus bool) {
 			resolve = resolveMissedTakerAudit
 		}
 		a.tracker.mtx.Lock()
-		resolve(a.rig.dc, a.tracker, a.match, &msgjson.MatchStatusResult{MakerSwap: coinID, MakerContract: contract,
-			TakerSwap: coinID, TakerContract: contract})
+		theirs := &msgjson.MatchStatusResult{MakerSwap: coinID, MakerContract: contract, MakerTxData: tAuditTxData,
+			TakerSwap: encode.RandomBytes(36), TakerContract: encode.RandomBytes(75), TakerTxData: encode.RandomBytes(100)}
+		if a.match.Side == order.Maker {
+			theirs.MakerSwap, theirs.TakerSwap = theirs.TakerSwap, theirs.MakerSwap
+			theirs.MakerContract, theirs.TakerContract = theirs.TakerContract, theirs.MakerContract
+			theirs.MakerTxData, theirs.TakerTxData = theirs.TakerTxData, theirs.MakerTxData
+		}
+		resolve(a.rig.dc, a.tracker, a.match, theirs)
 		a.tracker.mtx.Unlock()
 	} else {
 		oid := a.tracker.ID()
 		audit := &msgjson.Audit{OrderID: oid[:], MatchID: a.match.MatchID[:], Time: uint64(time.Now().UnixMilli()),
-			CoinID: coinID, Contract: contract}
+			CoinID: coinID, Contract: contract, TxData: tAuditTxData}
 		sign(tDexPriv, audit)
 		if err := a.tracker.processAuditMsg(1, audit); err != nil {
 			t.Fatalf("audit message error: %v", err)
 		}
 	}
-	waitForAudits(t, running)
-	a.tracker.mtx.Lock() // for the race detector: the audit's writes come before
-	a.tracker.mtx.Unlock()
 }
 
 // refusals returns the details of the notes about a refused contract.
@@ -152,17 +168,10 @@ func TestFailedAuditNotRefused(t *testing.T) {
 				{"not found at first", asset.CoinNotFoundError, 40, true},
 				{"no block at first", errors.New("no block"), 20, true},
 				{"no peers", errors.New("no peers"), 25, false},
-				{"not connected", nil, 0, false},
 			} {
 				t.Run(fmt.Sprintf("%v/by status=%t/%s", side, byStatus, tt.name), func(t *testing.T) {
 					a, _ := newTFirstAudit(t, side, tt.err, tt.failures)
-					status, wallet := a.match.Status, a.tracker.wallets.toWallet
-					connect := func(hookedUp bool) {
-						wallet.mtx.Lock()
-						wallet.hookedUp = hookedUp
-						wallet.mtx.Unlock()
-					}
-					connect(tt.err != nil)
+					status := a.match.Status
 					notes := a.rig.core.NotificationFeed()
 					defer notes.ReturnFeed()
 
@@ -171,7 +180,6 @@ func TestFailedAuditNotRefused(t *testing.T) {
 						t.Errorf("passed %t, %s", passed, a.state())
 					}
 					if !tt.passes {
-						connect(true)
 						a.audit(t, byStatus)
 						if a.match.Status != status+1 {
 							t.Errorf("the next audit does not pass: %s", a.state())

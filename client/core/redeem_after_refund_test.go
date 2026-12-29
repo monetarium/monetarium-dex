@@ -477,11 +477,15 @@ func TestAuditOfAuditedMatch(t *testing.T) {
 // tLateAuditWallet fails a number of audits.
 type tLateAuditWallet struct {
 	*TXCWallet
-	err  error
-	left atomic.Int32
+	err     error
+	left    atomic.Int32
+	onAudit func(coinID, txData dex.Bytes, rebroadcast bool)
 }
 
 func (w *tLateAuditWallet) AuditContract(coinID, contract, txData dex.Bytes, rebroadcast bool) (*asset.AuditInfo, error) {
+	if w.onAudit != nil {
+		w.onAudit(coinID, txData, rebroadcast)
+	}
 	if w.left.Add(-1) >= 0 {
 		return nil, w.err
 	}

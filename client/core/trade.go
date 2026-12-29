@@ -111,6 +111,10 @@ type matchTracker struct {
 	// counterparty did not pass the audit.
 	refusalNoted bool
 
+	// statusAudit is the counterparty's contract that resolveMissedAudit is
+	// auditing, nil if none.
+	statusAudit []byte
+
 	// confirmRedemptionNumTries is just used for logging.
 	confirmRedemptionNumTries int
 	// redemptionConfs and redemptionConfsReq are updated while the redemption
@@ -1536,6 +1540,7 @@ func (t *trackedTrade) isSwappable(ctx context.Context, match *matchTracker) (re
 		// but allow all the checks to run first for the sake of confirmation
 		// notifications and conditional self-revocation.
 		ready = ready && !t.isSelfGoverned() && t.dc.status() == comms.Connected // NOTE: swapMatchGroup rechecks dc conn anyway
+		ready = ready && wallet.connected()                                      // else it waits, as during the wallet's repair
 		// Read after the status: it is set before a reconnect.
 		_, checkServerRevoke := match.exceptions()
 		ready = ready && !checkServerRevoke
@@ -2672,7 +2677,10 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 				// case, allow three retries before giving up.
 				lastActionTime = time.UnixMilli(int64(auditStamp))
 			}
-			if time.Since(lastActionTime) < bTimeout ||
+			// A wallet that is made again finds the coins to pay with once it is
+			// synced. The server and isSwappable say when it is too late.
+			walletAway := !fromWallet.connected() || fromWallet.checkPeersAndSyncStatus() != nil
+			if time.Since(lastActionTime) < bTimeout || walletAway ||
 				(auditStamp == 0 && match.swapErrCount < tickCheckDivisions) {
 				match.delayTicks(tickInterval * 3 / 4)
 			} else {
@@ -3970,9 +3978,9 @@ func (t *trackedTrade) processAuditMsg(msgID uint64, audit *msgjson.Audit) error
 		// Search until it's found, or searchAuditInfo gives up.
 		err := t.auditContract(match, audit.CoinID, audit.Contract, audit.TxData)
 		if err != nil {
-			contractID := coinIDString(t.wallets.toWallet.AssetID, audit.CoinID)
+			toWallet := t.toWallet()
 			t.dc.log.Errorf("Failed to audit contract coin %v (%s) for match %s: %v",
-				contractID, t.wallets.toWallet.Symbol, match, err)
+				coinIDString(toWallet.AssetID, audit.CoinID), toWallet.Symbol, match, err)
 			// Don't revoke in case server sends a revised audit request before
 			// the match is revoked.
 			return
@@ -4005,14 +4013,24 @@ func (t *trackedTrade) processAuditMsg(msgID uint64, audit *msgjson.Audit) error
 	return nil
 }
 
+// toWallet is the current wallet of the asset we receive: a repair or a new
+// configuration replaces it. The trackedTrade mtx must NOT be locked.
+func (t *trackedTrade) toWallet() *xcWallet {
+	t.mtx.RLock()
+	defer t.mtx.RUnlock()
+	return t.wallets.toWallet
+}
+
 // searchAuditInfo tries to obtain the asset.AuditInfo from the ExchangeWallet.
 // Handle network latency or other transient node errors. The coin waiter will
 // run once every recheckInterval until successful or until the match is revoked
 // or confirmed. It gives up at once if the contract's transaction data is invalid,
 // and after two minutes of other errors than a coin not found, unless we may still
-// have to redeem the contract. The client is asked by the server to audit a contract transaction,
-// and they have until broadcast timeout to do it before they get penalized and
-// the match revoked. Thus, there is no reason to give up on the request sooner
+// have to redeem the contract. The time in which the wallet is not connected, as
+// during its repair, does not count toward these two minutes. The client is asked
+// by the server to audit a contract transaction, and they have until broadcast
+// timeout to do it before they get penalized and the match revoked. Thus, there
+// is no reason to give up on the request sooner
 // since the server will not ask again and the client will not solicit the
 // counterparty contract data again except on reconnect. This may block for a
 // long time and should be run in a goroutine. The trackedTrade mtx must NOT be
@@ -4027,10 +4045,7 @@ func (t *trackedTrade) searchAuditInfo(match *matchTracker, coinID []byte, contr
 	errChan := make(chan error, 1)
 	var auditInfo *asset.AuditInfo
 	var tries int
-	toWallet := t.wallets.toWallet
-	if !toWallet.connected() {
-		return nil, errWalletNotConnected
-	}
+	toWallet := t.toWallet()
 	contractID, contractSymb := coinIDString(toWallet.AssetID, coinID), toWallet.Symbol
 	tLastWarning := time.Now()
 	// With a default recheckInterval of 5 seconds, this is 2 minutes.
@@ -4046,15 +4061,18 @@ func (t *trackedTrade) searchAuditInfo(match *matchTracker, coinID []byte, contr
 	t.latencyQ.Wait(&wait.Waiter{
 		Expiration: time.Now().Add(24 * time.Hour), // effectively forever
 		TryFunc: func() wait.TryDirective {
-			var err error
-			auditInfo, err = toWallet.AuditContract(coinID, contract, txData, true)
+			err := errWalletNotConnected
+			if toWallet := t.toWallet(); toWallet.connected() {
+				auditInfo, err = toWallet.AuditContract(coinID, contract, txData, true)
+			}
 			if err == nil {
 				// Success.
 				errChan <- nil
 				return wait.DontTryAgain
 			}
 			ended, mayRedeem := state()
-			notFound := errors.Is(err, asset.CoinNotFoundError)
+			noWallet := errors.Is(err, errWalletNotConnected)
+			notFound := noWallet || errors.Is(err, asset.CoinNotFoundError)
 			switch {
 			case errors.Is(err, asset.ErrInvalidTxData): // fails every time
 				errChan <- fmt.Errorf("%w: %w", errAuditRefused, err)
@@ -4064,7 +4082,7 @@ func (t *trackedTrade) searchAuditInfo(match *matchTracker, coinID []byte, contr
 					"Check your internet and wallet connections!", contractID, contractSymb))
 				return wait.DontTryAgain
 			case notFound:
-				t.dc.log.Tracef("Still searching for counterparty's contract coin %v (%s) for match %s.", contractID, contractSymb, match)
+				t.dc.log.Tracef("Still searching for counterparty's contract coin %v (%s) for match %s: %v", contractID, contractSymb, match, err)
 			case tries < fewTries:
 				// Even retry for unrecognized errors, at least for a little while.
 				t.dc.log.Errorf("Unexpected audit contract %v (%s) error (will try again): %v", contractID, contractSymb, err)
@@ -4074,12 +4092,14 @@ func (t *trackedTrade) searchAuditInfo(match *matchTracker, coinID []byte, contr
 			default:
 				t.dc.log.Tracef("Still an audit contract %v (%s) error: %v", contractID, contractSymb, err)
 			}
-			if time.Since(tLastWarning) > 30*time.Minute || mayRedeem && tries == fewTries {
+			if time.Since(tLastWarning) > 30*time.Minute || mayRedeem && tries == fewTries && !noWallet {
 				tLastWarning = time.Now()
 				subject, detail := t.formatDetails(TopicAuditTrouble, contractID, contractSymb, match)
 				t.notify(newOrderNote(TopicAuditTrouble, subject, detail, db.WarningLevel, t.coreOrder()))
 			}
-			tries++
+			if !noWallet {
+				tries++
+			}
 			return wait.TryAgain
 		},
 		ExpireFunc: func() {
@@ -4132,8 +4152,8 @@ func (t *trackedTrade) auditContract(match *matchTracker, coinID, contract, txDa
 		return err
 	}
 
-	assetID, contractSymb := t.wallets.toWallet.AssetID, t.wallets.toWallet.Symbol
-	contractID := coinIDString(assetID, coinID)
+	toWallet := t.toWallet()
+	contractID, contractSymb := coinIDString(toWallet.AssetID, coinID), toWallet.Symbol
 
 	// Audit the contract.
 	// 1. Recipient Address
