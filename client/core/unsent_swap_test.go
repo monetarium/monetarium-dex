@@ -30,6 +30,7 @@ type tSentSwap struct {
 	coinIDs     []dex.Bytes
 	contracts   []dex.Bytes
 	secretHash  []dex.Bytes
+	inputs      []string
 	change      *tCoin
 	out, stored bool // a peer has it, the wallet has it
 }
@@ -46,6 +47,10 @@ type tNetWallet struct {
 	onSend        func() // while a peer may have it
 	refunds       []dex.Bytes
 	lookUpErr     error
+	noChange      bool
+	locked        map[string]bool // the coins that nothing else can take
+	returned      int
+	returnErr     error
 }
 
 func (w *tNetWallet) FeeRate() uint64 { return tMaxFeeRate }
@@ -54,6 +59,13 @@ func (w *tNetWallet) Swap(swaps *asset.Swaps) ([]asset.Receipt, asset.Coin, uint
 	w.swapCounter++
 	w.lastSwaps = append(w.lastSwaps, swaps)
 	tx := &tSentSwap{raw: encode.RandomBytes(100), change: &tCoin{id: encode.RandomBytes(36), val: dcrBtcLotSize}}
+	for _, c := range swaps.Inputs {
+		tx.inputs = append(tx.inputs, c.ID().String())
+	}
+	var change asset.Coin = tx.change
+	if w.noChange {
+		change = nil
+	}
 	var receipts []asset.Receipt
 	for _, c := range swaps.Contracts {
 		r := &tReceipt{coin: &tCoin{id: encode.RandomBytes(36), val: c.Value}, contract: encode.RandomBytes(75)}
@@ -62,7 +74,7 @@ func (w *tNetWallet) Swap(swaps *asset.Swaps) ([]asset.Receipt, asset.Coin, uint
 		tx.secretHash = append(tx.secretHash, c.SecretHash)
 	}
 	if swaps.BeforeSend != nil {
-		if err := swaps.BeforeSend(tx.raw, receipts, tx.change, tSwapFeesPaid); err != nil {
+		if err := swaps.BeforeSend(tx.raw, receipts, change, tSwapFeesPaid); err != nil {
 			return nil, nil, 0, err
 		}
 	}
@@ -72,7 +84,7 @@ func (w *tNetWallet) Swap(swaps *asset.Swaps) ([]asset.Receipt, asset.Coin, uint
 	if _, err := w.SendTransaction(tx.raw); err != nil {
 		return nil, nil, 0, err
 	}
-	return receipts, tx.change, tSwapFeesPaid, nil
+	return receipts, change, tSwapFeesPaid, nil
 }
 
 func (w *tNetWallet) SendTransaction(rawTx []byte) ([]byte, error) {
@@ -86,6 +98,11 @@ func (w *tNetWallet) SendTransaction(rawTx []byte) ([]byte, error) {
 	w.sends = append(w.sends, rawTx)
 	tx.out, tx.stored = tx.out || w.getsOut, tx.stored || w.kept
 	onSend, err := w.onSend, w.sendErr
+	if err == nil { // the drivers free the inputs
+		for _, id := range tx.inputs {
+			delete(w.locked, id)
+		}
+	}
 	w.mtx.Unlock()
 	if onSend != nil {
 		onSend()
@@ -122,17 +139,37 @@ func (w *tNetWallet) SwapConfirmations(_ context.Context, coinID, _ dex.Bytes, _
 	return 0, false, nil
 }
 
-// FundingCoins finds the change of a transaction the wallet has, and any coin
-// that is not of a transaction.
+// FundingCoins finds and locks the change of a transaction the wallet has, and any
+// coin that is not of a transaction, unless one that the wallet has spends it.
 func (w *tNetWallet) FundingCoins(ids []dex.Bytes) (coins asset.Coins, err error) {
 	for _, id := range ids {
 		tx := w.find(id)
 		if tx != nil && !tx.stored {
 			return nil, asset.CoinNotFoundError
 		}
+		w.mtx.Lock()
+		spent := slices.ContainsFunc(w.txs, func(tx *tSentSwap) bool { return tx.stored && slices.Contains(tx.inputs, id.String()) })
+		w.mtx.Unlock()
+		if spent {
+			return nil, asset.CoinNotFoundError
+		}
 		coins = append(coins, &tCoin{id: id, val: dcrBtcLotSize})
 	}
+	for _, id := range ids {
+		w.locked[id.String()] = true
+	}
 	return coins, nil
+}
+
+func (w *tNetWallet) ReturnCoins(coins asset.Coins) error {
+	if w.returnErr != nil {
+		return w.returnErr
+	}
+	w.returned++
+	for _, c := range coins {
+		delete(w.locked, c.ID().String())
+	}
+	return nil
 }
 
 func (w *tNetWallet) Refund(coinID, contract dex.Bytes, _ uint64) (dex.Bytes, error) {
@@ -160,9 +197,10 @@ func newTNetAudit(t *testing.T, side order.MatchSide) (*tAudit, *tNetWallet, db.
 	}
 	a := newTAudit(t, side, status)
 	a.match.MetaData.Proof.Auth.InitSig = nil
-	w := &tNetWallet{TXCWallet: a.from, getsOut: true, kept: true}
+	w := &tNetWallet{TXCWallet: a.from, getsOut: true, kept: true, locked: map[string]bool{a.tracker.change.ID().String(): true}}
 	a.tracker.wallets.fromWallet.Wallet = w
 	a.rig.core.loggedIn = true
+	a.rig.dc.cfg.BroadcastTimeout = 60_000 // not 1 s, which a slow machine takes for the setup
 	return a, w, a.store(t)
 }
 
@@ -390,8 +428,9 @@ func (a *tAudit) stored(t *testing.T, boltDB db.DB, mid order.MatchID) *db.MetaM
 
 // TestUnsentSwapBound checks how long a swap that may not have got out is sent
 // again: the taker's until its lock time, since a refund after the maker's lock
-// time shows the maker a contract that it can still redeem, and the maker's, whose
-// secret nobody knows, for 15 days. A transaction with both has the taker's time.
+// time shows the maker a contract that it can still redeem, and the maker's until
+// its own, when it would only wait for its refund. A transaction with both has the
+// taker's time. The match ends 15 days later.
 func TestUnsentSwapBound(t *testing.T) {
 	const day = 24 * time.Hour
 	for _, tt := range []struct {
@@ -405,11 +444,10 @@ func TestUnsentSwapBound(t *testing.T) {
 		{"taker, after its lock time", order.Taker, false, func(a *tAudit) time.Duration { return a.tracker.lockTimeTaker + time.Minute }, false, false},
 		{"taker, just before the end", order.Taker, false, func(a *tAudit) time.Duration { return a.tracker.lockTimeTaker + 15*day - time.Minute }, false, false},
 		{"taker, at the end", order.Taker, false, func(a *tAudit) time.Duration { return a.tracker.lockTimeTaker + 15*day + time.Minute }, false, true},
-		{"maker, after its lock time", order.Maker, false, func(a *tAudit) time.Duration { return a.tracker.lockTimeMaker + time.Minute }, true, false},
-		{"maker, before 15 days", order.Maker, false, func(*tAudit) time.Duration { return 15*day - time.Minute }, true, false},
-		{"maker, after 15 days", order.Maker, false, func(*tAudit) time.Duration { return 15*day + time.Minute }, false, false},
-		{"maker, just before the end", order.Maker, false, func(*tAudit) time.Duration { return 30*day - time.Minute }, false, false},
-		{"maker, at the end", order.Maker, false, func(*tAudit) time.Duration { return 30*day + time.Minute }, false, true},
+		{"maker, before its lock time", order.Maker, false, func(a *tAudit) time.Duration { return a.tracker.lockTimeMaker - time.Minute }, true, false},
+		{"maker, after its lock time", order.Maker, false, func(a *tAudit) time.Duration { return a.tracker.lockTimeMaker + time.Minute }, false, false},
+		{"maker, just before the end", order.Maker, false, func(a *tAudit) time.Duration { return a.tracker.lockTimeMaker + 15*day - time.Minute }, false, false},
+		{"maker, at the end", order.Maker, false, func(a *tAudit) time.Duration { return a.tracker.lockTimeMaker + 15*day + time.Minute }, false, true},
 		{"both, before the taker's lock time", order.Maker, true, func(a *tAudit) time.Duration { return a.tracker.lockTimeTaker - time.Minute }, true, false},
 		{"both, after the taker's lock time", order.Maker, true, func(a *tAudit) time.Duration { return a.tracker.lockTimeTaker + time.Minute }, false, false},
 	} {
@@ -431,10 +469,21 @@ func TestUnsentSwapBound(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				input := w.txs[0].inputs[0]
+				if !w.locked[input] {
+					t.Error("the input is free after the failed send")
+				}
 				if restart {
+					w.locked = make(map[string]bool)
 					a.restartOrder(t)
 				}
+				if tt.sent && !w.locked[input] {
+					t.Error("the input is free before the next send")
+				}
 				a.tryAgain(t)
+				if w.locked[input] != tt.sent {
+					t.Errorf("input locked: %t", w.locked[input])
+				}
 				if sent := len(w.sends) == 2; sent != tt.sent {
 					t.Errorf("sent again: %t", sent)
 				}
@@ -447,20 +496,27 @@ func TestUnsentSwapBound(t *testing.T) {
 				if !tt.sent && !a.match.MetaData.Proof.IsRevoked() {
 					t.Error("not revoked")
 				}
-				returned := len(w.returnedCoins) > 0
-				if returned != (!tt.sent && !restart) { // what another order may have locked stays locked
+				if returned := w.returned > 0; returned != (!tt.sent && !restart) { // what another order may have locked stays locked
 					t.Errorf("inputs returned: %t", returned)
 				}
-				if tt.sent || tt.ended {
+				if tt.ended {
 					return
+				}
+				sends := len(w.sends)
+				if tt.sent {
+					w.set(true, true, nil)
+					a.tryAgain(t)
+					sends++
 				}
 				// It got out after all, and is refunded.
 				w.contractExpired = true
 				w.txs[0].out, w.txs[0].stored = true, true
 				a.tryAgain(t)
 				a.tryAgain(t)
-				noInit(t, inits)
-				if len(w.sends) != 1 || len(w.refunds) == 0 {
+				if !tt.sent || tt.side == order.Maker && !tt.both { // too late for the server
+					noInit(t, inits)
+				}
+				if len(w.sends) != sends || len(w.refunds) == 0 {
 					t.Errorf("%d sends and %d refunds", len(w.sends), len(w.refunds))
 				}
 			})
@@ -477,14 +533,19 @@ func TestUnsentSwapKept(t *testing.T) {
 	a.matchedAgo(a.tracker.lockTimeTaker + unsentSwapWait + time.Minute)
 	w.lookUpErr = errors.New("no answer")
 	a.tryAgain(t)
-	if a.match.Status == order.MatchConfirmed || len(w.returnedCoins) > 0 {
-		t.Fatal("ended by a wallet that does not answer")
+	if a.match.Status == order.MatchConfirmed || w.returned > 0 || a.tracker.hasFundingCoins() {
+		t.Fatal("ended by a wallet that does not answer, or still funded")
 	}
-	w.lookUpErr = nil
+	w.lookUpErr, w.returnErr = nil, errors.New("test error")
 	a.tracker.wallets.fromWallet.syncStatus = &asset.SyncStatus{}
 	a.tryAgain(t)
 	if a.match.Status == order.MatchConfirmed {
 		t.Fatal("ended by a wallet that is not synced")
+	}
+	w.returnErr = nil
+	a.tryAgain(t)
+	if w.returned != 1 {
+		t.Fatal("the inputs are not returned after a failure")
 	}
 	a.tracker.wallets.fromWallet.syncStatus = &asset.SyncStatus{Synced: true}
 	a.tryAgain(t)
@@ -501,7 +562,13 @@ func TestSwapSentNotStored(t *testing.T) {
 		inits := a.inits()
 		w.set(false, false, nil)
 		a.rig.core.tick(a.tracker)
+		if !w.locked[w.txs[0].inputs[0]] {
+			t.Error("the input is free after Swap")
+		}
 		a.tryAgain(t)
+		if !w.locked[w.txs[0].inputs[0]] {
+			t.Error("the input is free after the next send")
+		}
 		noInit(t, inits)
 		if w.swapCounter != 1 || len(w.sends) != 2 || a.stored(t, boltDB, a.match.MatchID).MetaData.Proof.UnsentSwap == nil {
 			t.Fatalf("%d swaps, %d sends", w.swapCounter, len(w.sends))
@@ -568,7 +635,7 @@ func TestSwapNotStored(t *testing.T) {
 			t.Fatalf("%d sent, match %+v", len(w.txs), proof)
 		}
 		if a.tracker.change != change || !a.tracker.changeLocked || a.tracker.changeSought || a.tracker.coinsLocked ||
-			a.tracker.metaData.SwapFeesPaid != paid || !bytes.Equal(a.tracker.metaData.ChangeCoin, changeCoin) {
+			len(a.tracker.coins) != 1 || a.tracker.metaData.SwapFeesPaid != paid || !bytes.Equal(a.tracker.metaData.ChangeCoin, changeCoin) {
 			t.Fatal("the order has changed")
 		}
 		failing.err = nil
@@ -665,4 +732,97 @@ func TestUnsentSwapWalletAway(t *testing.T) {
 	set(true, 1)
 	a.tryAgain(t)
 	waitInit(t, inits, w.txs[0].contracts[0])
+}
+
+// TestUnsentSwapThenSuspect checks that a match which is swapped alone, right
+// after the others' swap has failed, does not spend the change of that swap.
+func TestUnsentSwapThenSuspect(t *testing.T) {
+	a, w, boltDB := newTNetAudit(t, order.Maker)
+	a.addOurMatch(t, order.Maker, boltDB).suspectSwap = true
+	w.set(true, false, errors.New("test error"))
+	a.rig.core.tick(a.tracker)
+	if w.swapCounter != 1 || len(w.sends) != 1 {
+		t.Fatalf("%d swaps, %d sends", w.swapCounter, len(w.sends))
+	}
+	w.set(true, true, nil)
+	a.tryAgain(t)
+	if w.swapCounter != 2 || !bytes.Equal(w.lastSwaps[1].Inputs[0].ID(), w.txs[0].change.id) {
+		t.Fatalf("%d swaps", w.swapCounter)
+	}
+}
+
+// TestUnsentSwapStandingOrder checks that a standing order is canceled when
+// nothing may ever pay for its next matches, and only then: when its unsent swap
+// is of a revoked match, has no change, or is sent and its change is gone.
+func TestUnsentSwapStandingOrder(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		set      func(t *testing.T, a *tAudit, w *tNetWallet)
+		canceled bool
+	}{
+		{"unsent", func(*testing.T, *tAudit, *tNetWallet) {}, false},
+		{"revoked", func(t *testing.T, a *tAudit, _ *tNetWallet) {
+			if err := a.tracker.revokeMatch(a.match.MatchID, true); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"revoked and sent", func(t *testing.T, a *tAudit, w *tNetWallet) {
+			if err := a.tracker.revokeMatch(a.match.MatchID, true); err != nil {
+				t.Fatal(err)
+			}
+			w.set(true, true, nil)
+		}, false},
+		{"sent, no change", func(_ *testing.T, a *tAudit, w *tNetWallet) {
+			a.tracker.metaData.ChangeCoin = nil
+			w.set(true, true, nil)
+		}, true},
+		{"sent, change spent", func(_ *testing.T, _ *tAudit, w *tNetWallet) {
+			w.txs = append(w.txs, &tSentSwap{inputs: []string{w.txs[0].change.ID().String()}, change: &tCoin{}, stored: true})
+			w.set(true, true, nil)
+		}, true},
+		{"sent, change not found by a wallet that is not synced", func(_ *testing.T, a *tAudit, w *tNetWallet) {
+			w.txs = append(w.txs, &tSentSwap{inputs: []string{w.txs[0].change.ID().String()}, change: &tCoin{}, stored: true})
+			w.set(true, true, nil)
+			a.tracker.wallets.fromWallet.syncStatus = &asset.SyncStatus{}
+		}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a, w, _ := newTNetAudit(t, order.Maker)
+			a.tracker.Order.(*order.LimitOrder).Force = order.StandingTiF
+			a.inits()
+			a.rig.queueCancel(nil)
+			w.set(false, false, errors.New("test error"))
+			a.rig.core.tick(a.tracker)
+			tt.set(t, a, w)
+			a.tryAgain(t)
+			if canceled := a.tracker.cancel != nil; canceled != tt.canceled {
+				t.Errorf("canceled: %t", canceled)
+			}
+		})
+	}
+}
+
+// TestUnsentSwapReconfigure checks that a wallet that is configured again does not
+// say that the order's coins are gone, while its last swap is not sent.
+func TestUnsentSwapReconfigure(t *testing.T) {
+	a, w, _ := newTNetAudit(t, order.Maker)
+	w.set(false, false, errors.New("test error"))
+	a.rig.core.tick(a.tracker)
+	ch := a.rig.core.NotificationFeed()
+	defer ch.ReturnFeed()
+	a.rig.core.reReserveFunding(a.tracker.wallets.fromWallet)
+	for {
+		select {
+		case note := <-ch.C:
+			if note.Topic() == TopicOrderCoinFetchError {
+				t.Fatal("the coins are said to be gone")
+			}
+			continue
+		default:
+		}
+		break
+	}
+	if !a.tracker.changeSought {
+		t.Fatal("the change is not looked for")
+	}
 }

@@ -7976,7 +7976,15 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 		isActive := tracker.metaData.Status == order.OrderStatusBooked || tracker.metaData.Status == order.OrderStatusEpoch
 		unsent, until := tracker.unsentSwap()
 		if len(unsent) > 0 && time.Now().Before(until) {
-			tracker.changeSought = true // it is not there before the swap is sent
+			// The change is there only if the swap is sent. Until sendUnsentSwaps
+			// has found out, nothing else may take the coins.
+			tracker.changeSought = true
+			tracker.lockUnsentInputs(unsent[0].MetaData.Proof.UnsentSwap)
+			if len(tracker.unsentInputs) == 0 && len(tracker.metaData.ChangeCoin) > 0 {
+				if _, err := wallets.fromWallet.FundingCoins([]dex.Bytes{dex.Bytes(tracker.metaData.ChangeCoin)}); err != nil {
+					c.log.Debugf("The change of the last swap of order %s is not locked: %v", tracker.ID(), err)
+				}
+			}
 		} else if isActive || needsCoins {
 			coinIDs := trade.Coins
 			if len(tracker.metaData.ChangeCoin) != 0 {
