@@ -150,12 +150,20 @@ func (w *tNetWallet) SwapConfirmations(_ context.Context, coinID, _ dex.Bytes, s
 	return 0, false, nil
 }
 
+// coin has another value than the change of a swap if it is none.
+func (w *tNetWallet) coin(id dex.Bytes) *tCoin {
+	if w.find(id) == nil {
+		return &tCoin{id: id, val: 2 * dcrBtcLotSize}
+	}
+	return &tCoin{id: id, val: dcrBtcLotSize}
+}
+
 // FundingCoins finds and locks the change of a transaction the wallet has, and any
 // coin that is not of a transaction, unless one that the wallet has spends it.
 func (w *tNetWallet) FundingCoins(ids []dex.Bytes) (coins asset.Coins, err error) {
 	for _, id := range ids {
 		if w.locked[id.String()] { // the drivers keep these, whoever has locked them
-			coins = append(coins, &tCoin{id: id, val: dcrBtcLotSize})
+			coins = append(coins, w.coin(id))
 			continue
 		}
 		if w.fundErr != nil {
@@ -171,7 +179,7 @@ func (w *tNetWallet) FundingCoins(ids []dex.Bytes) (coins asset.Coins, err error
 		if spent {
 			return nil, asset.CoinNotFoundError
 		}
-		coins = append(coins, &tCoin{id: id, val: dcrBtcLotSize})
+		coins = append(coins, w.coin(id))
 	}
 	for _, id := range ids {
 		w.locked[id.String()] = true
@@ -1137,6 +1145,45 @@ func TestUnsentSwapFoundAfterRestart(t *testing.T) {
 		a.tracker.revoke()
 		if len(w.locked) != 0 || a.tracker.hasFundingCoins() {
 			t.Fatalf("booked %t: locked after the order's end: %v", booked, w.locked)
+		}
+	}
+}
+
+// TestUnsentSwapAmounts checks that the inputs of an unsent swap, without its
+// change, are what the order has locked, and that the wallet's balance is read
+// again when they are spent or returned.
+func TestUnsentSwapAmounts(t *testing.T) {
+	for _, sent := range []bool{false, true} {
+		for _, restart := range []bool{false, true} {
+			a, w, _ := newTNetAudit(t, order.Maker)
+			w.set(false, false, nil) // Swap locks the change
+			a.rig.core.tick(a.tracker)
+			if restart {
+				w.locked = make(map[string]bool)
+				a.restartOrder(t)
+			}
+			if amt := a.tracker.lockedAmount(); amt != 2*dcrBtcLotSize {
+				t.Errorf("sent %t, restart %t: %d locked while it is not sent", sent, restart, amt)
+			}
+			want := uint64(dcrBtcLotSize)
+			if sent {
+				w.set(true, true, nil)
+			} else {
+				want = 0
+				a.matchedAgo(a.tracker.lockTimeMaker + time.Minute)
+			}
+			a.nextTry()
+			assets, _ := a.rig.core.tick(a.tracker)
+			if amt := a.tracker.lockedAmount(); amt != want {
+				t.Errorf("sent %t, restart %t: %d locked, want %d", sent, restart, amt, want)
+			}
+			if _, updated := assets[a.tracker.fromAssetID]; !updated {
+				t.Errorf("sent %t, restart %t: the balance is not updated", sent, restart)
+			}
+			assets, _ = a.rig.core.tick(a.tracker)
+			if _, updated := assets[a.tracker.fromAssetID]; updated && sent {
+				t.Errorf("restart %t: the balance is updated at every tick", restart)
+			}
 		}
 	}
 }

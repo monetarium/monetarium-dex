@@ -766,14 +766,19 @@ func (t *trackedTrade) hasFundingCoins() bool {
 }
 
 // lockedAmount is the total value of all coins currently locked for this trade.
-// Returns the value sum of the initial funding coins if no swap has been sent,
-// otherwise, the value of the locked change coin is returned.
+// Returns the value sum of the initial funding coins if no swap has been sent, or
+// that of the inputs of a swap whose send has failed, otherwise, the value of the
+// locked change coin is returned.
 // NOTE: This amount only applies to the wallet from which swaps are sent. This
 // is the BASE asset wallet for a SELL order and the QUOTE asset wallet for a
 // BUY order.
 // lockedAmount should be called with the mtx >= RLocked.
 func (t *trackedTrade) lockedAmount() (locked uint64) {
-	if t.coinsLocked {
+	if len(t.unsentInputs) > 0 { // the change of the unsent swap is part of them
+		for _, coin := range t.unsentInputs {
+			locked += coin.Value()
+		}
+	} else if t.coinsLocked {
 		// This implies either no swap has been sent, or the trade has been
 		// resumed on restart after a swap that produced locked change (partial
 		// fill and still booked) since restarting loads into coins/coinsLocked.
@@ -2078,7 +2083,7 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 	defer t.tickLock.Unlock()
 	tLock = time.Since(tStart)
 
-	if c.sendUnsentSwaps(t) {
+	if c.sendUnsentSwaps(t, assets) {
 		defer c.cancelUnfunded(t) // after the redeems and the refunds
 	}
 
@@ -2973,7 +2978,7 @@ func (t *trackedTrade) lookUpSwap(ctx context.Context, match *matchTracker) erro
 // order has nothing to pay other swaps with and may never have.
 //
 // tickLock MUST be held, and the trackedTrade mutex not.
-func (c *Core) sendUnsentSwaps(t *trackedTrade) (unfunded bool) {
+func (c *Core) sendUnsentSwaps(t *trackedTrade, assets assetMap) (unfunded bool) {
 	t.mtx.RLock()
 	matches, _ := t.unsentSwap()
 	idle := !t.readyToTick || len(matches) == 0 && !t.changeSought || !t.wallets.fromWallet.connected()
@@ -2984,6 +2989,7 @@ func (c *Core) sendUnsentSwaps(t *trackedTrade) (unfunded bool) {
 
 	t.mtx.Lock()
 	defer t.mtx.Unlock()
+	assets.count(t.fromAssetID) // coins may be spent, locked or returned
 	unfunded = c.sendUnsentSwapAndFindChange(t)
 	if !unfunded {
 		t.cancelAt = time.Time{}
