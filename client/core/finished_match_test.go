@@ -25,6 +25,7 @@ func (a *tAudit) store(t *testing.T) db.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
+	boltDB.(*bolt.BoltDB).NoSync = true // most of a test's time otherwise
 	a.tracker.metaData.Proof.DEXSig = encode.RandomBytes(73)
 	if err := boltDB.UpdateOrder(&db.MetaOrder{MetaData: a.tracker.metaData, Order: a.tracker.Order}); err != nil {
 		t.Fatal(err)
