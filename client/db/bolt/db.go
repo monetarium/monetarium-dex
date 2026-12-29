@@ -97,6 +97,7 @@ var (
 	stampKey              = []byte("stamp")
 	refundUnconfirmedKey  = []byte("refundUnconfirmed")
 	redeemBeatenKey       = []byte("redeemBeaten")
+	unsentSwapKey         = []byte("unsentSwap")
 	severityKey           = []byte("severity")
 	ackKey                = []byte("ack")
 	swapFeesKey           = []byte("swapFees")
@@ -1691,6 +1692,10 @@ func updateMatch(mb, archivedMB *bbolt.Bucket, m *dexdb.MetaMatch) error {
 	if md.Proof.RedeemBeaten {
 		redeemBeaten = byteTrue
 	}
+	var unsentSwap []byte
+	if md.Proof.UnsentSwap != nil {
+		unsentSwap = md.Proof.UnsentSwap.Encode()
+	}
 
 	return newBucketPutter(mBkt).
 		put(baseKey, uint32Bytes(md.Base)).
@@ -1705,6 +1710,7 @@ func updateMatch(mb, archivedMB *bbolt.Bucket, m *dexdb.MetaMatch) error {
 		put(stampKey, uint64Bytes(md.Stamp)).
 		put(refundUnconfirmedKey, refundUnconfirmed).
 		put(redeemBeatenKey, redeemBeaten).
+		put(unsentSwapKey, unsentSwap).
 		err()
 }
 
@@ -1837,6 +1843,11 @@ func loadMatchBucket(mBkt *bbolt.Bucket, excludeCancels bool) (*dexdb.MetaMatch,
 	restoreMatchStatus(match, proof)
 	proof.RefundUnconfirmed = bytes.Equal(mBkt.Get(refundUnconfirmedKey), byteTrue)
 	proof.RedeemBeaten = bytes.Equal(mBkt.Get(redeemBeatenKey), byteTrue)
+	if b := getCopy(mBkt, unsentSwapKey); len(b) > 0 {
+		if proof.UnsentSwap, err = dexdb.DecodeUnsentSwap(b); err != nil {
+			return nil, fmt.Errorf("error decoding unsent swap: %w", err)
+		}
+	}
 	return &dexdb.MetaMatch{
 		MetaData: &dexdb.MatchMetaData{
 			Proof: *proof,
