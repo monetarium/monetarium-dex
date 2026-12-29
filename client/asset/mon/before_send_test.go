@@ -129,6 +129,18 @@ func TestBeforeSend(t *testing.T) {
 	}
 
 	txHash := node.sentRawTx.TxHash()
+	tx := rawTx
+
+	// Without change it is nil, not an interface that holds nil.
+	last := *contract
+	last.Value += c.Value() - 100
+	swaps.Contracts, swaps.LockChange, node.sentRawTx = []*asset.Contract{contract, &last}, false, nil
+	if _, c, _, err := wallet.Swap(swaps); err != nil || c != nil || change != nil || node.sentRawTx == nil {
+		t.Fatalf("change %v and %v, error %v", change, c, err)
+	}
+	swaps.Contracts = []*asset.Contract{contract, contract}
+	rawTx = tx
+
 	var known bool
 	node.walletTxFn = func() (*walletjson.GetTransactionResult, error) {
 		if !known {

@@ -97,8 +97,20 @@ func checkBeforeSend(t *testing.T, wallet *baseWallet, node *testData, segwit bo
 		}
 	}
 
-	// A failed send, which the wallet does not know, then one that it knows.
 	txHash := wallet.hashTx(node.sentRawTx)
+	tx := rawTx
+
+	// Without change it is nil, not an interface that holds nil.
+	last := *contract
+	last.Value += c.Value() - 100
+	swaps.Contracts, swaps.LockChange, node.sentRawTx = []*asset.Contract{contract, &last}, false, nil
+	if _, c, _, err := wallet.Swap(swaps); err != nil || c != nil || change != nil || node.sentRawTx == nil {
+		t.Fatalf("change %v and %v, error %v", change, c, err)
+	}
+	swaps.Contracts = []*asset.Contract{contract, contract}
+	rawTx = tx
+
+	// A failed send, which the wallet does not know, then one that it knows.
 	lock()
 	node.sendErr = tErr
 	node.getTransactionErr = WalletTransactionNotFound

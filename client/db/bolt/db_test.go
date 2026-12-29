@@ -1983,4 +1983,33 @@ func TestUnsentSwapKey(t *testing.T) {
 		}
 		check("without the key", nil)
 	}
+	for _, b := range [][]byte{nil, {0}, {1, 1, 7}, {0, 5, 7}} { // empty, no transaction, another version, cut off
+		if u, err := db.DecodeUnsentSwap(b); err == nil {
+			t.Errorf("%x is decoded as %+v", b, u)
+		}
+	}
+}
+
+// TestUnsentSwapUnreadable checks that a match whose unsent swap cannot be read is
+// not taken for one whose swap is sent.
+func TestUnsentSwapUnreadable(t *testing.T) {
+	boltdb, shutdown := newTestDB(t)
+	defer shutdown()
+	oid := ordertest.RandomOrderID()
+	m := &db.MetaMatch{
+		MetaData: &db.MatchMetaData{DEX: "host", Base: 42, Proof: db.MatchProof{UnsentSwap: &db.UnsentSwap{Tx: randBytes(10)}}},
+		UserMatch: &order.UserMatch{OrderID: oid, MatchID: ordertest.RandomMatchID(), Side: order.Maker, Status: order.MakerSwapCast,
+			Quantity: 1, Rate: 1, Address: ordertest.RandomAddress()},
+	}
+	if err := boltdb.UpdateMatch(m); err != nil {
+		t.Fatal(err)
+	}
+	if err := boltdb.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(activeMatchesBucket).Bucket(m.MatchOrderUniqueID()).Put([]byte("unsentSwap"), []byte{9})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if matches, err := boltdb.MatchesForOrder(oid, true); err == nil {
+		t.Fatalf("no error, %d matches", len(matches))
+	}
 }
