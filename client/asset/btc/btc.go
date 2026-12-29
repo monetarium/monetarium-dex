@@ -3929,6 +3929,22 @@ func (btc *baseWallet) Swap(swaps *asset.Swaps) ([]asset.Receipt, asset.Coin, ui
 		})
 	}
 
+	// If change is nil, return a nil asset.Coin.
+	var changeCoin asset.Coin
+	if change != nil {
+		changeCoin = change
+	}
+
+	if swaps.BeforeSend != nil {
+		rawTx, err := btc.serializeTx(msgTx)
+		if err != nil {
+			return nil, nil, 0, fmt.Errorf("error serializing swap tx: %w", err)
+		}
+		if err := swaps.BeforeSend(rawTx, receipts, changeCoin, fees); err != nil {
+			return nil, nil, 0, err
+		}
+	}
+
 	// Refund txs prepared and signed. Can now broadcast the swap(s).
 	_, err = btc.broadcastTx(msgTx)
 	if err != nil {
@@ -3941,12 +3957,6 @@ func (btc *baseWallet) Swap(swaps *asset.Swaps) ([]asset.Receipt, asset.Coin, ui
 		Amount: totalOut,
 		Fees:   fees,
 	}, txHash, true)
-
-	// If change is nil, return a nil asset.Coin.
-	var changeCoin asset.Coin
-	if change != nil {
-		changeCoin = change
-	}
 
 	var locks []*UTxO
 	if change != nil && swaps.LockChange {
@@ -4588,7 +4598,8 @@ func (btc *baseWallet) Send(address string, value, feeRate uint64) (asset.Coin, 
 	return NewOutput(txHash, vout, sent), nil
 }
 
-// SendTransaction broadcasts a valid fully-signed transaction.
+// SendTransaction broadcasts a valid fully-signed transaction. One that the
+// wallet has already counts as sent, though a node may refuse it.
 func (btc *baseWallet) SendTransaction(rawTx []byte) ([]byte, error) {
 	msgTx, err := btc.deserializeTx(rawTx)
 	if err != nil {
@@ -4597,8 +4608,18 @@ func (btc *baseWallet) SendTransaction(rawTx []byte) ([]byte, error) {
 
 	txHash, err := btc.node.SendRawTransaction(msgTx)
 	if err != nil {
-		return nil, err
+		txHash = btc.hashTx(msgTx)
+		if _, txErr := btc.node.GetWalletTransaction(txHash); txErr != nil {
+			return nil, err
+		}
+		btc.log.Infof("%s, which the wallet has, was not sent again: %v", txHash, err)
 	}
+
+	pts := make([]OutPoint, 0, len(msgTx.TxIn))
+	for _, txIn := range msgTx.TxIn {
+		pts = append(pts, NewOutPoint(&txIn.PreviousOutPoint.Hash, txIn.PreviousOutPoint.Index))
+	}
+	btc.cm.UnlockOutPoints(pts) // spent
 
 	btc.markTxAsSubmitted(txHash)
 

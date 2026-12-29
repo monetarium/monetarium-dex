@@ -1361,6 +1361,11 @@ type Swaps struct {
 	LockChange bool
 	// Options are OrderOptions set or selected by the user at order time.
 	Options map[string]string
+	// BeforeSend, if not nil, is called by some wallets with the signed
+	// transaction, which SendTransaction can send again, and with what Swap is
+	// about to return, before any of it can reach the network. If it returns an
+	// error, nothing is sent. It must not call the wallet.
+	BeforeSend func(rawTx []byte, receipts []Receipt, change Coin, fees uint64) error
 }
 
 // Contract is a swap contract.
