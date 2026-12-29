@@ -53,6 +53,7 @@ type tNetWallet struct {
 	locked        map[string]bool // the coins that nothing else can take
 	returned      int
 	returnErr     error
+	refused       string // the only coin that returnErr is for, if any
 	fundErr       error
 	asked         map[string]time.Time // for confirmations, since when
 }
@@ -179,7 +180,7 @@ func (w *tNetWallet) FundingCoins(ids []dex.Bytes) (coins asset.Coins, err error
 }
 
 func (w *tNetWallet) ReturnCoins(coins asset.Coins) error {
-	if w.returnErr != nil {
+	if w.returnErr != nil && (w.refused == "" || slices.ContainsFunc(coins, func(c asset.Coin) bool { return c.ID().String() == w.refused })) {
 		return w.returnErr
 	}
 	w.returned++
@@ -1210,19 +1211,27 @@ func TestUnsentSwapDropped(t *testing.T) {
 // refuses to return the coins of its swap: nothing would return them later, and the
 // change of a swap that never got out would pay for the order's next one.
 func TestUnsentSwapEndRefused(t *testing.T) {
-	a, w, _ := newTNetAudit(t, order.Maker)
-	w.set(false, false, nil)
-	a.rig.core.tick(a.tracker)
-	a.matchedAgo(a.tracker.lockTimeMaker + unsentSwapWait + time.Minute)
-	w.returnErr = errors.New("test error")
-	a.tryAgain(t)
-	if a.match.Status == order.MatchConfirmed {
-		t.Fatal("given up with its coins locked")
-	}
-	w.returnErr = nil
-	a.tryAgain(t)
-	if a.match.Status != order.MatchConfirmed || len(w.locked) != 0 || a.tracker.hasFundingCoins() {
-		t.Fatalf("status %v, locked %v", a.match.Status, w.locked)
+	for _, refused := range []string{"input", "change"} {
+		t.Run(refused, func(t *testing.T) {
+			a, w, _ := newTNetAudit(t, order.Maker)
+			w.set(false, false, nil)
+			a.rig.core.tick(a.tracker)
+			w.refused = w.txs[0].inputs[0]
+			if refused == "change" {
+				w.refused = w.txs[0].change.ID().String()
+			}
+			a.matchedAgo(a.tracker.lockTimeMaker + unsentSwapWait + time.Minute)
+			w.returnErr = errors.New("test error")
+			a.tryAgain(t)
+			if a.match.Status == order.MatchConfirmed || len(w.locked) != 1 || !w.locked[w.refused] {
+				t.Fatalf("status %v, locked %v", a.match.Status, w.locked)
+			}
+			w.returnErr = nil
+			a.tryAgain(t)
+			if a.match.Status != order.MatchConfirmed || len(w.locked) != 0 || a.tracker.hasFundingCoins() {
+				t.Fatalf("status %v, locked %v", a.match.Status, w.locked)
+			}
+		})
 	}
 }
 
