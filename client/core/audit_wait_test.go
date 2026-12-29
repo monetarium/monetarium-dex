@@ -157,8 +157,8 @@ func TestAuditsWaitTogether(t *testing.T) {
 }
 
 // TestStatusAuditAgain checks that once a login's audit has ended without a result
-// the next login starts another, and that one of another contract does not wait for
-// the first to end.
+// the next login starts another, and that one of another contract, coin or
+// transaction does not wait for the first to end.
 func TestStatusAuditAgain(t *testing.T) {
 	bothSides(t, func(t *testing.T, side order.MatchSide) {
 		a, w := newTFirstAudit(t, side, errors.New("test error"), 25)
@@ -170,11 +170,15 @@ func TestStatusAuditAgain(t *testing.T) {
 		running := auditsRunning()
 		a.tracker.wallets.toWallet.connectForTest(false)
 		a.startAudit(t, true)
-		first := a.contract
-		a.contract = append(dex.Bytes{1}, first...)
+		coinID, contract, txData := a.coinID, a.contract, tAuditTxData
+		a.contract = append(dex.Bytes{1}, contract...)
 		a.startAudit(t, true)
-		a.contract = first
-		a.stillAuditing(t, 2, running, a.state())
+		a.coinID, a.contract = append(dex.Bytes{1}, coinID...), contract
+		a.startAudit(t, true)
+		a.coinID, tAuditTxData = coinID, append(dex.Bytes{1}, txData...)
+		a.startAudit(t, true)
+		tAuditTxData = txData
+		a.stillAuditing(t, 4, running, a.state())
 		a.tracker.wallets.toWallet.connectForTest(true)
 		waitForAudits(t, running)
 		a.tracker.mtx.RLock()

@@ -115,8 +115,8 @@ type matchTracker struct {
 	// counterparty did not pass the audit.
 	refusalNoted bool
 
-	// statusAudit is the counterparty's contract that resolveMissedAudit is
-	// auditing, nil if none.
+	// statusAudit is the counterparty's swap that resolveMissedAudit is auditing:
+	// the coin ID, the contract and the transaction. It is nil if there is none.
 	statusAudit []byte
 
 	// confirmRedemptionNumTries is just used for logging.

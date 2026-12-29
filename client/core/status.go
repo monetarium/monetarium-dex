@@ -371,21 +371,22 @@ func (c *Core) askForTxDataLater(dc *dexConnection, trade *trackedTrade, match *
 
 // resolveMissedAudit audits the counterparty's contract from the server's
 // match_status data, in the background, unless that is under way: the server can
-// tell us of the same contract at each login and each tick, and the audit may wait
+// tell us of the same swap at each login and each tick, and the audit may wait
 // long for the contract or for our wallet.
 //
 // This function MUST be called with the trackedTrade mutex lock held.
 func resolveMissedAudit(dc *dexConnection, trade *trackedTrade, match *matchTracker, coinID, contract, txData []byte) {
-	if bytes.Equal(match.statusAudit, contract) {
+	swap := slices.Concat(coinID, contract, txData)
+	if bytes.Equal(match.statusAudit, swap) {
 		return
 	}
-	match.statusAudit = contract
+	match.statusAudit = swap
 	status, logID := match.Status, statusResolutionID(dc, trade, match)
 	go func() {
 		err := trade.auditContract(match, coinID, contract, txData)
 		trade.mtx.Lock()
 		defer trade.mtx.Unlock()
-		if bytes.Equal(match.statusAudit, contract) {
+		if bytes.Equal(match.statusAudit, swap) {
 			match.statusAudit = nil
 		}
 		if err == nil {
