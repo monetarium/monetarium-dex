@@ -2989,8 +2989,13 @@ func (c *Core) sendUnsentSwaps(t *trackedTrade, assets assetMap) (unfunded bool)
 
 	t.mtx.Lock()
 	defer t.mtx.Unlock()
-	assets.count(t.fromAssetID) // coins may be spent, locked or returned
+	locked := t.lockedAmount()
 	unfunded = c.sendUnsentSwapAndFindChange(t)
+	if still, _ := t.unsentSwap(); len(still) != len(matches) || t.lockedAmount() != locked {
+		assets.count(t.fromAssetID)
+		// Only now: a market maker goes by the locked amount of the last note.
+		t.notify(newOrderNote(TopicOrderStatusUpdate, "", "", db.Data, t.coreOrderInternal()))
+	}
 	if !unfunded {
 		t.cancelAt = time.Time{}
 	}
@@ -3090,7 +3095,6 @@ func (c *Core) sendUnsentSwap(t *trackedTrade, matches []*matchTracker, until ti
 		if err := t.storeSwapsSent(matches); err != nil {
 			c.log.Errorf("Error storing a sent swap: %v", err)
 		}
-		t.notify(newOrderNote(TopicOrderStatusUpdate, "", "", db.Data, t.coreOrderInternal()))
 		return true
 	}
 	if !expired {

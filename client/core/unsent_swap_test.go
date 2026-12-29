@@ -1150,41 +1150,67 @@ func TestUnsentSwapFoundAfterRestart(t *testing.T) {
 }
 
 // TestUnsentSwapAmounts checks that the inputs of an unsent swap, without its
-// change, are what the order has locked, and that the wallet's balance is read
-// again when they are spent or returned.
+// change, are what the order has locked, that the last order note says so too, and
+// that the wallet's balance is read again when they are spent or returned, not at
+// every tick.
 func TestUnsentSwapAmounts(t *testing.T) {
 	for _, sent := range []bool{false, true} {
 		for _, restart := range []bool{false, true} {
-			a, w, _ := newTNetAudit(t, order.Maker)
-			w.set(false, false, nil) // Swap locks the change
-			a.rig.core.tick(a.tracker)
-			if restart {
-				w.locked = make(map[string]bool)
-				a.restartOrder(t)
-			}
-			if amt := a.tracker.lockedAmount(); amt != 2*dcrBtcLotSize {
-				t.Errorf("sent %t, restart %t: %d locked while it is not sent", sent, restart, amt)
-			}
-			want := uint64(dcrBtcLotSize)
-			if sent {
-				w.set(true, true, nil)
-			} else {
-				want = 0
-				a.matchedAgo(a.tracker.lockTimeMaker + time.Minute)
-			}
-			a.nextTry()
-			assets, _ := a.rig.core.tick(a.tracker)
-			if amt := a.tracker.lockedAmount(); amt != want {
-				t.Errorf("sent %t, restart %t: %d locked, want %d", sent, restart, amt, want)
-			}
-			if _, updated := assets[a.tracker.fromAssetID]; !updated {
-				t.Errorf("sent %t, restart %t: the balance is not updated", sent, restart)
-			}
-			assets, _ = a.rig.core.tick(a.tracker)
-			if _, updated := assets[a.tracker.fromAssetID]; updated && sent {
-				t.Errorf("restart %t: the balance is updated at every tick", restart)
+			for _, sendErr := range []error{nil, errors.New("test error")} { // Swap locks the change if nil
+				t.Run(fmt.Sprintf("sent=%t,restart=%t,failed=%t", sent, restart, sendErr != nil), func(t *testing.T) {
+					a, w, _ := newTNetAudit(t, order.Maker)
+					w.set(false, false, sendErr)
+					a.rig.core.tick(a.tracker)
+					if restart {
+						w.locked = make(map[string]bool)
+						a.restartOrder(t)
+					}
+					ch := a.rig.core.NotificationFeed()
+					defer ch.ReturnFeed()
+					check := func(when string, want uint64, updates bool) {
+						t.Helper()
+						a.nextTry()
+						assets, _ := a.rig.core.tick(a.tracker)
+						if amt := a.tracker.lockedAmount(); amt != want {
+							t.Errorf("%s: %d locked, want %d", when, amt, want)
+						}
+						if _, updated := assets[a.tracker.fromAssetID]; updated != updates {
+							t.Errorf("%s: the balance is updated: %t", when, updated)
+						}
+						noted := uint64(1) // none
+						for len(ch.C) > 0 {
+							if note, is := (<-ch.C).(*OrderNote); is {
+								noted = note.Order.LockedAmt
+							}
+						}
+						if noted != want && (updates || noted != 1) {
+							t.Errorf("%s: the last note says that %d is locked, want %d", when, noted, want)
+						}
+					}
+					check("not sent", 2*dcrBtcLotSize, false)
+					if sent {
+						w.set(true, true, nil)
+						if sendErr != nil { // the change is not locked yet
+							w.fundErr = errors.New("test error")
+							check("sent, the change not found", 0, true)
+							w.fundErr = nil
+						}
+						check("sent", dcrBtcLotSize, true)
+						return
+					}
+					a.matchedAgo(a.tracker.lockTimeMaker + time.Minute)
+					check("after its bound", 0, true)
+					check("after that", 0, false)
+					a.matchedAgo(a.tracker.lockTimeMaker + unsentSwapWait + time.Minute)
+					check("given up", 0, true)
+				})
 			}
 		}
+	}
+	a, _, _ := newTNetAudit(t, order.Maker)
+	a.tracker.unsentInputs = asset.Coins{&tCoin{val: 2}, &tCoin{val: 3}}
+	if amt := a.tracker.lockedAmount(); amt != 5 {
+		t.Errorf("%d locked in two coins, want 5", amt)
 	}
 }
 
@@ -1270,8 +1296,8 @@ func TestUnsentSwapEndRefused(t *testing.T) {
 			a.matchedAgo(a.tracker.lockTimeMaker + unsentSwapWait + time.Minute)
 			w.returnErr = errors.New("test error")
 			a.tryAgain(t)
-			if a.match.Status == order.MatchConfirmed || len(w.locked) != 1 || !w.locked[w.refused] {
-				t.Fatalf("status %v, locked %v", a.match.Status, w.locked)
+			if a.match.Status == order.MatchConfirmed || len(w.locked) != 1 || !w.locked[w.refused] || a.tracker.lockedAmount() == 0 {
+				t.Fatalf("status %v, locked %v, %d", a.match.Status, w.locked, a.tracker.lockedAmount())
 			}
 			w.returnErr = nil
 			a.tryAgain(t)
