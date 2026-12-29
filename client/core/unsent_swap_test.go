@@ -959,7 +959,7 @@ func TestUnsentSwapReconfigure(t *testing.T) {
 	if len(w.locked) == 0 {
 		t.Fatal("the coins of the unsent swap are not locked")
 	}
-	if a.tracker.changeLocked {
+	if a.tracker.changeLocked || a.tracker.change != nil {
 		t.Fatal("the change is taken for locked in a wallet that does not have it")
 	}
 	for {
@@ -1195,8 +1195,7 @@ func TestUnsentSwapDropped(t *testing.T) {
 				a.tryAgain(t)
 				w.returnErr = nil
 				a.tryAgain(t)
-				a.tryAgain(t)
-				if w.locked[input] || w.locked[change] || a.tracker.changeLocked || a.tracker.hasFundingCoins() {
+				if w.locked[input] || a.tracker.change != nil || w.locked[change] || a.tracker.changeLocked || a.tracker.hasFundingCoins() {
 					t.Fatalf("locked: input %t, change %t", w.locked[input], a.tracker.changeLocked)
 				}
 				if swapped.swapErr != nil || waits.swapErr == nil {
@@ -1204,6 +1203,26 @@ func TestUnsentSwapDropped(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestUnsentSwapEndRefused checks that a match is not given up while the wallet
+// refuses to return the coins of its swap: nothing would return them later, and the
+// change of a swap that never got out would pay for the order's next one.
+func TestUnsentSwapEndRefused(t *testing.T) {
+	a, w, _ := newTNetAudit(t, order.Maker)
+	w.set(false, false, nil)
+	a.rig.core.tick(a.tracker)
+	a.matchedAgo(a.tracker.lockTimeMaker + unsentSwapWait + time.Minute)
+	w.returnErr = errors.New("test error")
+	a.tryAgain(t)
+	if a.match.Status == order.MatchConfirmed {
+		t.Fatal("given up with its coins locked")
+	}
+	w.returnErr = nil
+	a.tryAgain(t)
+	if a.match.Status != order.MatchConfirmed || len(w.locked) != 0 || a.tracker.hasFundingCoins() {
+		t.Fatalf("status %v, locked %v", a.match.Status, w.locked)
 	}
 }
 

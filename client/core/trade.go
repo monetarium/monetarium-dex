@@ -3097,7 +3097,8 @@ func (c *Core) sendUnsentSwap(t *trackedTrade, matches []*matchTracker, until ti
 		return false
 	}
 	t.dropUnsentSwap()
-	if time.Since(until) > unsentSwapWait {
+	returned := len(t.unsentInputs) == 0 && !t.changeSought // else again at the next tick
+	if returned && time.Since(until) > unsentSwapWait {
 		for _, match := range matches {
 			c.log.Errorf("The swap of match %s never got out. Giving up.", match)
 			if err := t.giveUpMatch(match); err != nil {
