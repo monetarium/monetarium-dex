@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,6 +70,9 @@ type matchTracker struct {
 	swapErr error
 	// swapErrCount counts the swap attempts. It is used in recovery.
 	swapErrCount int
+	// swapAwayErrs counts the swaps in a row that failed while our wallet was not
+	// connected, not synced or had no peers. They are not in swapErrCount.
+	swapAwayErrs int
 	// redeemErrCount counts the redeem attempts. It is used in recovery.
 	redeemErrCount int
 	// suspectSwap is a flag to indicate that there was a problem encountered
@@ -1540,7 +1544,11 @@ func (t *trackedTrade) isSwappable(ctx context.Context, match *matchTracker) (re
 		// but allow all the checks to run first for the sake of confirmation
 		// notifications and conditional self-revocation.
 		ready = ready && !t.isSelfGoverned() && t.dc.status() == comms.Connected // NOTE: swapMatchGroup rechecks dc conn anyway
-		ready = ready && wallet.connected()                                      // else it waits, as during the wallet's repair
+		if ready && !wallet.connected() {                                        // as during its repair
+			t.dc.log.Warnf("The swap for order %s, match %s waits for the %s wallet, which is not connected",
+				t.ID(), match, unbip(wallet.AssetID))
+			ready = false
+		}
 		// Read after the status: it is set before a reconnect.
 		_, checkServerRevoke := match.exceptions()
 		ready = ready && !checkServerRevoke
@@ -2294,8 +2302,12 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 		ui := t.wallets.fromWallet.Info().UnitInfo
 		if err != nil {
 			errs.addErr(err)
-			subject, details := c.formatDetails(TopicSwapSendError, ui.ConventionalString(qty), ui.Conventional.Unit, makeOrderToken(t.token()))
-			t.notify(newOrderNote(TopicSwapSendError, subject, details, db.ErrorLevel, corder))
+			// The user is told once of swaps that keep failing until the wallet is
+			// synced.
+			if slices.ContainsFunc(swaps, func(m *matchTracker) bool { return m.swapAwayErrs < 2 }) {
+				subject, details := c.formatDetails(TopicSwapSendError, ui.ConventionalString(qty), ui.Conventional.Unit, makeOrderToken(t.token()))
+				t.notify(newOrderNote(TopicSwapSendError, subject, details, db.ErrorLevel, corder))
+			}
 		} else {
 			subject, details := c.formatDetails(TopicSwapsInitiated, ui.ConventionalString(qty), ui.Conventional.Unit, makeOrderToken(t.token()))
 			t.notify(newOrderNote(TopicSwapsInitiated, subject, details, db.Poke, corder))
@@ -2660,13 +2672,24 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 		LockChange: lockChange,
 		Options:    t.options,
 	}
+	// A wallet that is made again finds the coins to pay with once it is synced.
+	// Until then no failure is the last. The server and isSwappable say when it is
+	// too late.
+	isAway := func() bool { return !fromWallet.connected() || fromWallet.checkPeersAndSyncStatus() != nil }
+	walletAway := isAway()
 	receipts, change, fees, err := fromWallet.Swap(swaps)
 	if err != nil {
+		walletAway = walletAway || isAway()
 		bTimeout, tickInterval := t.broadcastTimeout(), t.dc.ticker.Dur() // bTimeout / tickCheckInterval
 		for _, match := range matches {
 			// Mark the matches as suspect to prevent them being grouped again.
 			match.suspectSwap = true
-			match.swapErrCount++
+			if walletAway {
+				match.swapAwayErrs++
+			} else {
+				match.swapAwayErrs = 0
+				match.swapErrCount++
+			}
 			// If we can still swap before the broadcast timeout, allow retries
 			// soon.
 			auditStamp := match.MetaData.Proof.Auth.AuditStamp
@@ -2677,10 +2700,7 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 				// case, allow three retries before giving up.
 				lastActionTime = time.UnixMilli(int64(auditStamp))
 			}
-			// A wallet that is made again finds the coins to pay with once it is
-			// synced. The server and isSwappable say when it is too late.
-			walletAway := !fromWallet.connected() || fromWallet.checkPeersAndSyncStatus() != nil
-			if time.Since(lastActionTime) < bTimeout || walletAway ||
+			if walletAway || time.Since(lastActionTime) < bTimeout ||
 				(auditStamp == 0 && match.swapErrCount < tickCheckDivisions) {
 				match.delayTicks(tickInterval * 3 / 4)
 			} else {
@@ -2752,6 +2772,7 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 	swapped := make([]*db.MetaMatch, len(receipts))
 	for i, receipt := range receipts {
 		match := matches[i]
+		match.swapAwayErrs = 0
 		coin := receipt.Coin()
 		c.log.Infof("Contract coin %v (%s), value = %d, refundable at %v (receipt = %v), match = %v",
 			coin, fromWallet.Symbol, coin.Value(), receipt.Expiration(), receipt.String(), match)

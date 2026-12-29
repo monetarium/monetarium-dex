@@ -185,10 +185,22 @@ func TestStatusAuditAgain(t *testing.T) {
 	})
 }
 
+// tSwapFuncWallet calls a function before each swap.
+type tSwapFuncWallet struct {
+	*TXCWallet
+	onSwap func()
+}
+
+func (w *tSwapFuncWallet) Swap(swaps *asset.Swaps) ([]asset.Receipt, asset.Coin, uint64, error) {
+	w.onSwap()
+	return w.TXCWallet.Swap(swaps)
+}
+
 // TestSwapWaitsForWallet checks that a swap that falls due while the wallet that
 // pays it is not connected goes out once it is, though the time in which a failed
-// swap is tried again has passed, and that one that fails meanwhile, or before the
-// wallet is synced or has peers, is not the last.
+// swap is tried again has passed. A swap that fails while the wallet is not
+// connected, not synced or has no peers is not the last either, does not count
+// toward the tries there are without an audit stamp, and is told once.
 func TestSwapWaitsForWallet(t *testing.T) {
 	bothSides(t, func(t *testing.T, side order.MatchSide) {
 		status := order.NewlyMatched
@@ -198,44 +210,83 @@ func TestSwapWaitsForWallet(t *testing.T) {
 		a := newTAudit(t, side, status)
 		a.allowSwap()
 		stamp := uint64(time.Now().Add(-a.tracker.broadcastTimeout() - time.Minute).UnixMilli())
-		a.match.MetaData.Proof.Auth.MatchStamp, a.match.MetaData.Proof.Auth.AuditStamp = stamp, stamp
+		auth := &a.match.MetaData.Proof.Auth
+		auth.MatchStamp, auth.AuditStamp = stamp, stamp
 		wallet := a.tracker.wallets.fromWallet
-		wallet.connectForTest(false)
-		a.from.swapErr = errors.New("test error")
-		for range 3 {
-			a.rig.core.tick(a.tracker)
-		}
-		if a.match.swapErrCount != 0 || a.match.swapErr != nil {
-			t.Fatalf("%d swaps tried, error %v", a.match.swapErrCount, a.match.swapErr)
-		}
 		set := func(connected, synced bool, peers int32) {
 			wallet.mtx.Lock()
 			wallet.hookedUp, wallet.syncStatus, wallet.peerCount = connected, &asset.SyncStatus{Synced: synced}, peers
 			wallet.mtx.Unlock()
 		}
-		fail := func() {
-			a.tracker.mtx.Lock()
-			defer a.tracker.mtx.Unlock()
-			if err := a.rig.core.swapMatches(a.tracker, []*matchTracker{a.match}); err == nil {
-				t.Fatal("no error")
+		w := &tSwapFuncWallet{TXCWallet: a.from, onSwap: func() {}}
+		wallet.Wallet = w
+		notes := a.rig.core.NotificationFeed()
+		defer notes.ReturnFeed()
+		told := func() (n int) {
+			for len(notes.C) > 0 {
+				if (<-notes.C).Topic() == TopicSwapSendError {
+					n++
+				}
+			}
+			return n
+		}
+		check := func(name string, awayErrs, errCount int) {
+			t.Helper()
+			if a.match.swapAwayErrs != awayErrs || a.match.swapErrCount != errCount || a.match.swapErr != nil {
+				t.Fatalf("%s: %d and %d swaps failed, error %v", name, a.match.swapAwayErrs, a.match.swapErrCount, a.match.swapErr)
 			}
 		}
-		for i, away := range []func(){
-			func() { set(false, true, 1) }, // since the tick has looked
-			func() { set(true, false, 1) },
-			func() { set(true, true, 0) },
-		} {
-			away()
-			fail()
-			if a.match.swapErrCount != i+1 || a.match.swapErr != nil {
-				t.Fatalf("%d: %d swaps tried, error %v", i, a.match.swapErrCount, a.match.swapErr)
+		again := func() {
+			a.match.exceptionMtx.Lock()
+			if a.match.tickGovernor != nil {
+				a.match.tickGovernor.Stop()
+				a.match.tickGovernor = nil
 			}
+			a.match.exceptionMtx.Unlock()
+			a.rig.core.tick(a.tracker)
 		}
+
+		a.from.swapErr = errors.New("test error")
+		set(false, true, 1)
+		again()
+		again()
+		check("not connected", 0, 0)
+		if n := told(); n != 0 {
+			t.Errorf("told %d times of a swap that was not tried", n)
+		}
+		set(true, false, 1)
+		w.onSwap = func() { set(true, true, 1) } // synced by the time it has failed
+		again()
+		check("synced meanwhile", 1, 0)
+		w.onSwap = func() { set(false, true, 1) }
+		again()
+		check("disconnected meanwhile", 2, 0)
+		w.onSwap = func() {}
+		set(true, true, 0)
+		again()
+		check("no peers", 3, 0)
+		auth.AuditStamp = 0
+		set(true, false, 1)
+		for range tickCheckDivisions {
+			again()
+		}
+		check("not synced", 3+tickCheckDivisions, 0)
+		if n := told(); n != 1 {
+			t.Errorf("told %d times, want once", n)
+		}
+
 		set(true, true, 1)
+		if side == order.Taker { // the maker's time is counted from the match
+			again()
+			check("another error", 0, 1)
+			if n := told(); n != 1 {
+				t.Errorf("told %d times of another error, want once", n)
+			}
+		}
 		a.from.swapErr = nil
-		a.match.delayTicks(0) // as the recovery ends the delay
-		if !a.tickUntil(t, func() bool { return a.match.Status == status+1 }) || a.from.swapCounter == 0 {
-			t.Errorf("%d swaps, error %v, %s", a.from.swapCounter, a.match.swapErr, a.state())
+		again()
+		if a.match.Status != status+1 || a.match.swapAwayErrs != 0 {
+			t.Errorf("%d and %d swaps failed, error %v, %s", a.match.swapAwayErrs, a.match.swapErrCount, a.match.swapErr, a.state())
 		}
 	})
 }
