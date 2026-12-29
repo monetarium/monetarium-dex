@@ -45,7 +45,7 @@ func (w *tLockWallet) SendRawTransaction(ctx context.Context, tx *wire.MsgTx, hi
 // SendTransaction sends the same transaction again, and that the inputs are
 // locked until the wallet has it.
 func TestBeforeSend(t *testing.T) {
-	wallet, node, shutdown := tNewWallet()
+	wallet, node, shutdown := tNewWalletMonitorBlocks(false)
 	defer shutdown()
 	lw := &tLockWallet{wallet.wallet, make(map[wire.OutPoint]bool)}
 	wallet.wallet = lw
