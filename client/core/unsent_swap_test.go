@@ -1294,6 +1294,15 @@ func TestCancelUnfundedNoAnswer(t *testing.T) {
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+	answer := func() {
+		t.Helper()
+		select {
+		case f := <-asked:
+			f()
+		case <-time.After(10 * time.Second):
+			t.Fatal("not asked")
+		}
+	}
 	a.rig.core.tick(a.tracker)
 	waitInit(t, inits, w.txs[0].contracts[0])
 	other := a.addOurMatch(t, order.Maker, boltDB)
@@ -1318,11 +1327,21 @@ func TestCancelUnfundedNoAnswer(t *testing.T) {
 	atomic.StoreUint32(&a.rig.dc.connectionStatus, uint32(comms.Connected))
 
 	w.contractExpired = true
-	a.tryAgain(t)
+	ticked := make(chan struct{})
+	go func() {
+		a.tryAgain(t)
+		close(ticked)
+	}()
+	select {
+	case <-ticked:
+	case <-time.After(10 * time.Second):
+		answer() // which the tick waits for
+		t.Fatal("no refund before the server's answer")
+	}
 	if len(w.refunds) != 1 || !bytes.Equal(w.refunds[0], w.txs[0].contracts[0]) {
 		t.Errorf("%d refunds", len(w.refunds))
 	}
-	(<-asked)()
+	answer()
 	a.rig.core.wg.Wait()
 	a.tryAgain(t)
 	noQuestion("again at the next tick")
@@ -1331,6 +1350,6 @@ func TestCancelUnfundedNoAnswer(t *testing.T) {
 	}
 	a.tracker.cancelAt = time.Now()
 	a.tryAgain(t)
-	(<-asked)()
+	answer()
 	a.rig.core.wg.Wait()
 }
