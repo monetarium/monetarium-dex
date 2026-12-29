@@ -3158,8 +3158,10 @@ func (t *trackedTrade) dropUnsentSwap() {
 		return
 	}
 	if t.changeLocked { // though the wallet has no such coin
-		t.returnCoins()
-		t.changeLocked, t.change = false, nil
+		if t.returnCoins(); t.changeLocked {
+			return // again at the next tick
+		}
+		t.change = nil
 	}
 	t.coins, t.changeSought = make(map[string]asset.Coin), false
 	for _, match := range t.matches {
