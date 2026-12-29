@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -545,8 +544,11 @@ func TestResumeAfterAudit(t *testing.T) {
 			w.left.Store(0)
 			waitForAudits(t, running)
 		}
-		if a.match.swapErr != nil && strings.Contains(a.match.swapErr.Error(), "audit") {
-			t.Errorf("the match is blocked: %v", a.match.swapErr)
+		a.tracker.mtx.RLock()
+		swapErr := a.match.swapErr
+		a.tracker.mtx.RUnlock()
+		if swapErr != nil {
+			t.Errorf("the match is blocked: %v", swapErr)
 		}
 		if !a.tickUntil(t, a.acted) {
 			t.Errorf("the swap does not go on: %s", a.state())
