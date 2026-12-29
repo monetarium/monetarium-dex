@@ -70,9 +70,9 @@ func TestAuditWaitsForWallet(t *testing.T) {
 						notes := a.rig.core.NotificationFeed()
 						defer notes.ReturnFeed()
 						running, state := auditsRunning(), a.state()
-						w.onAudit = func(coinID, txData dex.Bytes, rebroadcast bool) {
-							if !bytes.Equal(coinID, a.coinID) || !bytes.Equal(txData, tAuditTxData) || !rebroadcast {
-								t.Errorf("asked for coin %x with tx data %x, rebroadcast %t", coinID, txData, rebroadcast)
+						w.onAudit = func(coinID, contract, txData dex.Bytes, rebroadcast bool) {
+							if !bytes.Equal(coinID, a.coinID) || !bytes.Equal(contract, a.contract) || !bytes.Equal(txData, tAuditTxData) || !rebroadcast {
+								t.Errorf("asked for coin %x, contract %x, tx data %x, rebroadcast %t", coinID, contract, txData, rebroadcast)
 							}
 						}
 
@@ -170,11 +170,12 @@ func TestStatusAuditAgain(t *testing.T) {
 		a.tracker.wallets.toWallet.connectForTest(false)
 		a.startAudit(t, true)
 		coinID, contract, txData := a.coinID, a.contract, tAuditTxData
+		// Each differs from the one before in one field.
 		a.contract = append(dex.Bytes{1}, contract...)
 		a.startAudit(t, true)
-		a.coinID, a.contract = append(dex.Bytes{1}, coinID...), contract
+		a.coinID = append(dex.Bytes{1}, coinID...)
 		a.startAudit(t, true)
-		a.coinID, tAuditTxData = coinID, append(dex.Bytes{1}, txData...)
+		tAuditTxData = append(dex.Bytes{1}, txData...)
 		a.startAudit(t, true)
 		tAuditTxData = txData
 		a.stillAuditing(t, 4, running, a.state())
@@ -290,6 +291,27 @@ func TestSwapWaitsForWallet(t *testing.T) {
 		again()
 		if a.match.Status != status+1 || a.match.swapAwayErrs != 0 {
 			t.Errorf("%d and %d swaps failed, error %v, %s", a.match.swapAwayErrs, a.match.swapErrCount, a.match.swapErr, a.state())
+		}
+	})
+}
+
+// TestFailedSwapIsLast checks that a swap that fails with a wallet that is ready,
+// after the time in which it is tried again, is the last.
+func TestFailedSwapIsLast(t *testing.T) {
+	bothSides(t, func(t *testing.T, side order.MatchSide) {
+		status := order.NewlyMatched
+		if side == order.Taker {
+			status = order.MakerSwapCast
+		}
+		a := newTAudit(t, side, status)
+		a.allowSwap()
+		stamp := uint64(time.Now().Add(-a.tracker.broadcastTimeout() - time.Minute).UnixMilli())
+		auth := &a.match.MetaData.Proof.Auth
+		auth.MatchStamp, auth.AuditStamp = stamp, stamp
+		a.from.swapErr = errors.New("test error")
+		a.rig.core.tick(a.tracker)
+		if a.match.swapErr == nil || a.match.swapErrCount != 1 || a.match.swapAwayErrs != 0 {
+			t.Errorf("%d and %d swaps failed, error %v", a.match.swapAwayErrs, a.match.swapErrCount, a.match.swapErr)
 		}
 	})
 }
@@ -424,7 +446,7 @@ func TestNoWalletIsNoAuditError(t *testing.T) {
 		const failures = 20 // of the 24 there are
 		a, w := newTFirstAudit(t, side, errors.New("test error"), failures)
 		status, wallet := a.match.Status, a.tracker.wallets.toWallet
-		w.onAudit = func(dex.Bytes, dex.Bytes, bool) {
+		w.onAudit = func(_, _, _ dex.Bytes, _ bool) {
 			if w.left.Load() == failures/2 {
 				wallet.connectForTest(false)
 			}
@@ -476,7 +498,7 @@ func TestResumedAuditWaitsForWallet(t *testing.T) {
 			if tt.warnings != 0 {
 				tries = 25 // one before the search, and 24 of it: the next one warns
 			}
-			w.onAudit = func(dex.Bytes, dex.Bytes, bool) {
+			w.onAudit = func(_, _, _ dex.Bytes, _ bool) {
 				if w.left.Load() == 1<<30-tries+1 {
 					wallet.connectForTest(false)
 				}

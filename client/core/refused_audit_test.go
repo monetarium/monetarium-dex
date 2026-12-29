@@ -124,7 +124,13 @@ func TestRefusedAudit(t *testing.T) {
 					notes := a.rig.core.NotificationFeed()
 					defer notes.ReturnFeed()
 
+					stored := make(chan order.MatchStatus, 10)
+					a.rig.db.updateMatchChan = stored
 					a.audit(t, byStatus)
+					if byStatus && len(stored) == 0 {
+						t.Error("the revocation is not stored")
+					}
+					a.rig.db.updateMatchChan = nil
 					if tt.spoil == nil && w.left.Load() != 1 {
 						t.Errorf("%d tries, want 1", 2-w.left.Load())
 					}
