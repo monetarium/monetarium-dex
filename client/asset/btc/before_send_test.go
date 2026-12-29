@@ -107,7 +107,11 @@ func checkBeforeSend(t *testing.T, wallet *baseWallet, node *testData, segwit bo
 	}
 	node.getTransactionErr = nil
 	node.getTransactionMap = map[string]*GetTransactionResult{txHash.String(): {TxID: txHash.String(), Bytes: rawTx}}
+	node.unlockedCoins = 0
 	coinID, err := wallet.SendTransaction(rawTx)
+	if node.unlockedCoins != len(pts) {
+		t.Errorf("the node has unlocked %d inputs", node.unlockedCoins)
+	}
 	if err != nil || !bytes.Equal(coinID, ToCoinID(txHash, 0)) || locked() != 0 {
 		t.Fatalf("a transaction that the wallet has: coin %x, error %v, %d inputs locked", coinID, err, locked())
 	}

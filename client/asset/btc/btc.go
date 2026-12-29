@@ -4613,6 +4613,13 @@ func (btc *baseWallet) SendTransaction(rawTx []byte) ([]byte, error) {
 			return nil, err
 		}
 		btc.log.Infof("%s, which the wallet has, was not sent again: %v", txHash, err)
+		ops := make([]*Output, 0, len(msgTx.TxIn))
+		for _, txIn := range msgTx.TxIn {
+			ops = append(ops, NewOutput(&txIn.PreviousOutPoint.Hash, txIn.PreviousOutPoint.Index, 0))
+		}
+		if err := btc.node.LockUnspent(true, ops); err != nil { // as a send does
+			btc.log.Debugf("The inputs of %s were not unlocked: %v", txHash, err)
+		}
 	}
 
 	pts := make([]OutPoint, 0, len(msgTx.TxIn))

@@ -129,6 +129,7 @@ type testData struct {
 	mempoolTxs        map[chainhash.Hash]*wire.MsgTx
 	rawVerboseErr     error
 	lockedCoins       []*RPCOutpoint
+	unlockedCoins     int
 	estFeeErr         error
 	listLockUnspent   []*RPCOutpoint
 	getBalances       *GetBalancesResult
@@ -427,6 +428,8 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 			} else {
 				c.lockedCoins = coins
 			}
+		} else {
+			c.unlockedCoins += len(coins)
 		}
 		return json.Marshal(true)
 	case methodListLockUnspent:
