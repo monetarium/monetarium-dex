@@ -11,10 +11,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"decred.org/dcrdex/client/asset"
+	"decred.org/dcrdex/client/comms"
 	"decred.org/dcrdex/client/db"
 	"decred.org/dcrdex/dex"
 	"decred.org/dcrdex/dex/encode"
@@ -533,21 +535,28 @@ func TestUnsentSwapKept(t *testing.T) {
 	a.matchedAgo(a.tracker.lockTimeTaker + unsentSwapWait + time.Minute)
 	w.lookUpErr = errors.New("no answer")
 	a.tryAgain(t)
-	if a.match.Status == order.MatchConfirmed || w.returned > 0 || a.tracker.hasFundingCoins() {
-		t.Fatal("ended by a wallet that does not answer, or still funded")
+	if a.match.Status == order.MatchConfirmed || w.returned > 0 || !a.tracker.changeSought {
+		t.Fatal("ended by a wallet that does not answer")
 	}
-	w.lookUpErr, w.returnErr = nil, errors.New("test error")
+	w.lookUpErr = nil
 	a.tracker.wallets.fromWallet.syncStatus = &asset.SyncStatus{}
 	a.tryAgain(t)
-	if a.match.Status == order.MatchConfirmed {
+	if a.match.Status == order.MatchConfirmed || w.returned > 0 || !a.tracker.changeSought {
 		t.Fatal("ended by a wallet that is not synced")
+	}
+	a.tracker.wallets.fromWallet.syncStatus = &asset.SyncStatus{Synced: true}
+	a.matchedAgo(a.tracker.lockTimeTaker + time.Minute)
+	w.returnErr = errors.New("test error")
+	a.tryAgain(t)
+	if a.tracker.hasFundingCoins() {
+		t.Fatal("still funded")
 	}
 	w.returnErr = nil
 	a.tryAgain(t)
 	if w.returned != 1 {
 		t.Fatal("the inputs are not returned after a failure")
 	}
-	a.tracker.wallets.fromWallet.syncStatus = &asset.SyncStatus{Synced: true}
+	a.matchedAgo(a.tracker.lockTimeTaker + unsentSwapWait + time.Minute)
 	a.tryAgain(t)
 	if a.match.Status != order.MatchConfirmed {
 		t.Fatal("not ended")
@@ -766,6 +775,15 @@ func TestUnsentSwapStandingOrder(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, true},
+		{"one of two revoked", func(t *testing.T, a *tAudit, _ *tNetWallet) {
+			other := newTAudit(t, order.Maker, order.MakerSwapCast).match
+			other.prefix, other.trade, other.OrderID = a.match.prefix, a.match.trade, a.match.OrderID
+			other.MetaData.Proof = a.match.MetaData.Proof
+			a.tracker.matches[other.MatchID] = other
+			if err := a.tracker.revokeMatch(a.match.MatchID, true); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
 		{"revoked and sent", func(t *testing.T, a *tAudit, w *tNetWallet) {
 			if err := a.tracker.revokeMatch(a.match.MatchID, true); err != nil {
 				t.Fatal(err)
@@ -795,6 +813,18 @@ func TestUnsentSwapStandingOrder(t *testing.T) {
 			a.rig.core.tick(a.tracker)
 			tt.set(t, a, w)
 			a.tryAgain(t)
+			a.rig.core.wg.Wait()
+			if a.tracker.cancel != nil {
+				t.Error("canceled at once")
+			}
+			if waits := !a.tracker.cancelAt.IsZero(); waits != tt.canceled {
+				t.Errorf("to be canceled: %t", waits)
+			}
+			if tt.canceled {
+				a.tracker.cancelAt = time.Now()
+			}
+			a.tryAgain(t)
+			a.rig.core.wg.Wait()
 			if canceled := a.tracker.cancel != nil; canceled != tt.canceled {
 				t.Errorf("canceled: %t", canceled)
 			}
@@ -810,7 +840,11 @@ func TestUnsentSwapReconfigure(t *testing.T) {
 	a.rig.core.tick(a.tracker)
 	ch := a.rig.core.NotificationFeed()
 	defer ch.ReturnFeed()
+	w.locked = make(map[string]bool) // as another wallet
 	a.rig.core.reReserveFunding(a.tracker.wallets.fromWallet)
+	if len(w.locked) == 0 {
+		t.Fatal("the coins of the unsent swap are not locked")
+	}
 	for {
 		select {
 		case note := <-ch.C:
@@ -825,4 +859,99 @@ func TestUnsentSwapReconfigure(t *testing.T) {
 	if !a.tracker.changeSought {
 		t.Fatal("the change is not looked for")
 	}
+}
+
+// TestUnsentSwapInputMissing checks that the inputs of an unsent swap which the
+// wallet has are locked and returned when it lacks another.
+func TestUnsentSwapInputMissing(t *testing.T) {
+	a, w, _ := newTNetAudit(t, order.Maker)
+	w.set(false, false, errors.New("test error"))
+	a.rig.core.tick(a.tracker)
+	if amt := a.tracker.unspentContractAmounts(); amt != 0 {
+		t.Errorf("%d counted as in a contract beside its locked coins", amt)
+	}
+	unsent := a.match.MetaData.Proof.UnsentSwap
+	has, lacks := unsent.Inputs[0], order.CoinID(w.txs[0].change.id) // not stored
+	unsent.Inputs = []order.CoinID{has, lacks}
+	w.locked = make(map[string]bool)
+	a.tryAgain(t)
+	if len(w.locked) != 1 || !w.locked[dex.Bytes(has).String()] {
+		t.Fatalf("locked: %v", w.locked)
+	}
+	a.tracker.dropUnsentSwap()
+	if len(w.locked) != 0 {
+		t.Fatalf("still locked: %v", w.locked)
+	}
+}
+
+// TestUnsentSwapChangeLocked checks that nothing else can take the change of a swap
+// whose send has failed though the wallet has it, before the next tick.
+func TestUnsentSwapChangeLocked(t *testing.T) {
+	a, w, _ := newTNetAudit(t, order.Maker)
+	w.set(true, true, errors.New("test error"))
+	a.rig.core.tick(a.tracker)
+	if !w.locked[w.txs[0].change.ID().String()] {
+		t.Fatal("the change is free")
+	}
+}
+
+// TestCancelUnfundedNoAnswer checks that a server which does not answer the cancel
+// of an order does not hold up the refund of another match, that it is not asked
+// at each tick, and not while it is not connected.
+func TestCancelUnfundedNoAnswer(t *testing.T) {
+	a, w, boltDB := newTNetAudit(t, order.Maker)
+	a.tracker.Order.(*order.LimitOrder).Force = order.StandingTiF
+	inits := a.inits()
+	asked := make(chan func(), 10)
+	for range cap(asked) {
+		a.rig.ws.queueResponse(msgjson.CancelRoute, func(msg *msgjson.Message, f msgFunc) error {
+			asked <- func() {
+				resp, _ := msgjson.NewResponse(msg.ID, nil, msgjson.NewError(msgjson.RPCInternalError, "test error"))
+				f(resp)
+			}
+			return nil
+		})
+	}
+	noQuestion := func(when string) {
+		t.Helper()
+		select {
+		case answer := <-asked:
+			answer()
+			t.Fatalf("asked %s", when)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	a.rig.core.tick(a.tracker)
+	waitInit(t, inits, w.txs[0].contracts[0])
+	other := a.addOurMatch(t, order.Maker, boltDB)
+	w.set(false, false, errors.New("test error"))
+	a.tryAgain(t)
+	if w.swapCounter != 2 {
+		t.Fatalf("%d swaps", w.swapCounter)
+	}
+	if err := a.tracker.revokeMatch(other.MatchID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	a.tryAgain(t)
+	noQuestion("at once")
+	a.tracker.cancelAt = time.Now()
+	atomic.StoreUint32(&a.rig.dc.connectionStatus, uint32(comms.Disconnected))
+	a.tryAgain(t)
+	noQuestion("a server that is not connected")
+	atomic.StoreUint32(&a.rig.dc.connectionStatus, uint32(comms.Connected))
+
+	w.contractExpired = true
+	a.tryAgain(t)
+	if len(w.refunds) != 1 || !bytes.Equal(w.refunds[0], w.txs[0].contracts[0]) {
+		t.Errorf("%d refunds", len(w.refunds))
+	}
+	(<-asked)()
+	a.rig.core.wg.Wait()
+	a.tryAgain(t)
+	noQuestion("again at the next tick")
+	a.tracker.cancelAt = time.Now()
+	a.tryAgain(t)
+	(<-asked)()
+	a.rig.core.wg.Wait()
 }
