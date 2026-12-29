@@ -7974,7 +7974,10 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 		// coin(s). If they are not found, block new matches and swap attempts.
 		needsCoins := len(matchesNeedingCoins) > 0
 		isActive := tracker.metaData.Status == order.OrderStatusBooked || tracker.metaData.Status == order.OrderStatusEpoch
-		if isActive || needsCoins {
+		unsent, until := tracker.unsentSwap()
+		if len(unsent) > 0 && time.Now().Before(until) {
+			tracker.changeSought = true // it is not there before the swap is sent
+		} else if isActive || needsCoins {
 			coinIDs := trade.Coins
 			if len(tracker.metaData.ChangeCoin) != 0 {
 				coinIDs = []order.CoinID{tracker.metaData.ChangeCoin}
@@ -8226,7 +8229,10 @@ func (c *Core) reReserveFunding(w *xcWallet) {
 			// nil coins = no locking required, empty coins = something went
 			// wrong, non-empty means locking required.
 			var coins asset.Coins
-			if fromID == w.AssetID && (isActive || needsCoins) {
+			tracker.mtx.RLock()
+			changeSought := tracker.changeSought // sendUnsentSwaps gets the coins
+			tracker.mtx.RUnlock()
+			if fromID == w.AssetID && !changeSought && (isActive || needsCoins) {
 				coins = []asset.Coin{} // should already be
 				coinIDs := trade.Coins
 				if len(tracker.metaData.ChangeCoin) != 0 {

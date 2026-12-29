@@ -390,6 +390,12 @@ func (w *xcWallet) checkPeersAndSyncStatus() error {
 	return nil
 }
 
+func (w *xcWallet) hasPeers() bool {
+	w.mtx.RLock()
+	defer w.mtx.RUnlock()
+	return w.peerCount > 0
+}
+
 // Connect calls the dex.Connector's Connect method, sets the xcWallet.hookedUp
 // flag to true, and validates the deposit address. Use Disconnect to cleanly
 // shutdown the wallet.
