@@ -3488,7 +3488,7 @@ func (c *Core) RecoverWallet(assetID uint32, appPW []byte, force bool) error {
 
 	// Ensure we are not trying to connect to a disabled wallet.
 	if newWallet.isDisabled() {
-		c.updateWallet(assetID, newWallet)
+		c.updateAssetWalletRefs(newWallet) // for when it is enabled
 	} else {
 		// The trades still have the old wallet. To resume them now would open
 		// the new files with it.
@@ -7890,7 +7890,9 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 			}
 			c.log.Tracef("Trade %v match %v needs coins = %v, needs audit info = %v",
 				tracker.ID(), match.MatchID, len(matchesNeedingCoins) > 0, needsAuditInfo)
-			if needsAuditInfo {
+			// counterSwap is set if an audit that waited for the wallet has passed
+			// before the trade was resumed.
+			if needsAuditInfo && match.counterSwap == nil {
 				// Check for unresolvable states.
 				if len(counterSwap) == 0 {
 					match.swapErr = fmt.Errorf("missing counter-swap, order %s, match %s", tracker.ID(), match)

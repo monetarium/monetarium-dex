@@ -474,3 +474,21 @@ func TestBalanceNotConnected(t *testing.T) {
 		t.Fatalf("wrong error: %v", err)
 	}
 }
+
+// TestRecoverDisabledWallet checks that the trades get the new wallet though it is
+// disabled, so that they go on once it is enabled.
+func TestRecoverDisabledWallet(t *testing.T) {
+	const assetID uint32 = 54329
+	rig, _, old, _, _, trade := tRecoverRig(t, assetID)
+	old.disabled, rig.db.wallet.Disabled = true, true
+	if err := rig.core.RecoverWallet(assetID, tPW, true); err != nil {
+		t.Fatal(err)
+	}
+	w, _ := rig.core.wallet(assetID)
+	if w == old || !w.isDisabled() || w.connected() {
+		t.Fatal("no new disabled wallet in place")
+	}
+	if trade.toWallet() != w || trade.wallets.baseWallet != w {
+		t.Error("the trade still has the old wallet")
+	}
+}
