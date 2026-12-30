@@ -2351,7 +2351,7 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 		if err != nil {
 			errs.addErr(err)
 			// The user is told once of swaps that keep failing until the wallet is
-			// synced.
+			// synced, or until a block has the late swap that their coins hang on.
 			if slices.ContainsFunc(swaps, func(m *matchTracker) bool { return m.swapAwayErrs < 2 }) {
 				subject, details := c.formatDetails(TopicSwapSendError, ui.ConventionalString(qty), ui.Conventional.Unit, makeOrderToken(t.token()))
 				t.notify(newOrderNote(TopicSwapSendError, subject, details, db.ErrorLevel, corder))

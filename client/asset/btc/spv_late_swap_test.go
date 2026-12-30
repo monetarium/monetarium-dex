@@ -147,7 +147,8 @@ func TestLateSwapChange(t *testing.T) {
 	}
 	swaps := slices.Clone(hang)
 	hash := swaps[1].TxHash()
-	child := tKeptTx(wire.NewOutPoint(&hash, 1), nil, 1e7, []byte{0x51})
+	child := r.spend(2, 1e7) // a mined coin first
+	child.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&hash, 1), nil, nil))
 	child.AddTxOut(wire.NewTxOut(3e7, payTo(t, r.addr)))
 	if err := r.w.PublishTransaction(child, ""); err != nil {
 		t.Fatal(err)
@@ -165,15 +166,15 @@ func TestLateSwapChange(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		coins, want := tCoins-2, uint64(tCoins-2)*1e8
+		coins, want := tCoins-3, uint64(tCoins-3)*1e8
 		if !late {
 			coins, want = coins+2, want+7e7
 		}
-		if len(utxos) != coins || sum != want || len(known) != tCoins {
+		if len(utxos) != coins || sum != want || len(known) != tCoins-1 {
 			t.Errorf("%s: %d coins of %d to choose from, want %d of %d, %d known", when, len(utxos), sum, coins, want, len(known))
 		}
 		bal, err := w.Balances()
-		if err != nil || toSatoshi(bal.Mine.Trusted) != want || toSatoshi(bal.Mine.Trusted+bal.Mine.Untrusted) != uint64(tCoins-2)*1e8+7e7 {
+		if err != nil || toSatoshi(bal.Mine.Trusted) != want || toSatoshi(bal.Mine.Trusted+bal.Mine.Untrusted) != uint64(tCoins-3)*1e8+7e7 {
 			t.Errorf("%s: balance %+v, want %d, error %v", when, bal.Mine, want, err)
 		}
 		btc := &baseWallet{node: w}
@@ -187,7 +188,7 @@ func TestLateSwapChange(t *testing.T) {
 				t.Errorf("%s: coin %d: error %v", when, i, err)
 			}
 		}
-		if err := btc.checkLateSwap(NewOutPoint(&hash, 9), NewOutPoint(&chainhash.Hash{7}, 0)); (err != nil) != late {
+		if err := btc.checkLateSwap(NewOutPoint(&chainhash.Hash{7}, 0), NewOutPoint(&hash, 9)); (err != nil) != late {
 			t.Errorf("%s: two coins, one unknown: error %v", when, err)
 		}
 	}
