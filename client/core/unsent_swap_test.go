@@ -1361,7 +1361,7 @@ func TestUnsentSwapYounger(t *testing.T) {
 	}
 
 	younger.MetaData.Proof.UnsentSwap = &db.UnsentSwap{Tx: encode.RandomBytes(100)}
-	a.match.Status = order.MakerSwapCast
+	a.match.Status, younger.Status = order.MakerSwapCast, order.MakerSwapCast
 	if matches, _ := a.tracker.unsentSwap(); len(matches) != 1 {
 		t.Fatalf("%d matches of one of two transactions", len(matches))
 	}
