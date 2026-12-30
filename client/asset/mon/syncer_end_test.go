@@ -182,11 +182,13 @@ func TestGetBlockNextSyncer(t *testing.T) {
 
 	other := chainhash.Hash{1}
 	w.spv = syncer
+	networkTryLimit = 5 * time.Second
 	ctx, cancel := context.WithTimeout(tCtx, 30*time.Millisecond)
 	defer cancel()
-	calls := syncer.calls
-	if _, err := w.GetBlock(ctx, &other); !errors.Is(err, context.DeadlineExceeded) || syncer.calls != calls+1 {
-		t.Fatalf("the caller's time is up: %d calls, error %v", syncer.calls-calls, err)
+	calls, start := syncer.calls, time.Now()
+	_, err := w.GetBlock(ctx, &other)
+	if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || syncer.calls != calls+1 || took > 4*time.Second {
+		t.Fatalf("the caller's time is up: %d calls in %v, error %v", syncer.calls-calls, took, err)
 	}
 	dcrw.spvBlocksErr = errors.New("test error")
 	w.spv = dcrw
@@ -227,14 +229,16 @@ func TestSpentCheckLimit(t *testing.T) {
 		return err
 	}
 	for _, tt := range []struct {
-		name string
-		rpc  bool
-		call func(*ExchangeWallet) error
+		name     string
+		rpc, spv bool
+		call     func(*ExchangeWallet) error
 	}{
-		{"refund", false, refund},
-		{"lost redeem", false, spender},
-		{"refund, RPC wallet", true, refund},
-		{"lost redeem, RPC wallet", true, spender},
+		{"refund", false, true, refund},
+		{"lost redeem", false, true, spender},
+		{"refund, RPC wallet", true, true, refund},
+		{"lost redeem, RPC wallet", true, true, spender},
+		{"refund, RPC wallet on a full node", true, false, refund},
+		{"lost redeem, RPC wallet on a full node", true, false, spender},
 	} {
 		t.Run(tt.name+", wallet closed", func(t *testing.T) {
 			w, node, shutdown := tNewWalletMonitorBlocks(false)
@@ -242,10 +246,10 @@ func TestSpentCheckLimit(t *testing.T) {
 			hash, _ := node.blockchain.addRawTx(1, contractTx)
 			w.currentTip.Store(&block{height: 1, hash: hash})
 			node.walletTxFn = func() (*walletjson.GetTransactionResult, error) {
-				return &walletjson.GetTransactionResult{Hex: txHex}, nil
+				return &walletjson.GetTransactionResult{Hex: txHex, Confirmations: 1}, nil
 			}
 			rpcw := w.wallet.(*rpcWallet)
-			rpcw.spvMode = true
+			rpcw.spvMode = tt.spv
 			ended := false
 			rpcw.rpcClient = &tHookedNode{tRPCClient: node, onBlock: func(ctx context.Context) error {
 				shutdown()
@@ -271,11 +275,11 @@ func TestSpentCheckLimit(t *testing.T) {
 			hash, _ := node.blockchain.addRawTx(2, spendTx)
 			wallet.currentTip.Store(&block{height: 2, hash: hash})
 			node.walletTxFn = func() (*walletjson.GetTransactionResult, error) {
-				return &walletjson.GetTransactionResult{Hex: txHex}, nil
+				return &walletjson.GetTransactionResult{Hex: txHex, Confirmations: 1}, nil
 			}
 			fetches := 0 // the contract's block, its spender's
 			rpcw := wallet.wallet.(*rpcWallet)
-			rpcw.spvMode = true
+			rpcw.spvMode = tt.spv
 			rpcw.rpcClient = &tHookedNode{tRPCClient: node, onBlock: func(ctx context.Context) error {
 				end, limited := ctx.Deadline()
 				if limited == tt.rpc || limited && (time.Until(end) > time.Minute || time.Until(end) < 30*time.Second) {
@@ -295,13 +299,16 @@ func TestSpentCheckLimit(t *testing.T) {
 }
 
 // TestSpentCheckSlowBlock checks that a refund goes out, and a lost redeem's spender
-// is found, though the scan for the contract has used up the limit and the blocks
-// then take longer than core's short checks give one, as after a long time off.
+// is found, though the scan for the contract has used up the limit, or a part of it,
+// and the blocks then take longer than what is left, as after a long time off.
 func TestSpentCheckSlowBlock(t *testing.T) {
 	spent, conf := spentCheckTimeout, confCheckTimeout
 	t.Cleanup(func() { spentCheckTimeout, confCheckTimeout = spent, conf })
+	if conf < 2*time.Second || conf > 10*time.Second { // core's checks wait for it
+		t.Fatalf("a short check has %v", conf)
+	}
 	spentCheckTimeout, confCheckTimeout = time.Second, 100*time.Millisecond
-	const slow = 300 * time.Millisecond
+	const slow = 600 * time.Millisecond
 	lockTime := time.Now().Add(-time.Hour)
 	secret := randBytes(32)
 	secretHash := sha256.Sum256(secret)
@@ -320,17 +327,20 @@ func TestSpentCheckSlowBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	redeem := makeRawTx([]*wire.TxIn{makeRPCVin(&txHash, 0, randBytes(100))}, []dex.Bytes{tP2PKHScript})
+	refund := func(t *testing.T, w *ExchangeWallet, node *tRPCClient) {
+		if _, err := w.Refund(toCoinID(&txHash, 0), contract, 10); err != nil || node.sentRawTx == nil || node.sentRawTx.TxIn[0].PreviousOutPoint.Hash != txHash {
+			t.Errorf("no refund: %v", err)
+		}
+	}
 	for _, tt := range []struct {
 		name   string
+		scan   time.Duration
 		blocks int // with the contract or its spend
 		call   func(*testing.T, *ExchangeWallet, *tRPCClient)
 	}{
-		{"refund", 1, func(t *testing.T, w *ExchangeWallet, node *tRPCClient) {
-			if _, err := w.Refund(toCoinID(&txHash, 0), contract, 10); err != nil || node.sentRawTx == nil || node.sentRawTx.TxIn[0].PreviousOutPoint.Hash != txHash {
-				t.Errorf("no refund: %v", err)
-			}
-		}},
-		{"lost redeem", 2, func(t *testing.T, w *ExchangeWallet, node *tRPCClient) {
+		{"refund", spentCheckTimeout, 1, refund},
+		{"refund, half of the limit left", spentCheckTimeout / 2, 1, refund},
+		{"lost redeem", spentCheckTimeout, 2, func(t *testing.T, w *ExchangeWallet, node *tRPCClient) {
 			hash, _ := node.blockchain.addRawTx(3, redeem)
 			w.currentTip.Store(&block{height: 3, hash: hash})
 			_, spender, _, err := w.contractSpender(&asset.AuditInfo{Coin: newOutput(&txHash, 0, 1e8, wire.TxTreeRegular), Contract: contract, Expiration: lockTime})
@@ -360,7 +370,7 @@ func TestSpentCheckSlowBlock(t *testing.T) {
 			rpcw.rpcClient = &tHookedNode{tRPCClient: node, onHeader: func(ctx context.Context) error {
 				if _, limited := ctx.Deadline(); limited && !scanned { // the built-in wallet's reads ignore the limit
 					scanned = true
-					<-ctx.Done()
+					time.Sleep(tt.scan)
 				}
 				return nil
 			}, onBlock: func(ctx context.Context) error {
