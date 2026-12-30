@@ -693,6 +693,29 @@ func (d *tFailingDB) UpdateOrderAndMatches(oid order.OrderID, md *db.OrderMetaDa
 	return d.DB.UpdateOrderAndMatches(oid, md, matches)
 }
 
+// tRefusingDB does not store matches alone either.
+type tRefusingDB struct{ *tFailingDB }
+
+func (d tRefusingDB) UpdateMatch(*db.MetaMatch) error { return d.err }
+
+// TestSentSwapNotStored checks that the user is told of a swap that is on no record,
+// if the wallet does not hand it over before it sends it.
+func TestSentSwapNotStored(t *testing.T) {
+	bothSides(t, func(t *testing.T, side order.MatchSide) {
+		a := newTAudit(t, side, order.NewlyMatched)
+		if side == order.Taker {
+			a = newTAudit(t, side, order.MakerSwapCast)
+		}
+		a.match.MetaData.Proof.Auth.InitSig = nil
+		a.from.swapReceipts = []asset.Receipt{&tReceipt{coin: &tCoin{id: encode.RandomBytes(36)}, contract: encode.RandomBytes(75)}}
+		a.tracker.db = tRefusingDB{&tFailingDB{a.store(t), errors.New("test error")}}
+		_, err := a.rig.core.tick(a.tracker)
+		if a.from.swapCounter != 1 || err == nil || !strings.Contains(err.Error(), "storing swap details") {
+			t.Fatalf("%d swaps, error %v", a.from.swapCounter, err)
+		}
+	})
+}
+
 // TestSwapNotStored checks that a swap that cannot be stored is not sent, and
 // that another is made later as if there had been none, whether the order is paid
 // with its funding coins or with the change of an earlier swap.
@@ -1012,7 +1035,7 @@ func TestUnsentSwapInputMissing(t *testing.T) {
 	}
 	unsent := a.match.MetaData.Proof.UnsentSwap
 	has, lacks := unsent.Inputs[0], order.CoinID(w.txs[0].change.id) // not stored
-	unsent.Inputs = []order.CoinID{has, lacks}
+	unsent.Inputs = []order.CoinID{lacks, has}
 	w.locked = make(map[string]bool)
 	a.tryAgain(t)
 	if len(w.locked) != 1 || !w.locked[dex.Bytes(has).String()] {
@@ -1289,6 +1312,9 @@ func TestUnsentSwapEndRefused(t *testing.T) {
 	for _, refused := range []string{"input", "change"} {
 		t.Run(refused, func(t *testing.T) {
 			a, w, _ := newTNetAudit(t, order.Maker)
+			to := &TAccountLocker{TXCWallet: a.to}
+			a.tracker.wallets.toWallet.Wallet = to
+			a.tracker.redemptionReserves, a.tracker.redemptionLocked = 1000, 1000
 			w.set(false, false, nil)
 			a.rig.core.tick(a.tracker)
 			w.refused = w.txs[0].inputs[0]
@@ -1305,6 +1331,9 @@ func TestUnsentSwapEndRefused(t *testing.T) {
 			a.tryAgain(t)
 			if a.match.Status != order.MatchConfirmed || len(w.locked) != 0 || a.tracker.hasFundingCoins() {
 				t.Fatalf("status %v, locked %v", a.match.Status, w.locked)
+			}
+			if want := applyFraction(a.match.Quantity, a.tracker.Trade().Quantity, 1000); to.redemptionUnlocked != want {
+				t.Fatalf("%d of the reserves for the redemption returned, want %d", to.redemptionUnlocked, want)
 			}
 		})
 	}
@@ -1325,7 +1354,14 @@ func TestUnsentSwapYounger(t *testing.T) {
 		t.Fatalf("%d sends, revoked %t", len(w.sends), younger.MetaData.Proof.IsRevoked())
 	}
 
+	a.matchedAgo(a.tracker.lockTimeMaker + unsentSwapWait + time.Minute)
+	a.tryAgain(t)
+	if a.match.Status != order.MatchConfirmed || younger.Status != order.MatchConfirmed {
+		t.Fatalf("%v and %v at the end", a.match.Status, younger.Status)
+	}
+
 	younger.MetaData.Proof.UnsentSwap = &db.UnsentSwap{Tx: encode.RandomBytes(100)}
+	a.match.Status = order.MakerSwapCast
 	if matches, _ := a.tracker.unsentSwap(); len(matches) != 1 {
 		t.Fatalf("%d matches of one of two transactions", len(matches))
 	}
@@ -1394,6 +1430,9 @@ func TestUnsentSwapChangeNeeded(t *testing.T) {
 	a.rig.core.tick(a.tracker)
 	a.addOurMatch(t, order.Maker, boltDB)
 	a.tracker.metaData.Status = order.OrderStatusExecuted
+	if a.tracker.maybeReturnCoins() || w.returned != 0 {
+		t.Fatal("the coins of a match that waits for its swap are returned")
+	}
 	w.set(true, true, nil)
 	a.tryAgain(t)
 	a.tryAgain(t)
