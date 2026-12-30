@@ -4,6 +4,7 @@ package btc
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"path/filepath"
 	"slices"
@@ -655,6 +656,17 @@ func TestPendingReadError(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := &stoppableClient{wallet: w, log: tLogger} // no client to scan with
+	cs := &tSender{err: errors.New("refused")}
+	c.NeutrinoClient = &chain.NeutrinoClient{CS: cs}
+	// What pays to a script hash may be a late swap. A redemption or a refund does not.
+	swap := tKeptTx(&wire.OutPoint{}, nil, 1e8, append([]byte{0, 32}, make([]byte, 32)...))
+	refund := tKeptTx(&wire.OutPoint{}, nil, 1e8, append([]byte{0, 20}, make([]byte, 20)...))
+	for i, tx := range []*wire.MsgTx{swap, refund} {
+		if hash, err := c.SendRawTransaction(tx, false); err != nil || *hash != tx.TxHash() || cs.sent != i {
+			t.Errorf("%d: %v, %d sent, error %v", i, hash, cs.sent, err)
+		}
+	}
+	c.NeutrinoClient = nil
 	if _, err := c.FilterBlocks(&chain.FilterBlocksRequest{}); err == nil {
 		t.Error("no error from FilterBlocks")
 	}
@@ -664,6 +676,18 @@ func TestPendingReadError(t *testing.T) {
 	if err := label(); err == nil {
 		t.Error("no error from LabelSwap")
 	}
+}
+
+// tSender is a chain service that can only send.
+type tSender struct {
+	chain.NeutrinoChainService
+	sent int
+	err  error
+}
+
+func (cs *tSender) SendTransaction(*wire.MsgTx) error {
+	cs.sent++
+	return cs.err
 }
 
 // TestResendPendingEnds checks that nothing is sent again after the stop.

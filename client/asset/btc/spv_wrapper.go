@@ -497,8 +497,31 @@ func (w *spvWallet) SyncStatus() (*asset.SyncStatus, error) {
 	}, nil
 }
 
-// ownsInputs determines if we own the inputs of the tx. The outputs of a late swap,
-// which may never be mined, are not to be spent either.
+// hangsOnLateSwap is whether the transaction is a late swap, or a pending one that
+// spends from such. It may never be mined, and what spends from it could bring the
+// swap into a block after all. seen has the answers so far: each is found once.
+func (w *spvWallet) hangsOnLateSwap(txHash *chainhash.Hash, seen map[chainhash.Hash]bool) (bool, error) {
+	if hangs, found := seen[*txHash]; found {
+		return hangs, nil
+	}
+	tx, err := w.wallet.WalletTransaction(txHash)
+	if err != nil && !errors.Is(err, WalletTransactionNotFound) {
+		return false, err
+	}
+	var hangs bool
+	if err == nil && tx.Block.Height < 0 {
+		hangs = LateSwap(tx.Label, 0)
+		for i := 0; !hangs && i < len(tx.MsgTx.TxIn); i++ {
+			if hangs, err = w.hangsOnLateSwap(&tx.MsgTx.TxIn[i].PreviousOutPoint.Hash, seen); err != nil {
+				return false, err
+			}
+		}
+	}
+	seen[*txHash] = hangs
+	return hangs, nil
+}
+
+// ownsInputs determines if we own the inputs of the tx.
 func (w *spvWallet) ownsInputs(txid string) bool {
 	txHash, err := chainhash.NewHashFromStr(txid)
 	if err != nil {
@@ -508,9 +531,6 @@ func (w *spvWallet) ownsInputs(txid string) bool {
 	txDetails, err := w.wallet.WalletTransaction(txHash)
 	if err != nil {
 		w.log.Warnf("walletTransaction(%v) error: %v", txid, err)
-		return false
-	}
-	if LateSwap(txDetails.Label, 0) {
 		return false
 	}
 
@@ -523,6 +543,23 @@ func (w *spvWallet) ownsInputs(txid string) bool {
 			return false
 		}
 	}
+	return true
+}
+
+// unspentHangs is hangsOnLateSwap for an output of ListUnspent, and true if that
+// cannot be told.
+func (w *spvWallet) unspentHangs(utxo *btcjson.ListUnspentResult, seen map[chainhash.Hash]bool) bool {
+	if utxo.Confirmations > 0 {
+		return false
+	}
+	txHash, err := chainhash.NewHashFromStr(utxo.TxID)
+	if err == nil {
+		var hangs bool
+		if hangs, err = w.hangsOnLateSwap(txHash, seen); err == nil {
+			return hangs
+		}
+	}
+	w.log.Warnf("Error looking for a late swap before %s: %v", utxo.TxID, err)
 	return true
 }
 
@@ -574,8 +611,9 @@ func (w *spvWallet) Balances() (*GetBalancesResult, error) {
 		return nil, fmt.Errorf("error listing unspent outputs: %w", err)
 	}
 	var trusted, untrusted btcutil.Amount
+	seen := make(map[chainhash.Hash]bool)
 	for _, txout := range unspents {
-		if txout.Confirmations > 0 || w.ownsInputs(txout.TxID) {
+		if txout.Confirmations > 0 || w.ownsInputs(txout.TxID) && !w.unspentHangs(txout, seen) {
 			trusted += btcutil.Amount(toSatoshi(txout.Amount))
 			continue
 		}
@@ -611,6 +649,7 @@ func (w *spvWallet) ListUnspent() ([]*ListUnspentResult, error) {
 		return nil, err
 	}
 	res := make([]*ListUnspentResult, 0, len(unspents))
+	seen := make(map[chainhash.Hash]bool)
 	for _, utxo := range unspents {
 		// If the utxo is unconfirmed, we should determine whether it's "safe"
 		// by seeing if we control the inputs of its transaction.
@@ -642,7 +681,8 @@ func (w *spvWallet) ListUnspent() ([]*ListUnspentResult, error) {
 			RedeemScript:  redeemScript,
 			Spendable:     utxo.Spendable,
 			// Solvable: ,
-			SafePtr: &safe,
+			SafePtr:  &safe,
+			LateSwap: w.unspentHangs(utxo, seen),
 		})
 	}
 	return res, nil

@@ -233,7 +233,12 @@ func (w *ltcSPVWallet) LabelSwap(txHash *chainhash.Hash, until time.Time) error 
 // SendRawTransaction is the LTC version of btc's.
 func (c *stoppableClient) SendRawTransaction(tx *ltcwire.MsgTx, allowHighFees bool) (*ltcchainhash.Hash, error) {
 	hash := tx.TxHash()
-	if details, _ := wallet.UnstableAPI(c.wallet).TxDetails(&hash); details != nil && btc.LateSwap(details.Label, 0) {
+	details, dbErr := wallet.UnstableAPI(c.wallet).TxDetails(&hash)
+	if dbErr != nil && slices.ContainsFunc(tx.TxOut, func(out *ltcwire.TxOut) bool { return ltctxscript.IsPayToWitnessScriptHash(out.PkScript) }) {
+		c.log.Errorf("Transaction %s, which may be a late swap, is not sent: %v", hash, dbErr)
+		return &hash, nil
+	}
+	if details != nil && btc.LateSwap(details.Label, 0) {
 		if btc.LateSwap(details.Label, btc.MempoolExpiry) && deletable(details) {
 			return nil, fmt.Errorf("swap %s is out of time", hash)
 		}
@@ -244,7 +249,7 @@ func (c *stoppableClient) SendRawTransaction(tx *ltcwire.MsgTx, allowHighFees bo
 	if err == nil {
 		return txHash, nil
 	}
-	details, dbErr := wallet.UnstableAPI(c.wallet).TxDetails(&hash)
+	details, dbErr = wallet.UnstableAPI(c.wallet).TxDetails(&hash)
 	if dbErr == nil && (details == nil || deletable(details)) {
 		return nil, err
 	}

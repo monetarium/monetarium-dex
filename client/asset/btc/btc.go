@@ -3238,9 +3238,32 @@ func (btc *baseWallet) additionalFeesRequired(txs []*GetTransactionResult, newFe
 	return size*newFeeRate - fees, nil
 }
 
+// checkLateSwap gives an error if one of the outputs hangs on a late swap.
+func (btc *baseWallet) checkLateSwap(pts ...OutPoint) error {
+	w, is := btc.node.(*spvWallet)
+	if !is {
+		return nil
+	}
+	seen := make(map[chainhash.Hash]bool)
+	for _, pt := range pts {
+		hangs, err := w.hangsOnLateSwap(&pt.TxHash, seen)
+		if err != nil {
+			return fmt.Errorf("error looking for a late swap before %s: %w", pt, err)
+		}
+		if hangs {
+			return fmt.Errorf("%s hangs on a swap that is not mined and is past its lock time", pt)
+		}
+	}
+	return nil
+}
+
 // changeCanBeAccelerated returns nil if the change can be accelerated,
 // otherwise it returns an error containing the reason why it cannot.
 func (btc *baseWallet) changeCanBeAccelerated(change *Output, remainingSwaps bool) error {
+	if err := btc.checkLateSwap(change.Pt); err != nil {
+		return err
+	}
+
 	lockedUtxos, err := btc.node.ListLockUnspent()
 	if err != nil {
 		return err
@@ -3827,6 +3850,9 @@ func (btc *baseWallet) Swap(swaps *asset.Swaps) ([]asset.Receipt, asset.Coin, ui
 	// Start with an empty MsgTx.
 	baseTx, totalIn, pts, err := btc.fundedTx(swaps.Inputs)
 	if err != nil {
+		return nil, nil, 0, err
+	}
+	if err := btc.checkLateSwap(pts...); err != nil {
 		return nil, nil, 0, err
 	}
 

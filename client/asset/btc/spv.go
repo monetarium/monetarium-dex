@@ -237,10 +237,15 @@ func (w *btcSPVWallet) LabelSwap(txHash *chainhash.Hash, until time.Time) error 
 //
 // A swap past its lock time is not sent again. It stays pending while nodes may
 // still have it. After that it gets an error too, or it would hold its coins for
-// good.
+// good. If the wallet cannot be read, a transaction that may be a swap is not sent.
 func (c *stoppableClient) SendRawTransaction(tx *wire.MsgTx, allowHighFees bool) (*chainhash.Hash, error) {
 	hash := tx.TxHash()
-	if details, _ := wallet.UnstableAPI(c.wallet).TxDetails(&hash); details != nil && LateSwap(details.Label, 0) {
+	details, dbErr := wallet.UnstableAPI(c.wallet).TxDetails(&hash)
+	if dbErr != nil && slices.ContainsFunc(tx.TxOut, func(out *wire.TxOut) bool { return txscript.IsPayToWitnessScriptHash(out.PkScript) }) {
+		c.log.Errorf("Transaction %s, which may be a late swap, is not sent: %v", hash, dbErr)
+		return &hash, nil
+	}
+	if details != nil && LateSwap(details.Label, 0) {
 		if LateSwap(details.Label, MempoolExpiry) && deletable(details) {
 			return nil, fmt.Errorf("swap %s is out of time", hash)
 		}
@@ -251,7 +256,7 @@ func (c *stoppableClient) SendRawTransaction(tx *wire.MsgTx, allowHighFees bool)
 	if err == nil {
 		return txHash, nil
 	}
-	details, dbErr := wallet.UnstableAPI(c.wallet).TxDetails(&hash)
+	details, dbErr = wallet.UnstableAPI(c.wallet).TxDetails(&hash)
 	if dbErr == nil && (details == nil || deletable(details)) {
 		return nil, err
 	}

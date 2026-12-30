@@ -34,6 +34,9 @@ type ListUnspentResult struct {
 	Spendable     bool      `json:"spendable"`
 	Solvable      bool      `json:"solvable"`
 	SafePtr       *bool     `json:"safe"`
+	// LateSwap is whether the output hangs on a swap that is past its lock time and
+	// not mined. It is not chosen to fund anything.
+	LateSwap bool `json:"-"`
 }
 
 func (l *ListUnspentResult) Safe() bool {
