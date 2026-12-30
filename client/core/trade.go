@@ -2934,8 +2934,12 @@ const unsentSwapWait = 15 * 24 * time.Hour
 
 // swapUnsent is whether the match has a swap on record that the wallet is not
 // known to have sent.
-func (m *matchTracker) swapUnsent() bool {
+func swapUnsent(m *db.MetaMatch) bool {
 	return m.MetaData.Proof.UnsentSwap != nil && m.Status != order.MatchConfirmed
+}
+
+func (m *matchTracker) swapUnsent() bool {
+	return swapUnsent(&m.MetaMatch)
 }
 
 // unsentSwap returns the matches of one unsent swap transaction, if there is any,
