@@ -308,8 +308,10 @@ func TestFindRedemptionClosedDuringScan(t *testing.T) {
 func TestScanFiltersPastLimit(t *testing.T) {
 	past, cancel := context.WithDeadline(tCtx, time.Now().Add(-time.Second))
 	defer cancel()
-	for _, ctx := range []context.Context{past, tCtx} {
-		wallet, node, shutdown := tNewWallet()
+	short, cancel := context.WithTimeout(tCtx, confCheckTimeout/10) // it ends during the fetch
+	defer cancel()
+	for _, ctx := range []context.Context{past, short, tCtx} {
+		wallet, node, shutdown := tNewWalletMonitorBlocks(false)
 		defer shutdown()
 		contractTx := makeRawTx([]*wire.TxIn{makeRPCVin(&chainhash.Hash{}, 0, randBytes(100))}, []dex.Bytes{tP2PKHScript})
 		txHash := contractTx.TxHash()
@@ -317,8 +319,13 @@ func TestScanFiltersPastLimit(t *testing.T) {
 		wallet.currentTip.Store(&block{height: 1, hash: hash})
 		_, limited := ctx.Deadline()
 		wallet.wallet.(*rpcWallet).rpcClient = &tHookedNode{tRPCClient: node, onBlock: func(fetchCtx context.Context) error {
-			if _, is := fetchCtx.Deadline(); is != limited {
-				t.Errorf("the scan has a limit: %t, its fetch: %t", limited, is)
+			end, is := fetchCtx.Deadline()
+			if is != limited || limited && time.Until(end) < confCheckTimeout*3/4 {
+				t.Errorf("the scan has a limit: %t, its fetch: %t, until %v", limited, is, end)
+			}
+			if limited {
+				<-ctx.Done()
+				time.Sleep(50 * time.Millisecond) // for what follows the end of ctx
 			}
 			return fetchCtx.Err()
 		}}

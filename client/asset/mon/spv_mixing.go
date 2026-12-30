@@ -50,9 +50,7 @@ func (w *spvWallet) mix(ctx context.Context) {
 
 	// Don't perform any actions while transactions are not synced
 	// through the tip block.
-	w.spvMtx.RLock()
-	synced, _ := w.spv.Synced(ctx)
-	w.spvMtx.RUnlock()
+	synced, _ := w.syncer().Synced(ctx)
 	if !synced {
 		w.log.Tracef("Skipping account mixing: transactions are not synced")
 		return

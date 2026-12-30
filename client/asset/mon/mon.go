@@ -87,6 +87,10 @@ const (
 	// confirmations. If SPV, this might involve pulling a full block.
 	confCheckTimeout = 4 * time.Second
 
+	// spentCheckTimeout is the time for the search of what spends one contract, in a
+	// refund and for a lost redeem. Core ticks the server's other trades after it.
+	spentCheckTimeout = 40 * time.Second
+
 	// acctInternalBranch is the child number used when performing BIP0044 style
 	// hierarchical deterministic key derivation for the internal branch of an
 	// account.
@@ -4228,13 +4232,15 @@ func (dcr *ExchangeWallet) refundTx(coinID, contract dex.Bytes, val uint64, refu
 				return nil, 0, 0, fmt.Errorf("error encoding contract address: %w", err)
 			}
 			_, pkScript := scriptAddr.PaymentScript()
-			outFound, _, err := dcr.externalTxOutput(dcr.ctx, newOutPoint(txHash, vout),
+			ctx, cancel := dcr.spentCheckContext()
+			defer cancel()
+			outFound, _, err := dcr.externalTxOutput(ctx, newOutPoint(txHash, vout),
 				pkScript, time.Now().Add(-60*24*time.Hour)) // search up to 60 days ago
 			if err != nil {
 				return nil, 0, 0, err // possibly the contract is still in mempool
 			}
 			// Try to find a transaction that spends it.
-			spent, err := dcr.isOutputSpent(dcr.ctx, outFound) // => findTxOutSpender
+			spent, err := dcr.isOutputSpent(ctx, outFound) // => findTxOutSpender
 			if err != nil {
 				return nil, 0, 0, fmt.Errorf("error checking if contract %v:%d is spent: %w", txHash, vout, err)
 			}
@@ -4723,6 +4729,10 @@ func (dcr *ExchangeWallet) RefundBond(ctx context.Context, ver uint16, coinID, s
 
 // FindBond finds the bond with coinID and returns the values used to create it.
 func (dcr *ExchangeWallet) FindBond(ctx context.Context, coinID []byte, searchUntil time.Time) (bond *asset.BondDetails, err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(dcr.ctx, cancel)() // core may outlive the wallet
+
 	txHash, vout, err := decodeCoinID(coinID)
 	if err != nil {
 		return nil, err
@@ -7526,6 +7536,16 @@ func (dcr *ExchangeWallet) contractCheckDue(secretHash [32]byte) bool {
 	return true
 }
 
+// spentCheckContext limits a search to spentCheckTimeout, but not with an RPC wallet:
+// its filter reads obey the limit, and the scan for a contract's block begins again
+// each time, so after a long time off it might never end.
+func (dcr *ExchangeWallet) spentCheckContext() (context.Context, context.CancelFunc) {
+	if _, is := dcr.wallet.(*rpcWallet); is {
+		return context.WithCancel(dcr.ctx)
+	}
+	return context.WithTimeout(dcr.ctx, spentCheckTimeout)
+}
+
 // contractSpender returns the redeem of a contract and its confirmations, or no
 // transaction if the contract is unspent. The error is asset.ErrSwapRefunded if
 // a refund has requiredRedeemConfirms.
@@ -7547,11 +7567,13 @@ func (dcr *ExchangeWallet) contractSpender(contract *asset.AuditInfo) (op outPoi
 	}
 
 	// First find the block containing the output itself.
-	outFound, _, err := dcr.findContractOutput(dcr.ctx, op, contract.Contract, contract.Expiration)
+	ctx, cancel := dcr.spentCheckContext()
+	defer cancel()
+	outFound, _, err := dcr.findContractOutput(ctx, op, contract.Contract, contract.Expiration)
 	if err != nil {
 		return op, nil, 0, err // possibly the contract is still in mempool
 	}
-	spent, err := dcr.isOutputSpent(dcr.ctx, outFound)
+	spent, err := dcr.isOutputSpent(ctx, outFound)
 	if err != nil {
 		return op, nil, 0, fmt.Errorf("error checking if contract %s is spent: %w", op, err)
 	}

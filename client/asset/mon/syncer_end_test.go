@@ -1,0 +1,372 @@
+//go:build !harness && !vspd
+
+package mon
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"testing"
+	"time"
+
+	"decred.org/dcrdex/client/asset"
+	"decred.org/dcrdex/dex"
+	dexmon "decred.org/dcrdex/dex/networks/mon"
+	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
+	"github.com/monetarium/monetarium-node/txscript/stdaddr"
+	"github.com/monetarium/monetarium-node/wire"
+	walletjson "github.com/monetarium/monetarium-wallet/rpc/jsonrpc/types"
+	"github.com/monetarium/monetarium-wallet/wallet"
+)
+
+// tEndedSyncer is a syncer that has lost its last peer: it ends for good, and a
+// call that needs a peer waits for one that cannot come.
+type tEndedSyncer struct {
+	spvSyncer
+	calls int
+	begun chan struct{}
+	done  chan struct{}
+}
+
+func newTEndedSyncer() *tEndedSyncer {
+	return &tEndedSyncer{begun: make(chan struct{}, 10), done: make(chan struct{})}
+}
+
+func (s *tEndedSyncer) wait(ctx context.Context) error {
+	s.calls++
+	s.begun <- struct{}{}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (s *tEndedSyncer) Blocks(ctx context.Context, _ []*chainhash.Hash) ([]*wire.MsgBlock, error) {
+	return nil, s.wait(ctx)
+}
+
+func (s *tEndedSyncer) Done() <-chan struct{} { return s.done }
+
+func (s *tEndedSyncer) Err() error { return errors.New("no peers") }
+
+// tWaitingWallet waits for the network in the calls that are given a syncer.
+type tWaitingWallet struct {
+	*tDcrWallet
+}
+
+func (w *tWaitingWallet) PublishTransaction(ctx context.Context, _ *wire.MsgTx, n wallet.NetworkBackend) (*chainhash.Hash, error) {
+	return nil, n.(*tEndedSyncer).wait(ctx)
+}
+
+func (w *tWaitingWallet) PurchaseTickets(ctx context.Context, n wallet.NetworkBackend, _ *wallet.PurchaseTicketsRequest) (*wallet.PurchaseTicketsResponse, error) {
+	return nil, n.(*tEndedSyncer).wait(ctx)
+}
+
+func (w *tWaitingWallet) RescanProgressFromHeight(ctx context.Context, n wallet.NetworkBackend, _ int32, c chan<- wallet.RescanProgress) {
+	defer close(c)
+	c <- wallet.RescanProgress{Err: n.(*tEndedSyncer).wait(ctx)}
+}
+
+func tShortNetworkTry(t *testing.T, d time.Duration) {
+	was := networkTryLimit
+	networkTryLimit = d
+	t.Cleanup(func() { networkTryLimit = was })
+}
+
+// TestSyncerEnds checks that no call keeps the wallet from its next syncer while it
+// waits for the network, and which of them end by themselves on a syncer that has
+// ended.
+func TestSyncerEnds(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		call  func(ctx context.Context, w *spvWallet) error
+		waits bool // for its own context only
+	}{
+		{name: "publish", call: func(ctx context.Context, w *spvWallet) error {
+			_, err := w.SendRawTransaction(ctx, wire.NewMsgTx(), false)
+			return err
+		}},
+		{name: "rescan", call: func(ctx context.Context, w *spvWallet) error {
+			c := make(chan wallet.RescanProgress, 1)
+			w.rescan(ctx, 0, c)
+			return (<-c).Err
+		}},
+		{name: "tickets", waits: true, call: func(ctx context.Context, w *spvWallet) error {
+			_, err := w.PurchaseTickets(ctx, 1, "", "", false)
+			return err
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w, dcrw := tNewSpvWallet()
+			syncer := newTEndedSyncer()
+			w.dcrWallet, w.spv = &tWaitingWallet{dcrw}, syncer
+			ctx, cancel := context.WithCancel(tCtx)
+			defer cancel()
+			errC := make(chan error, 1)
+			go func() { errC <- tt.call(ctx, w) }()
+			select {
+			case <-syncer.begun:
+			case err := <-errC:
+				t.Fatalf("no call: %v", err)
+			}
+			if !w.spvMtx.TryLock() {
+				t.Fatal("the wallet cannot take its next syncer")
+			}
+			w.spvMtx.Unlock()
+			ends := func(what string) {
+				t.Helper()
+				select {
+				case err := <-errC:
+					if err == nil {
+						t.Fatal("no error")
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("the call does not end: %s", what)
+				}
+			}
+			if tt.waits {
+				cancel()
+				ends("canceled")
+				return
+			}
+			close(syncer.done)
+			ends("its syncer has ended")
+			go func() { errC <- tt.call(ctx, w) }()
+			ends("begun before the next syncer")
+		})
+	}
+}
+
+// TestGetBlockNextSyncer checks that a download on a syncer that has ended goes on
+// with the next one, and ends with the caller's context or at another error.
+func TestGetBlockNextSyncer(t *testing.T) {
+	if networkTryLimit < 30*time.Second || networkTryLimit > 2*time.Minute { // a peer has 30 s for a block
+		t.Fatalf("a download has %v on one syncer", networkTryLimit)
+	}
+	tShortNetworkTry(t, 100*time.Millisecond)
+	w, dcrw := tNewSpvWallet()
+	blk := &wire.MsgBlock{Header: wire.BlockHeader{Height: 5}}
+	hash := blk.BlockHash()
+	dcrw.spvBlocks = []*wire.MsgBlock{blk}
+	syncer := newTEndedSyncer()
+	w.spv = syncer
+
+	got := make(chan error, 1)
+	go func() {
+		found, err := w.GetBlock(tCtx, &hash)
+		if err == nil && found.BlockHash() != hash {
+			err = errors.New("wrong block")
+		}
+		got <- err
+	}()
+	<-syncer.begun
+	select {
+	case <-syncer.begun: // still the ended one, which is asked again
+	case <-time.After(5 * time.Second):
+		t.Fatal("the download is not tried again")
+	}
+	if !w.spvMtx.TryLock() {
+		t.Fatal("the wallet cannot take its next syncer")
+	}
+	w.spv = dcrw
+	w.spvMtx.Unlock()
+	select {
+	case err := <-got:
+		if err != nil {
+			t.Fatalf("error with the next syncer: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the download does not go on")
+	}
+
+	other := chainhash.Hash{1}
+	w.spv = syncer
+	ctx, cancel := context.WithTimeout(tCtx, 30*time.Millisecond)
+	defer cancel()
+	calls := syncer.calls
+	if _, err := w.GetBlock(ctx, &other); !errors.Is(err, context.DeadlineExceeded) || syncer.calls != calls+1 {
+		t.Fatalf("the caller's time is up: %d calls, error %v", syncer.calls-calls, err)
+	}
+	dcrw.spvBlocksErr = errors.New("test error")
+	w.spv = dcrw
+	if _, err := w.GetBlock(tCtx, &other); !errors.Is(err, dcrw.spvBlocksErr) {
+		t.Fatalf("wrong error %v", err)
+	}
+}
+
+// tNotRPC is a wallet that is not known as an RPC wallet, as the built-in one.
+type tNotRPC struct{ *rpcWallet }
+
+// TestSpentCheckLimit checks that a refund, and the look at a lost redeem, do not
+// wait for the network without end: core ticks the server's other trades after
+// them. A block has more time there than in core's short checks. An RPC wallet has
+// no limit, as its scan for the contract would begin again each time.
+func TestSpentCheckLimit(t *testing.T) {
+	lockTime := time.Now().Add(-time.Hour)
+	secretHash := sha256.Sum256(randBytes(32))
+	contract, err := dexmon.MakeContract(tPKHAddr.String(), tPKHAddr.String(), secretHash[:], lockTime.Unix(), tChainParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptAddr, _ := stdaddr.NewAddressScriptHashV0(contract, tChainParams)
+	_, pkScript := scriptAddr.PaymentScript()
+	inputs, outputs := []*wire.TxIn{makeRPCVin(&chainhash.Hash{}, 0, randBytes(100))}, []dex.Bytes{pkScript}
+	contractTx := makeRawTx(inputs, outputs)
+	txHash := contractTx.TxHash()
+	txHex, err := makeTxHex(inputs, outputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refund := func(w *ExchangeWallet) error {
+		_, err := w.Refund(toCoinID(&txHash, 0), contract, 10)
+		return err
+	}
+	spender := func(w *ExchangeWallet) error {
+		_, _, _, err := w.contractSpender(&asset.AuditInfo{Coin: newOutput(&txHash, 0, 1e8, wire.TxTreeRegular), Contract: contract, Expiration: lockTime})
+		return err
+	}
+	for _, tt := range []struct {
+		name string
+		rpc  bool
+		call func(*ExchangeWallet) error
+	}{
+		{"refund", false, refund},
+		{"lost redeem", false, spender},
+		{"refund, RPC wallet", true, refund},
+		{"lost redeem, RPC wallet", true, spender},
+	} {
+		t.Run(tt.name+", wallet closed", func(t *testing.T) {
+			w, node, shutdown := tNewWalletMonitorBlocks(false)
+			defer shutdown()
+			hash, _ := node.blockchain.addRawTx(1, contractTx)
+			w.currentTip.Store(&block{height: 1, hash: hash})
+			node.walletTxFn = func() (*walletjson.GetTransactionResult, error) {
+				return &walletjson.GetTransactionResult{Hex: txHex}, nil
+			}
+			rpcw := w.wallet.(*rpcWallet)
+			rpcw.spvMode = true
+			ended := false
+			rpcw.rpcClient = &tHookedNode{tRPCClient: node, onBlock: func(ctx context.Context) error {
+				shutdown()
+				select {
+				case <-ctx.Done():
+					ended = true
+				case <-time.After(5 * time.Second):
+				}
+				return tErr
+			}}
+			if !tt.rpc {
+				w.wallet = tNotRPC{rpcw}
+			}
+			if err := tt.call(w); err == nil || !ended {
+				t.Errorf("ended %t, error %v", ended, err)
+			}
+		})
+		t.Run(tt.name, func(t *testing.T) {
+			wallet, node, shutdown := tNewWalletMonitorBlocks(false)
+			defer shutdown()
+			node.blockchain.addRawTx(1, contractTx)
+			spendTx := makeRawTx([]*wire.TxIn{makeRPCVin(&txHash, 0, randBytes(100))}, []dex.Bytes{tP2PKHScript})
+			hash, _ := node.blockchain.addRawTx(2, spendTx)
+			wallet.currentTip.Store(&block{height: 2, hash: hash})
+			node.walletTxFn = func() (*walletjson.GetTransactionResult, error) {
+				return &walletjson.GetTransactionResult{Hex: txHex}, nil
+			}
+			fetches := 0 // the contract's block, its spender's
+			rpcw := wallet.wallet.(*rpcWallet)
+			rpcw.spvMode = true
+			rpcw.rpcClient = &tHookedNode{tRPCClient: node, onBlock: func(ctx context.Context) error {
+				end, limited := ctx.Deadline()
+				if limited == tt.rpc || limited && (time.Until(end) > time.Minute || time.Until(end) < 30*time.Second) {
+					t.Errorf("fetch %d has until %v", fetches, end)
+				}
+				fetches++
+				return nil
+			}}
+			if !tt.rpc {
+				wallet.wallet = tNotRPC{rpcw}
+			}
+			if err := tt.call(wallet); errors.Is(err, context.DeadlineExceeded) || fetches < 2 {
+				t.Errorf("%d fetches, error %v", fetches, err)
+			}
+		})
+	}
+}
+
+// TestScanFetchCanceled checks that a caller that cancels ends the fetch that has a
+// limit of its own: a quit waits for core's checks.
+func TestScanFetchCanceled(t *testing.T) {
+	wallet, node, shutdown := tNewWalletMonitorBlocks(false)
+	defer shutdown()
+	contractTx := makeRawTx([]*wire.TxIn{makeRPCVin(&chainhash.Hash{}, 0, randBytes(100))}, []dex.Bytes{tP2PKHScript})
+	txHash := contractTx.TxHash()
+	hash, _ := node.blockchain.addRawTx(1, contractTx)
+	wallet.currentTip.Store(&block{height: 1, hash: hash})
+	ctx, cancel := context.WithTimeout(tCtx, confCheckTimeout)
+	defer cancel()
+	var canceled time.Time
+	wallet.wallet.(*rpcWallet).rpcClient = &tHookedNode{tRPCClient: node, onBlock: func(fetchCtx context.Context) error {
+		canceled = time.Now()
+		cancel()
+		<-fetchCtx.Done()
+		return fetchCtx.Err()
+	}}
+	_, _, err := wallet.externalTxOutput(ctx, newOutPoint(&txHash, 0), tP2PKHScript, time.Time{})
+	if canceled.IsZero() || err == nil || time.Since(canceled) > confCheckTimeout/2 {
+		t.Fatalf("fetched %t, ended %v after the cancel: %v", !canceled.IsZero(), time.Since(canceled), err)
+	}
+}
+
+// TestFindBondWalletClosed checks that the search for a bond ends with its wallet,
+// and not only with core's context.
+func TestFindBondWalletClosed(t *testing.T) {
+	wallet, node, shutdown := tNewWalletMonitorBlocks(false)
+	defer shutdown()
+	node.walletTxFn = func() (*walletjson.GetTransactionResult, error) { return nil, asset.CoinNotFoundError }
+	wallet.wallet.(*rpcWallet).rpcClient = &tHookedNode{tRPCClient: node, onBlock: func(ctx context.Context) error {
+		shutdown()
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	ctx, cancel := context.WithTimeout(tCtx, 5*time.Second)
+	defer cancel()
+	if _, err := wallet.FindBond(ctx, toCoinID(tTxHash, 0), time.Time{}); err == nil || ctx.Err() != nil {
+		t.Fatalf("the search goes on after its wallet is closed: %v", err)
+	}
+}
+
+// TestRescanReaderLeaves checks that a rescan does not wait for good to report to a
+// reader that has left.
+func TestRescanReaderLeaves(t *testing.T) {
+	spvw, dcrw := tNewSpvWallet()
+	dcrw.makeBlocks(0, 20)
+	updates := &tUpdatesWallet{tDcrWallet: dcrw, ended: make(chan struct{})}
+	syncer := newTEndedSyncer()
+	spvw.dcrWallet, spvw.spv = updates, syncer
+	w := &NativeWallet{ExchangeWallet: &ExchangeWallet{wallet: spvw, log: spvw.log}, spvw: spvw}
+	w.currentTip.Store(&block{height: 20})
+	ctx, cancel := context.WithCancel(tCtx)
+	updates.leave = cancel
+	if err := w.Rescan(ctx, 0); err == nil {
+		t.Fatal("no error")
+	}
+	select {
+	case <-updates.ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the rescan does not end")
+	}
+	w.wg.Wait()
+}
+
+// tUpdatesWallet reports the progress of a rescan after its reader has left.
+type tUpdatesWallet struct {
+	*tDcrWallet
+	leave func()
+	ended chan struct{}
+}
+
+func (w *tUpdatesWallet) RescanProgressFromHeight(_ context.Context, _ wallet.NetworkBackend, _ int32, c chan<- wallet.RescanProgress) {
+	defer close(w.ended)
+	defer close(c)
+	w.leave()
+	time.Sleep(50 * time.Millisecond) // the reader has left
+	c <- wallet.RescanProgress{}
+}
