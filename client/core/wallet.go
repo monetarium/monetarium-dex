@@ -467,7 +467,7 @@ var sendWait = 10 * time.Second
 
 // holdOpen keeps Disconnect from closing the wallet in the middle of a send, until
 // release is called or sendWait has passed. It returns an error once Disconnect
-// has begun.
+// has begun. A token's send does not hold the wallet of its parent.
 func (w *xcWallet) holdOpen() (release func(), err error) {
 	w.mtx.Lock()
 	defer w.mtx.Unlock()

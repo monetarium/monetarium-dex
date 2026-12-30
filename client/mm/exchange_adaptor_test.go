@@ -4116,7 +4116,8 @@ func TestDEXTrade(t *testing.T) {
 }
 
 // TestDepositNotRepeated checks that a deposit that went out, or may have, and is
-// not tracked is not made again. One that surely failed is.
+// not tracked is not made again, that no order is canceled to make it, and that the
+// bot does not count its funds. One that surely failed is made again.
 func TestDepositNotRepeated(t *testing.T) {
 	for name, tt := range map[string]struct {
 		sendErr, walletTxErr error
@@ -4148,6 +4149,18 @@ func TestDepositNotRepeated(t *testing.T) {
 		}
 		if len(tCore.sends) != tt.wantSends {
 			t.Fatalf("%s: sent %d times, want %d", name, len(tCore.sends), tt.wantSends)
+		}
+		unclear, want := tt.wantSends == 1, uint64(5e6)
+		if unclear {
+			want = 4e6
+		}
+		if bal := adaptor.DEXBalance(42).Available; bal != want {
+			t.Fatalf("%s: the bot has %d, want %d", name, bal, want)
+		}
+		// The pending funds would be waited for, or orders canceled.
+		planned := &distribution{baseInv: &assetInventory{toDeposit: 1e6, dexPending: 1e6}, quoteInv: &assetInventory{}}
+		if _, err := adaptor.transfer(planned, 1); (err != nil) != unclear {
+			t.Fatalf("%s: error %v before the funds are freed", name, err)
 		}
 	}
 }

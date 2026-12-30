@@ -5577,11 +5577,17 @@ func (c *Core) send(pw []byte, assetID uint32, value uint64, address string, sub
 	}
 	releaseStop = sync.OnceFunc(releaseStop)
 	defer releaseStop()
-	defer context.AfterFunc(c.ctx, func() { time.AfterFunc(sendWait, releaseStop) })()
 	releaseWallet, err := wallet.holdOpen()
 	if err != nil {
 		return nil, err
 	}
+	releaseWallet = sync.OnceFunc(releaseWallet)
+	defer context.AfterFunc(c.ctx, func() {
+		time.AfterFunc(sendWait, func() {
+			releaseWallet() // first, since the stop closes the wallet next
+			releaseStop()
+		})
+	})()
 	coin, err := doSend(address, value, feeSuggestion)
 	releaseWallet()
 	var maybeSent *asset.TxMaybeSentError
@@ -5589,6 +5595,7 @@ func (c *Core) send(pw []byte, assetID uint32, value uint64, address string, sub
 		c.log.Errorf("Error sending %s: %v", unbip(assetID), err)
 		subject, details := c.formatDetails(TopicSendUnclear, unbip(assetID), maybeSent.TxID)
 		c.notify(newSendNote(TopicSendUnclear, subject, details, db.ErrorLevel))
+		c.updateAssetBalance(assetID)
 		return nil, err
 	}
 	if err != nil {

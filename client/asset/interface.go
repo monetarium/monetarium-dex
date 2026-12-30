@@ -275,7 +275,8 @@ const (
 )
 
 // TxMaybeSentError is returned from Send and Withdraw when the broadcast failed
-// and the wallet cannot rule out that the transaction went out, or still will.
+// and the wallet cannot rule out that the transaction went out, or still will. The
+// VAR wallet's FundOrder can return it too, for a split that pays the wallet itself.
 // The caller must not send again before TxID is looked up: a second send may
 // spend other coins, and then both pay.
 type TxMaybeSentError struct {

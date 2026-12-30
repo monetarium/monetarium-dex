@@ -143,6 +143,11 @@ func TestHungSend(t *testing.T) {
 			start = time.Now()
 			rig.shutdown()
 			tDone(t, ended, "the stop waits for a hung send")
+			closing := time.Now()
+			wallet.Disconnect() // as Run does next
+			if waited := time.Since(closing); waited >= sendWait {
+				t.Fatalf("the stop waits for %v more to close the wallet", waited)
+			}
 		} else {
 			tDone(t, tGo(wallet.Disconnect), "Disconnect waits for a hung send")
 		}
