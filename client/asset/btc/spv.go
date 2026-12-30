@@ -49,6 +49,7 @@ type btcSPVWallet struct {
 	dir         string
 
 	// Below fields are populated in Start.
+	walletDB    *openTxDB
 	loader      *wallet.Loader
 	chainClient *stoppableClient
 	cl          *neutrino.ChainService
@@ -114,7 +115,105 @@ type stoppableClient struct {
 	early     []btcutil.Address // requested since the last rescan
 	rescanned bool              // a rescan has started
 	wallet    *wallet.Wallet
+	db        *openTxDB // the wallet's
 	log       dex.Logger
+
+	notesMtx sync.Mutex
+	notesIn  <-chan any // the client's
+	notes    chan any   // what Notifications gives
+	end      context.CancelFunc
+}
+
+// openTxDB is a database that shows its open write transaction.
+type openTxDB struct {
+	walletdb.DB
+	tx walletdb.ReadWriteTx // of the Update that runs, for code that it calls
+}
+
+func (db *openTxDB) Update(f func(walletdb.ReadWriteTx) error, reset func()) error {
+	return db.DB.Update(func(tx walletdb.ReadWriteTx) error {
+		db.tx = tx
+		defer func() { db.tx = nil }()
+		return f(tx)
+	}, reset)
+}
+
+// paysRawKey is whether the script is a P2PK or a bare multisig.
+func paysRawKey(pkScript []byte) bool {
+	class := txscript.GetScriptClass(pkScript)
+	return class == txscript.PubKeyTy || class == txscript.MultiSigTy
+}
+
+// Start is the client's Start, also for Notifications.
+func (c *stoppableClient) Start() error {
+	if err := c.NeutrinoClient.Start(); err != nil {
+		return err
+	}
+	c.notesMtx.Lock()
+	defer c.notesMtx.Unlock()
+	in := c.NeutrinoClient.Notifications()
+	if in == c.notesIn {
+		return nil // was started already
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan any)
+	c.notesIn, c.notes, c.end = in, out, cancel
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case n, ok := <-in:
+				if !ok {
+					return
+				}
+				if block, is := n.(chain.FilteredBlockConnected); is {
+					hideRawKeys(block.RelevantTxs)
+				}
+				select {
+				case out <- n:
+				case <-ctx.Done():
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return nil
+}
+
+// WaitForShutdown is the client's WaitForShutdown, and ends Start's goroutine. The
+// client does not always close its channel.
+func (c *stoppableClient) WaitForShutdown() {
+	c.NeutrinoClient.WaitForShutdown()
+	c.notesMtx.Lock()
+	defer c.notesMtx.Unlock()
+	if c.end != nil {
+		c.end()
+	}
+}
+
+// Notifications is the client's Notifications, with a block's transactions as the
+// wallet can take them.
+func (c *stoppableClient) Notifications() <-chan any {
+	c.notesMtx.Lock()
+	defer c.notesMtx.Unlock()
+	return c.notes
+}
+
+// hideRawKeys empties the scripts that pay a raw public key, so that the wallet reads
+// the transaction by its other outputs and its inputs. It stores SerializedTx, which
+// stays whole.
+func hideRawKeys(recs []*wtxmgr.TxRecord) {
+	for _, rec := range recs {
+		outs := slices.Clone(rec.MsgTx.TxOut) // the block cache has these too
+		for i, out := range outs {
+			if paysRawKey(out.PkScript) {
+				outs[i] = wire.NewTxOut(out.Value, nil)
+			}
+		}
+		rec.MsgTx.TxOut = outs
+	}
 }
 
 // Rescan is the client's Rescan, also for the addresses requested since the last
@@ -167,7 +266,66 @@ func (c *stoppableClient) FilterBlocks(req *chain.FilterBlocksRequest) (*chain.F
 	}
 	withPending := *req
 	withPending.WatchedOutPoints = ops
-	return c.NeutrinoClient.FilterBlocks(&withPending)
+	resp, err := c.NeutrinoClient.FilterBlocks(&withPending)
+	if err != nil || resp == nil {
+		return nil, err
+	}
+	if slices.ContainsFunc(resp.RelevantTxns, func(tx *wire.MsgTx) bool {
+		return slices.ContainsFunc(tx.TxOut, func(out *wire.TxOut) bool { return paysRawKey(out.PkScript) })
+	}) {
+		if err := c.store(req, resp); err != nil {
+			return nil, fmt.Errorf("error storing the transactions of block %d: %w", resp.BlockMeta.Height, err)
+		}
+	}
+	return resp, nil
+}
+
+// store puts the found transactions of a block in the wallet's database, in the
+// write that the wallet has open. The wallet does nothing more for one that is
+// there, so it does not come to the outputs that pay a raw public key.
+func (c *stoppableClient) store(req *chain.FilterBlocksRequest, resp *chain.FilterBlocksResponse) error {
+	if c.db.tx == nil {
+		return errors.New("the wallet has no open write")
+	}
+	change := make(map[string]bool, len(req.InternalAddrs))
+	for _, addr := range req.InternalAddrs {
+		change[addr.String()] = true
+	}
+	txNs, addrNs := c.db.tx.ReadWriteBucket(wTxMgrBkt), c.db.tx.ReadBucket(wAddrMgrBkt)
+	for _, tx := range resp.RelevantTxns {
+		rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, resp.BlockMeta.Time)
+		if err != nil {
+			return err
+		}
+		if exists, err := c.wallet.TxStore.InsertTxCheckIfExists(txNs, rec, &resp.BlockMeta); err != nil {
+			return err
+		} else if exists {
+			continue
+		}
+		for i, out := range tx.TxOut {
+			_, addrs, _, err := txscript.ExtractPkScriptAddrs(out.PkScript, c.wallet.ChainParams())
+			if err != nil || len(addrs) != 1 || paysRawKey(out.PkScript) {
+				continue
+			}
+			// A restored wallet does not have the address yet.
+			_, found := resp.FoundOutPoints[wire.OutPoint{Hash: rec.Hash, Index: uint32(i)}]
+			internal := change[addrs[0].String()]
+			if !found {
+				ma, err := c.wallet.Manager.Address(addrNs, addrs[0])
+				if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				internal = ma.Internal()
+			}
+			if err := c.wallet.TxStore.AddCredit(txNs, rec, &resp.BlockMeta, uint32(i), internal); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // withPendingCoins returns ops and what the wallet's pending transactions spend: its
@@ -440,9 +598,8 @@ func (w *btcSPVWallet) Start() (SPVService, error) {
 	errCloser.Add(neutrinoLog.Close)
 
 	// timeout and recoverWindow arguments borrowed from btcwallet directly.
-	w.loader = wallet.NewLoader(w.chainParams, w.dir, true, dbTimeout, recoveryWindow)
-
-	exists, err := w.loader.WalletExists()
+	walletExists := wallet.NewLoader(w.chainParams, w.dir, true, dbTimeout, recoveryWindow).WalletExists
+	exists, err := walletExists()
 	if err != nil {
 		return nil, fmt.Errorf("error verifying wallet existence: %v", err)
 	}
@@ -454,6 +611,16 @@ func (w *btcSPVWallet) Start() (SPVService, error) {
 	}
 
 	w.log.Debug("Starting native BTC wallet...")
+	db, err := walletdb.Open("bdb", filepath.Join(w.dir, wallet.WalletDBName), true, dbTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("couldn't open the wallet's database: %w", err)
+	}
+	w.walletDB = &openTxDB{DB: db}
+	errCloser.Add(w.walletDB.Close)
+	w.loader, err = wallet.NewLoaderWithDB(w.chainParams, recoveryWindow, w.walletDB, walletExists)
+	if err != nil {
+		return nil, err
+	}
 	btcw, err := w.loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase), false)
 	if err != nil {
 		return nil, fmt.Errorf("couldn't load wallet: %w", err)
@@ -499,7 +666,7 @@ func (w *btcSPVWallet) Start() (SPVService, error) {
 	peerManager := NewSPVPeerManager(&btcChainService{w.cl}, defaultPeers, w.dir, w.log, w.chainParams.DefaultPort)
 	w.peerManager = peerManager
 
-	w.chainClient = &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(w.chainParams, w.cl), headers: w.headers, wallet: btcw, log: w.log}
+	w.chainClient = &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(w.chainParams, w.cl), headers: w.headers, wallet: btcw, db: w.walletDB, log: w.log}
 	w.Wallet = btcw
 
 	if err = w.chainClient.Start(); err != nil { // lazily starts connmgr
@@ -584,6 +751,9 @@ func (w *btcSPVWallet) Stop() {
 	w.headers.stopped.Store(true) // or UnloadWallet waits for a running rescan
 	if err := w.loader.UnloadWallet(); err != nil {
 		w.log.Errorf("UnloadWallet error: %v", err)
+	}
+	if err := w.walletDB.Close(); err != nil {
+		w.log.Errorf("error closing the wallet's database: %v", err)
 	}
 	if w.chainClient != nil {
 		w.log.Trace("Stopping neutrino client chain interface")
