@@ -28,6 +28,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,7 +77,10 @@ const (
 	defaultAcctName    = "default"
 )
 
-var wAddrMgrBkt = []byte("waddrmgr")
+var (
+	wAddrMgrBkt = []byte("waddrmgr")
+	wTxMgrBkt   = []byte("wtxmgr")
+)
 
 // BTCWallet is roughly the (btcwallet/wallet.*Wallet) interface, with some
 // additional required methods added.
@@ -258,6 +263,27 @@ func (w *spvWallet) RawRequest(ctx context.Context, method string, params []json
 
 func (w *spvWallet) OwnsAddress(addr btcutil.Address) (bool, error) {
 	return w.wallet.HaveAddress(addr)
+}
+
+// SwapLabeler is a BTCWallet that keeps, with the ID of a swap transaction, the
+// time after which it does not send it again.
+type SwapLabeler interface {
+	LabelSwap(txHash *chainhash.Hash, until time.Time) error
+}
+
+const swapLabel = "swap until "
+
+// SwapLabel is the label of a swap transaction that is sent until the time.
+func SwapLabel(until time.Time) string {
+	return swapLabel + strconv.FormatInt(until.Unix(), 10)
+}
+
+// LateSwap is whether the label is of a swap transaction whose time to be sent
+// ended longer ago than by.
+func LateSwap(label string, by time.Duration) bool {
+	stamp, is := strings.CutPrefix(label, swapLabel)
+	until, err := strconv.ParseInt(stamp, 10, 64)
+	return is && err == nil && time.Since(time.Unix(until, 0)) > by
 }
 
 func (w *spvWallet) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) {
@@ -471,7 +497,8 @@ func (w *spvWallet) SyncStatus() (*asset.SyncStatus, error) {
 	}, nil
 }
 
-// ownsInputs determines if we own the inputs of the tx.
+// ownsInputs determines if we own the inputs of the tx. The outputs of a late swap,
+// which may never be mined, are not to be spent either.
 func (w *spvWallet) ownsInputs(txid string) bool {
 	txHash, err := chainhash.NewHashFromStr(txid)
 	if err != nil {
@@ -481,6 +508,9 @@ func (w *spvWallet) ownsInputs(txid string) bool {
 	txDetails, err := w.wallet.WalletTransaction(txHash)
 	if err != nil {
 		w.log.Warnf("walletTransaction(%v) error: %v", txid, err)
+		return false
+	}
+	if LateSwap(txDetails.Label, 0) {
 		return false
 	}
 

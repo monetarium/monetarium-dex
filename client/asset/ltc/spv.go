@@ -223,24 +223,38 @@ func (c *stoppableClient) pending() (txs []ltcwtxmgr.TxDetails, err error) {
 	return txs, err
 }
 
+// LabelSwap is the LTC version of btc's.
+func (w *ltcSPVWallet) LabelSwap(txHash *chainhash.Hash, until time.Time) error {
+	return walletdb.Update(w.Database(), func(tx walletdb.ReadWriteTx) error {
+		return w.TxStore.PutTxLabel(tx.ReadWriteBucket(wtxmgrNamespace), ltcchainhash.Hash(*txHash), btc.SwapLabel(until))
+	})
+}
+
 // SendRawTransaction is the LTC version of btc's.
 func (c *stoppableClient) SendRawTransaction(tx *ltcwire.MsgTx, allowHighFees bool) (*ltcchainhash.Hash, error) {
+	hash := tx.TxHash()
+	if details, _ := wallet.UnstableAPI(c.wallet).TxDetails(&hash); details != nil && btc.LateSwap(details.Label, 0) {
+		if btc.LateSwap(details.Label, btc.MempoolExpiry) && deletable(details) {
+			return nil, fmt.Errorf("swap %s is out of time", hash)
+		}
+		c.log.Infof("Swap %s is not sent again after its lock time", hash)
+		return &hash, nil
+	}
 	txHash, err := c.NeutrinoClient.SendRawTransaction(tx, allowHighFees)
 	if err == nil {
 		return txHash, nil
 	}
-	hash := tx.TxHash()
 	details, dbErr := wallet.UnstableAPI(c.wallet).TxDetails(&hash)
 	if dbErr == nil && (details == nil || deletable(details)) {
 		return nil, err
 	}
-	c.log.Warnf("Transaction %s stays pending, and will be sent again: %v", hash, err)
+	c.log.Warnf("Transaction %s stays pending: %.200q", hash, err)
 	return &hash, nil
 }
 
 // deletable is the LTC version of btc's.
 func deletable(tx *ltcwtxmgr.TxDetails) bool {
-	return tx.Block.Height < 0 && len(tx.Debits) == 0 && tx.MsgTx.LockTime == 0 &&
+	return tx.Block.Height < 0 && (len(tx.Debits) == 0 && tx.MsgTx.LockTime == 0 || btc.LateSwap(tx.Label, 0)) &&
 		!slices.ContainsFunc(tx.Credits, func(c ltcwtxmgr.CreditRecord) bool { return c.Spent })
 }
 
@@ -264,7 +278,7 @@ func (c *stoppableClient) resendPending(interval time.Duration) {
 		}
 		last = tx.TxHash()
 		if _, err := c.NeutrinoClient.SendRawTransaction(tx, false); err != nil {
-			c.log.Warnf("Pending transaction %s was not taken, and will be sent again: %v", last, err)
+			c.log.Warnf("Pending transaction %s was not taken, and will be sent again: %.200q", last, err)
 		}
 	}
 }
@@ -285,6 +299,9 @@ func (c *stoppableClient) nextPending(after ltcchainhash.Hash) (next *ltcwire.Ms
 		tx := &pending[i]
 		if len(tx.Debits) == 0 && !btc.SpendsDEXScript(tx.MsgTx.TxIn[0].Witness) {
 			continue // only pays the wallet
+		}
+		if btc.LateSwap(tx.Label, 0) {
+			continue
 		}
 		if bytes.Compare(tx.Hash[:], after[:]) > 0 {
 			return &tx.MsgTx
@@ -917,7 +934,7 @@ func (w *ltcSPVWallet) RescanAsync() error {
 // information.
 func (w *ltcSPVWallet) ForceRescan() {
 	w.log.Info("Dropping transaction history to perform full rescan...")
-	err := w.dropTransactionHistory()
+	err := wallet.DropTransactionHistory(w.Database(), true) // the comment on btc's says why the labels stay
 	if err != nil {
 		w.log.Errorf("Failed to drop wallet transaction history: %v", err)
 		// Continue to attempt restarting the wallet anyway.
@@ -930,52 +947,6 @@ func (w *ltcSPVWallet) ForceRescan() {
 	if err != nil {
 		w.log.Errorf("Failed to reset wallet manager sync height: %v", err)
 	}
-}
-
-// dropTransactionHistory drops the transaction history. It is based off of the
-// dropwtxmgr utility in the ltcwallet repo.
-func (w *ltcSPVWallet) dropTransactionHistory() error {
-	w.log.Info("Dropping wallet transaction history")
-
-	return walletdb.Update(w.Database(), func(tx walletdb.ReadWriteTx) error {
-		err := tx.DeleteTopLevelBucket(wtxmgrNamespace)
-		if err != nil && err != walletdb.ErrBucketNotFound {
-			return err
-		}
-		ns, err := tx.CreateTopLevelBucket(wtxmgrNamespace)
-		if err != nil {
-			return err
-		}
-		err = ltcwtxmgr.Create(ns)
-		if err != nil {
-			return err
-		}
-
-		ns = tx.ReadWriteBucket(waddrmgrNamespace)
-		birthdayBlock, err := ltcwaddrmgr.FetchBirthdayBlock(ns)
-		if err != nil {
-			fmt.Println("Wallet does not have a birthday block " +
-				"set, falling back to rescan from genesis")
-
-			startBlock, err := ltcwaddrmgr.FetchStartBlock(ns)
-			if err != nil {
-				return err
-			}
-			return ltcwaddrmgr.PutSyncedTo(ns, startBlock)
-		}
-
-		// We'll need to remove our birthday block first because it
-		// serves as a barrier when updating our state to detect reorgs
-		// due to the wallet not storing all block hashes of the chain.
-		if err := ltcwaddrmgr.DeleteBirthdayBlock(ns); err != nil {
-			return err
-		}
-
-		if err := ltcwaddrmgr.PutSyncedTo(ns, &birthdayBlock); err != nil {
-			return err
-		}
-		return ltcwaddrmgr.PutBirthdayBlock(ns, birthdayBlock)
-	})
 }
 
 func (w *ltcSPVWallet) WalletTransaction(txHash *chainhash.Hash) (*wtxmgr.TxDetails, error) {
@@ -1023,6 +994,7 @@ func (w *ltcSPVWallet) WalletTransaction(txHash *chainhash.Hash) (*wtxmgr.TxDeta
 		},
 		Credits: credits,
 		Debits:  debits,
+		Label:   txDetails.Label,
 	}, nil
 }
 

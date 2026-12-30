@@ -219,30 +219,53 @@ func (c *stoppableClient) pending() (txs []wtxmgr.TxDetails, err error) {
 	return txs, err
 }
 
+// MempoolExpiry is how long nodes keep a transaction that is not mined.
+const MempoolExpiry = 14 * 24 * time.Hour
+
+// LabelSwap stores the time until which the swap transaction is sent. It is called
+// before the wallet has the transaction.
+func (w *btcSPVWallet) LabelSwap(txHash *chainhash.Hash, until time.Time) error {
+	return walletdb.Update(w.Database(), func(tx walletdb.ReadWriteTx) error {
+		return w.TxStore.PutTxLabel(tx.ReadWriteBucket(wTxMgrBkt), *txHash, SwapLabel(until))
+	})
+}
+
 // SendRawTransaction is the client's SendRawTransaction, but gives no error for a
 // transaction that the wallet must not delete. It gives the error for one that the
 // wallet does not have, and for a deletable one: core sees that its redemption is
 // gone, and redeems again at the fee rate of that time.
+//
+// A swap past its lock time is not sent again. It stays pending while nodes may
+// still have it. After that it gets an error too, or it would hold its coins for
+// good.
 func (c *stoppableClient) SendRawTransaction(tx *wire.MsgTx, allowHighFees bool) (*chainhash.Hash, error) {
+	hash := tx.TxHash()
+	if details, _ := wallet.UnstableAPI(c.wallet).TxDetails(&hash); details != nil && LateSwap(details.Label, 0) {
+		if LateSwap(details.Label, MempoolExpiry) && deletable(details) {
+			return nil, fmt.Errorf("swap %s is out of time", hash)
+		}
+		c.log.Infof("Swap %s is not sent again after its lock time", hash)
+		return &hash, nil
+	}
 	txHash, err := c.NeutrinoClient.SendRawTransaction(tx, allowHighFees)
 	if err == nil {
 		return txHash, nil
 	}
-	hash := tx.TxHash()
 	details, dbErr := wallet.UnstableAPI(c.wallet).TxDetails(&hash)
 	if dbErr == nil && (details == nil || deletable(details)) {
 		return nil, err
 	}
-	c.log.Warnf("Transaction %s stays pending, and will be sent again: %v", hash, err)
+	c.log.Warnf("Transaction %s stays pending: %.200q", hash, err)
 	return &hash, nil
 }
 
 // deletable is whether the wallet may delete the transaction, as it may a redemption
 // or a counterparty's contract: it is not in a block, spends no coin of the wallet,
 // has no lock time, as a refund has, and no output of it that is the wallet's is
-// spent, as that spend would be deleted too.
+// spent, as that spend would be deleted too. It may also delete a swap past its lock
+// time, if that has no such output.
 func deletable(tx *wtxmgr.TxDetails) bool {
-	return tx.Block.Height < 0 && len(tx.Debits) == 0 && tx.MsgTx.LockTime == 0 &&
+	return tx.Block.Height < 0 && (len(tx.Debits) == 0 && tx.MsgTx.LockTime == 0 || LateSwap(tx.Label, 0)) &&
 		!slices.ContainsFunc(tx.Credits, func(c wtxmgr.CreditRecord) bool { return c.Spent })
 }
 
@@ -269,7 +292,7 @@ func (c *stoppableClient) resendPending(interval time.Duration) {
 		}
 		last = tx.TxHash()
 		if _, err := c.NeutrinoClient.SendRawTransaction(tx, false); err != nil {
-			c.log.Warnf("Pending transaction %s was not taken, and will be sent again: %v", last, err)
+			c.log.Warnf("Pending transaction %s was not taken, and will be sent again: %.200q", last, err)
 		}
 	}
 }
@@ -292,6 +315,9 @@ func (c *stoppableClient) nextPending(after chainhash.Hash) (next *wire.MsgTx) {
 		tx := &pending[i]
 		if len(tx.Debits) == 0 && !SpendsDEXScript(tx.MsgTx.TxIn[0].Witness) {
 			continue // only pays the wallet
+		}
+		if LateSwap(tx.Label, 0) {
+			continue
 		}
 		if bytes.Compare(tx.Hash[:], after[:]) > 0 {
 			return &tx.MsgTx
@@ -620,7 +646,7 @@ func (w *btcSPVWallet) ForceRescan() {
 	wdb := w.Wallet.Database()
 
 	w.log.Info("Dropping transaction history to perform full rescan...")
-	err := wallet.DropTransactionHistory(wdb, false)
+	err := wallet.DropTransactionHistory(wdb, true) // with the labels: core may send an unsent swap again
 	if err != nil {
 		w.log.Errorf("Failed to drop wallet transaction history: %v", err)
 		// Continue to attempt restarting the wallet anyway.

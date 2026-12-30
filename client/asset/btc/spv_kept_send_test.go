@@ -3,8 +3,10 @@
 package btc
 
 import (
+	"bytes"
 	"net"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -123,7 +125,7 @@ type tKeptRig struct {
 	addr   btcutil.Address
 	coins  *wire.MsgTx
 	blocks []*wire.MsgBlock
-	spent  [][]byte // scripts of the coins that the blocks spend
+	spent  [][]byte // scripts of what the blocks spend, if not the wallet's coins
 }
 
 func newKeptRig(t *testing.T, resend time.Duration) *tKeptRig {
@@ -149,6 +151,7 @@ func newKeptRig(t *testing.T, resend time.Duration) *tKeptRig {
 	r.w.Stop()
 	r.coins = wire.NewMsgTx(2)
 	r.coins.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: chainhash.Hash{1}}, nil, nil))
+	r.coins.AddTxOut(wire.NewTxOut(1e8, []byte{0x51})) // not the wallet's
 	for range tCoins {
 		r.coins.AddTxOut(wire.NewTxOut(1e8, payTo(t, r.addr)))
 	}
@@ -224,7 +227,11 @@ func (r *tKeptRig) writeHeaders(dir string, blocks []*wire.MsgBlock) {
 func (r *tKeptRig) serve(cl *neutrino.ChainService) {
 	r.Helper()
 	for i, b := range r.blocks {
-		filter, err := builder.BuildBasicFilter(b, append(r.spent, r.coins.TxOut[0].PkScript)) // as if each block spends them all
+		spent := r.spent // as if each block spends them all
+		if spent == nil {
+			spent = [][]byte{r.coins.TxOut[1].PkScript}
+		}
+		filter, err := builder.BuildBasicFilter(b, spent)
 		if err != nil {
 			r.Fatal(err)
 		}
@@ -276,7 +283,7 @@ func (r *tKeptRig) connect(peers ...*tPeer) {
 // spend makes a transaction that spends a coin and pays the wallet nothing.
 func (r *tKeptRig) spend(coin uint32, value int64) *wire.MsgTx {
 	hash := r.coins.TxHash()
-	return tKeptTx(wire.NewOutPoint(&hash, coin), nil, value, []byte{0x51})
+	return tKeptTx(wire.NewOutPoint(&hash, coin+1), nil, value, []byte{0x51})
 }
 
 func tKeptTx(spends *wire.OutPoint, witness [][]byte, value int64, pkScript []byte) *wire.MsgTx {
@@ -352,26 +359,32 @@ func TestSentTxStaysPending(t *testing.T) {
 	r.checkPending(tx, 4)
 }
 
-// TestPendingTxSentAgain checks that a refused transaction is sent again, to a peer
-// that the wallet connects to later.
+// TestPendingTxSentAgain checks that refused transactions are sent again in turn, to
+// a peer that the wallet connects to later.
 func TestPendingTxSentAgain(t *testing.T) {
 	r := newKeptRig(t, time.Second)
 	r.connect(refusing(tInvalid, true))
-	tx := r.spend(0, 5e7)
-	if err := r.send(tx); err != nil {
-		t.Fatal(err)
+	want := make(map[chainhash.Hash]*wire.MsgTx)
+	for i := range uint32(2) {
+		tx := r.spend(i, 5e7)
+		if err := r.send(tx); err != nil {
+			t.Fatal(err)
+		}
+		want[tx.TxHash()] = tx
 	}
 	later := &tPeer{asks: true}
 	r.connect(later)
-	select {
-	case got := <-later.taken:
-		if got.TxHash() != tx.TxHash() {
-			t.Fatalf("sent %s, want %s", got.TxHash(), tx.TxHash())
+	for timeout := time.After(30 * time.Second); len(want) > 0; {
+		select {
+		case got := <-later.taken:
+			if tx := want[got.TxHash()]; tx != nil {
+				r.checkPending(tx, 2)
+				delete(want, got.TxHash())
+			}
+		case <-timeout:
+			t.Fatalf("%d not sent again", len(want))
 		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("not sent again")
 	}
-	r.checkPending(tx, 1)
 }
 
 // TestPendingTxAtStart checks that a transaction which is still pending at the
@@ -382,6 +395,7 @@ func TestPendingTxAtStart(t *testing.T) {
 	r := newKeptRig(t, tNever)
 	r.connect(&tPeer{asks: true})
 	txs := []*wire.MsgTx{r.spend(0, 5e7), r.spend(1, 5e7)}
+	txs[1].AddTxIn(r.spend(2, 0).TxIn[0])
 	for _, tx := range txs {
 		if err := r.send(tx); err != nil {
 			t.Fatal(err)
@@ -401,12 +415,12 @@ func TestPendingTxAtStart(t *testing.T) {
 	}
 	time.Sleep(3 * time.Second)
 	for _, tx := range txs {
-		r.checkPending(tx, 2)
+		r.checkPending(tx, 3)
 	}
 
 	r.w.Stop()
-	other := r.spend(1, 4e7)
-	r.mine(txs[0], other)
+	other := r.spend(2, 4e7)
+	r.mine(txs[0], other, r.spend(3, 5e7)) // the last by another copy of the wallet
 	r.start()
 	r.sync()
 	if h := r.height(txs[0]); h != 2 {
@@ -418,28 +432,39 @@ func TestPendingTxAtStart(t *testing.T) {
 	if h := r.height(txs[1]); h != -2 {
 		t.Errorf("height %d of a transaction whose coin is spent", h)
 	}
-	r.checkBalance(2)
+	r.checkBalance(3)
 }
 
-// TestLostRefundAtStart checks that a pending refund ends at the wallet's next start
-// if a block has the redemption of its contract.
+// TestLostRefundAtStart checks that a pending refund, and a pending redemption of two
+// contracts, end at the wallet's next start if a block has another spend of a contract.
 func TestLostRefundAtStart(t *testing.T) {
 	r := newKeptRig(t, tNever)
 	r.connect(&tPeer{asks: true})
-	_, refund, _ := r.tDEXTxs()
-	if err := r.send(refund); err != nil {
-		t.Fatal(err)
+	redeem, refund, _ := r.tDEXTxs()
+	second, _, _ := r.tDEXTxs()
+	second.TxIn[0].PreviousOutPoint.Index = 1
+	redeem.AddTxIn(second.TxIn[0])
+	pending := []*wire.MsgTx{redeem, refund}
+	var won []*wire.MsgTx
+	for _, tx := range pending {
+		if err := r.send(tx); err != nil {
+			t.Fatal(err)
+		}
+		in := tx.TxIn[len(tx.TxIn)-1]
+		script := chainhash.HashB(in.Witness[len(in.Witness)-1])
+		if tx == redeem { // its script alone must make the wallet fetch the block
+			r.spent = [][]byte{append([]byte{0, 32}, script...)} // P2WSH
+		}
+		won = append(won, tKeptTx(&in.PreviousOutPoint, nil, 1e6, []byte{0x51}))
 	}
 	r.w.Stop()
-	in := refund.TxIn[0]
-	script := chainhash.HashB(in.Witness[len(in.Witness)-1])
-	r.spent = append(r.spent, append([]byte{0, 32}, script...)) // P2WSH
-	redeem := tKeptTx(&in.PreviousOutPoint, nil, 1e6, []byte{0x51})
-	r.mine(redeem)
+	r.mine(won...)
 	r.start()
 	r.sync()
-	if got, lost := r.height(redeem), r.height(refund); got != 2 || lost != -2 {
-		t.Fatalf("redemption at height %d, refund at %d", got, lost)
+	for i, tx := range pending {
+		if got, lost := r.height(won[i]), r.height(tx); got != 2 || lost != -2 {
+			t.Errorf("%d: the other spend at height %d, ours at %d", i, got, lost)
+		}
 	}
 	r.checkBalance(0)
 }
@@ -544,6 +569,36 @@ func TestRefusedDEXTxs(t *testing.T) {
 	}
 }
 
+// TestRedeemSpentMeanwhile checks that a refused redemption stays pending if its
+// output was spent before the refusal came, as that spend would go too.
+func TestRedeemSpentMeanwhile(t *testing.T) {
+	r := newKeptRig(t, tNever)
+	r.connect(&tPeer{}, refusing(tInvalid, true)) // the silent one delays the answer
+	redeem, _, _ := r.tDEXTxs()
+	if err := r.send(redeem); err != nil {
+		t.Fatal(err)
+	}
+	hash := redeem.TxHash()
+	spend := tKeptTx(wire.NewOutPoint(&hash, 0), nil, 5e5, []byte{0x51})
+	if err := r.send(spend); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(11 * time.Second) // both answers
+	if got, spent := r.height(redeem), r.height(spend); got != -1 || spent != -1 {
+		t.Fatalf("redemption at height %d, the spend of its output at %d", got, spent)
+	}
+}
+
+// tFirst changes the transaction until its hash sorts before those of the others.
+func tFirst(tx *wire.MsgTx, others ...*wire.MsgTx) {
+	for slices.ContainsFunc(others, func(other *wire.MsgTx) bool {
+		a, b := tx.TxHash(), other.TxHash()
+		return bytes.Compare(a[:], b[:]) >= 0
+	}) {
+		tx.TxOut[0].Value--
+	}
+}
+
 // TestNextPending checks that the pending transactions which the wallet or a trade
 // has sent get their turns, and that one which only pays the wallet does not.
 func TestNextPending(t *testing.T) {
@@ -556,7 +611,9 @@ func TestNextPending(t *testing.T) {
 	payment := tKeptTx(&wire.OutPoint{Hash: chainhash.Hash{6}}, [][]byte{randBytes(72), randBytes(33)}, 1e6, payTo(t, r.addr))
 	payment.LockTime = 1
 	want := make(map[chainhash.Hash]bool)
-	for _, tx := range []*wire.MsgTx{r.spend(0, 5e7), redeem, refund, bondRefund, payment} {
+	send := r.spend(0, 5e7)
+	tFirst(payment, send, redeem, refund, bondRefund)
+	for _, tx := range []*wire.MsgTx{send, redeem, refund, bondRefund, payment} {
 		if err := r.w.PublishTransaction(tx, ""); err != nil {
 			t.Fatal(err)
 		}
@@ -585,6 +642,15 @@ func TestNextPending(t *testing.T) {
 // pending transactions, if those cannot be read.
 func TestPendingReadError(t *testing.T) {
 	w := tEmptyWallet(t, &chaincfg.RegressionNetParams)
+	label := func() error { return (&btcSPVWallet{Wallet: w}).LabelSwap(&chainhash.Hash{}, time.Now()) }
+	if err := walletdb.Update(w.Database(), func(tx walletdb.ReadWriteTx) error {
+		return tx.ReadWriteBucket([]byte("wtxmgr")).Put([]byte("l"), []byte{1}) // in the place of the labels
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := label(); err == nil {
+		t.Error("no error for a label that is not stored")
+	}
 	if err := w.Database().Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -594,6 +660,9 @@ func TestPendingReadError(t *testing.T) {
 	}
 	if err := c.Rescan(chaincfg.RegressionNetParams.GenesisHash, nil, nil); err == nil || c.rescanned {
 		t.Errorf("rescanned %t, error %v", c.rescanned, err)
+	}
+	if err := label(); err == nil {
+		t.Error("no error from LabelSwap")
 	}
 }
 
@@ -624,6 +693,13 @@ func TestDeletable(t *testing.T) {
 		{"in a block", func(tx *wtxmgr.TxDetails) { tx.Block.Height = 0 }, false},
 		{"spends a coin", func(tx *wtxmgr.TxDetails) { tx.Debits = make([]wtxmgr.DebitRecord, 1) }, false},
 		{"refund", func(tx *wtxmgr.TxDetails) { tx.MsgTx.LockTime = 1 }, false},
+		{"late swap", func(tx *wtxmgr.TxDetails) {
+			tx.Debits, tx.Label = make([]wtxmgr.DebitRecord, 1), SwapLabel(time.Now().Add(-time.Minute))
+		}, true},
+		{"late swap in a block", func(tx *wtxmgr.TxDetails) { tx.Block.Height, tx.Label = 0, SwapLabel(time.Now().Add(-time.Minute)) }, false},
+		{"late swap, its change is spent", func(tx *wtxmgr.TxDetails) {
+			tx.Credits[0].Spent, tx.Label = true, SwapLabel(time.Now().Add(-time.Minute))
+		}, false},
 		{"its output is spent", func(tx *wtxmgr.TxDetails) { tx.Credits[1].Spent = true }, false},
 	} {
 		tx := &wtxmgr.TxDetails{Credits: make([]wtxmgr.CreditRecord, 2)}

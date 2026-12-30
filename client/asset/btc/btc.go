@@ -5,6 +5,7 @@ package btc
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3937,6 +3939,19 @@ func (btc *baseWallet) Swap(swaps *asset.Swaps) ([]asset.Receipt, asset.Coin, ui
 	var changeCoin asset.Coin
 	if change != nil {
 		changeCoin = change
+	}
+
+	// After the first lock time a swap must not go out: the counterparty of a
+	// taker's could then take it and refund its own.
+	until := time.Unix(int64(slices.MinFunc(swaps.Contracts, func(a, b *asset.Contract) int {
+		return cmp.Compare(a.LockTime, b.LockTime)
+	}).LockTime), 0)
+	if w, is := btc.node.(*spvWallet); is && time.Now().Before(until) {
+		if w, is := w.wallet.(SwapLabeler); is {
+			if err := w.LabelSwap(txHash, until); err != nil {
+				return nil, nil, 0, fmt.Errorf("error storing the lock time of swap tx %s: %w", txHash, err)
+			}
+		}
 	}
 
 	if swaps.BeforeSend != nil {
