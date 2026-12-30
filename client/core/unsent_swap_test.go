@@ -204,6 +204,9 @@ func (w *tNetWallet) ReturnCoins(coins asset.Coins) error {
 }
 
 func (w *tNetWallet) Refund(coinID, contract dex.Bytes, _ uint64) (dex.Bytes, error) {
+	if w.refundErr != nil {
+		return nil, w.refundErr
+	}
 	tx := w.find(coinID)
 	if tx == nil || !tx.out {
 		return nil, asset.CoinNotFoundError
@@ -1253,6 +1256,40 @@ func TestUnsentSwapFoundLate(t *testing.T) {
 	if a.match.MetaData.Proof.UnsentSwap != nil || !w.locked[input] || len(a.tracker.unsentInputs) != 0 {
 		t.Fatalf("input locked %t, %d known", w.locked[input], len(a.tracker.unsentInputs))
 	}
+}
+
+// TestMatchSwapUnsent checks that an order's match says that our swap is not sent,
+// from the failed send, also over a restart, until the wallet has the transaction
+// or the match is given up.
+func TestMatchSwapUnsent(t *testing.T) {
+	bothSides(t, func(t *testing.T, side order.MatchSide) {
+		for _, sent := range []bool{true, false} {
+			a, w, _ := newTNetAudit(t, side)
+			a.inits()
+			check := func(when string, want bool) {
+				t.Helper()
+				match := a.tracker.coreOrder().Matches[0]
+				if match.SwapUnsent != want || (match.Swap != nil) != (when != "before the send") {
+					t.Fatalf("%s: unsent %t, want %t; swap %v", when, match.SwapUnsent, want, match.Swap)
+				}
+			}
+			check("before the send", false)
+			w.set(false, false, errors.New("test error"))
+			a.rig.core.tick(a.tracker)
+			check("after a failed send", true)
+			a.restartOrder(t)
+			check("after a restart", true)
+			if sent {
+				w.set(true, true, nil)
+				a.tryAgain(t)
+				check("sent", false)
+				continue
+			}
+			a.matchedAgo(unsentSwapWait + 48*time.Hour)
+			a.tryAgain(t)
+			check("given up", false)
+		}
+	})
 }
 
 // TestUnsentSwapDropped checks that no lock is left of a swap that has not got out

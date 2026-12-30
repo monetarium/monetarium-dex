@@ -66,6 +66,8 @@ type xcWallet struct {
 	hookedUp   bool
 	syncStatus *asset.SyncStatus
 	disabled   bool
+	closing    bool            // since Disconnect began, until connected again
+	sends      *sync.WaitGroup // see holdOpen
 
 	// When wallets are being reconfigured and especially when the wallet type
 	// or host is being changed, we want to suppress "walletstate" notes to
@@ -452,18 +454,49 @@ func (w *xcWallet) Connect() error {
 	}
 	w.feeRate() // prime the feeState
 	w.hookedUp = true
+	w.closing, w.sends = false, nil
 	w.syncStatus = ss
 	ready = true
 
 	return nil
 }
 
+// sendWait is how long a send under way holds up the close of its wallet, and the
+// stop of core.
+var sendWait = 10 * time.Second
+
+// holdOpen keeps Disconnect from closing the wallet in the middle of a send, until
+// release is called or sendWait has passed. It returns an error once Disconnect
+// has begun. A token's send does not hold the wallet of its parent.
+func (w *xcWallet) holdOpen() (release func(), err error) {
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
+	if w.closing || !w.hookedUp {
+		return nil, fmt.Errorf("%s: %w", unbip(w.AssetID), asset.ErrConnectionDown)
+	}
+	if w.sends == nil {
+		w.sends = new(sync.WaitGroup)
+	}
+	w.sends.Add(1)
+	return w.sends.Done, nil
+}
+
 // Disconnect calls the dex.Connector's Disconnect method and sets the
-// xcWallet.hookedUp flag to false.
+// xcWallet.hookedUp flag to false. It waits for a send under way, see holdOpen.
 func (w *xcWallet) Disconnect() {
 	// Disabled wallet is already disconnected.
 	if w.isDisabled() {
 		return
+	}
+	w.mtx.Lock()
+	w.closing = true
+	sends := w.sends
+	w.mtx.Unlock()
+	if sends != nil {
+		wait := func() error { sends.Wait(); return nil }
+		if err := runWithTimeout(wait, sendWait); err != nil {
+			w.log.Errorf("Closing the %s wallet in the middle of a send", unbip(w.AssetID))
+		}
 	}
 	w.connector.Disconnect()
 	w.mtx.Lock()

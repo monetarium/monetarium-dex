@@ -5559,16 +5559,44 @@ func (c *Core) send(pw []byte, assetID uint32, value uint64, address string, sub
 		return nil, err
 	}
 
-	var coin asset.Coin
 	feeSuggestion := feeRate()
-	if !subtract {
-		coin, err = wallet.Wallet.Send(address, value, feeSuggestion)
-	} else {
-		if withdrawer, isWithdrawer := wallet.Wallet.(asset.Withdrawer); isWithdrawer {
-			coin, err = withdrawer.Withdraw(address, value, feeSuggestion)
-		} else {
+	doSend := wallet.Wallet.Send
+	if subtract {
+		withdrawer, isWithdrawer := wallet.Wallet.(asset.Withdrawer)
+		if !isWithdrawer {
 			return nil, fmt.Errorf("wallet does not support subtracting network fee from withdraw amount")
 		}
+		doSend = withdrawer.Withdraw
+	}
+
+	// Neither stop nor close the wallet in the middle of the send: its outcome would
+	// not be known. But a node may never answer, so do not hold the stop for long.
+	releaseStop, err := c.holdStop()
+	if err != nil {
+		return nil, err
+	}
+	releaseStop = sync.OnceFunc(releaseStop)
+	defer releaseStop()
+	releaseWallet, err := wallet.holdOpen()
+	if err != nil {
+		return nil, err
+	}
+	releaseWallet = sync.OnceFunc(releaseWallet)
+	defer context.AfterFunc(c.ctx, func() {
+		time.AfterFunc(sendWait, func() {
+			releaseWallet() // first, since the stop closes the wallet next
+			releaseStop()
+		})
+	})()
+	coin, err := doSend(address, value, feeSuggestion)
+	releaseWallet()
+	var maybeSent *asset.TxMaybeSentError
+	if errors.As(err, &maybeSent) {
+		c.log.Errorf("Error sending %s: %v", unbip(assetID), err)
+		subject, details := c.formatDetails(TopicSendUnclear, unbip(assetID), maybeSent.TxID)
+		c.notify(newSendNote(TopicSendUnclear, subject, details, db.ErrorLevel))
+		c.updateAssetBalance(assetID)
+		return nil, err
 	}
 	if err != nil {
 		subject, details := c.formatDetails(TopicSendError, unbip(assetID), err)
@@ -7862,7 +7890,7 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 			var needsAuditInfo bool
 			var counterSwap []byte
 			if match.Side == order.Maker {
-				if match.Status < order.MakerSwapCast {
+				if match.Status < order.MakerSwapCast && !match.MetaData.Proof.IsRevoked() {
 					matchesNeedingCoins = append(matchesNeedingCoins, match)
 				}
 				if match.Status >= order.TakerSwapCast && match.Status < order.MatchConfirmed {
@@ -7874,7 +7902,7 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 					addMatchRefund(match)
 				}
 			} else { // Taker
-				if match.Status < order.TakerSwapCast {
+				if match.Status < order.TakerSwapCast && !match.MetaData.Proof.IsRevoked() {
 					matchesNeedingCoins = append(matchesNeedingCoins, match)
 				}
 				if match.Status < order.MatchConfirmed && match.Status >= order.MakerSwapCast {
@@ -8202,7 +8230,7 @@ func (c *Core) reReserveFunding(w *xcWallet) {
 			var matchesNeedingCoins []*matchTracker
 			for _, match := range tracker.matches {
 				if match.Side == order.Maker {
-					if match.Status < order.MakerSwapCast {
+					if match.Status < order.MakerSwapCast && !match.MetaData.Proof.IsRevoked() {
 						matchesNeedingCoins = append(matchesNeedingCoins, match)
 					}
 					if match.Status < order.MakerRedeemed {
@@ -8210,7 +8238,7 @@ func (c *Core) reReserveFunding(w *xcWallet) {
 						addMatchRefund(match)
 					}
 				} else { // Taker
-					if match.Status < order.TakerSwapCast {
+					if match.Status < order.TakerSwapCast && !match.MetaData.Proof.IsRevoked() {
 						matchesNeedingCoins = append(matchesNeedingCoins, match)
 					}
 					if match.Status < order.MakerRedeemed {
@@ -8284,6 +8312,15 @@ func (c *Core) reReserveFunding(w *xcWallet) {
 			if coins != nil {
 				tracker.coinsLocked = len(coins) > 0
 				tracker.coins = mapifyCoins(coins)
+			} else if fromID == w.AssetID && !tracker.changeSought && !tracker.maySwapLater() {
+				// The wallet may have been away when the last match was revoked.
+				if w.traits.IsAccountLocker() {
+					// The new wallet has reserved nothing for this order. Fees that a
+					// token's parent has, if it is the old one, stay reserved in it.
+					tracker.coinsLocked, tracker.changeLocked = false, false
+				} else {
+					tracker.returnCoins()
+				}
 			}
 			if unsent, _ := tracker.unsentSwap(); fromID == w.AssetID && tracker.changeSought && len(unsent) > 0 {
 				tracker.lockUnsentInputs(unsent[0].MetaData.Proof.UnsentSwap)

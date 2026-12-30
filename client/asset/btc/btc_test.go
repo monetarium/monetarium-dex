@@ -3974,7 +3974,8 @@ func testSender(t *testing.T, senderType tSenderType, segwit bool, walletType st
 
 // TestSendBroadcastError checks a send or withdraw whose broadcast returns an
 // error: the coin is returned if the wallet has the tx, which then went out or
-// is to be rebroadcast, and the error if it does not or cannot tell.
+// is to be rebroadcast. If it does not or cannot tell, the error is the broadcast's
+// only when the node refused the tx, and else says that it may have been sent.
 func TestSendBroadcastError(t *testing.T) {
 	runRubric(t, testSendBroadcastError)
 }
@@ -4004,7 +4005,8 @@ func testSendBroadcastError(t *testing.T, segwit bool, walletType string) {
 		SafePtr:       boolPtr(true),
 		Spendable:     true,
 	}}
-	node.sendErr = errors.New("reply lost")
+	replyLost := errors.New("reply lost")
+	refused := dcrjson.NewRPCError(dcrjson.RPCErrorCode(btcjson.ErrRPCTxRejected), "refused")
 
 	var notFound error // the SPV wallet's store has its own
 	if walletType == walletTypeRPC {
@@ -4014,13 +4016,19 @@ func testSendBroadcastError(t *testing.T, segwit bool, walletType string) {
 	const val, feeRate = 1e7, 10
 	for _, tt := range []struct {
 		name      string
+		sendErr   error
 		known     bool
 		lookupErr error
+		maybe     bool
 	}{
-		{"known tx", true, nil},
-		{"unknown tx", false, notFound},
-		{"failed lookup", true, tErr},
+		{"known tx", replyLost, true, nil, false},
+		{"unknown tx", replyLost, false, notFound, true},
+		{"failed lookup", replyLost, true, tErr, true},
+		{"refused, known tx", refused, true, nil, false},
+		{"refused, unknown tx", refused, false, notFound, false},
+		{"refused, failed lookup", refused, true, tErr, true},
 	} {
+		node.sendErr = tt.sendErr
 		node.signFunc = func(tx *wire.MsgTx) {
 			signFunc(tx, 0, wallet.segwit)
 			node.getTransactionMap = make(map[string]*GetTransactionResult)
@@ -4053,8 +4061,17 @@ func testSendBroadcastError(t *testing.T, segwit bool, walletType string) {
 				if tx, err := db.GetTx(txHash.String()); err != nil || tx == nil || tx.Amount != sent || tx.Fees != in-out {
 					t.Fatalf("%s, %s: history has %+v, error %v; want amount %d and fees %d", tt.name, name, tx, err, sent, in-out)
 				}
-			} else if err == nil || !strings.Contains(err.Error(), "reply lost") {
+				continue
+			}
+			if !errors.Is(err, tt.sendErr) {
 				t.Fatalf("%s, %s: error %v, want the broadcast's", tt.name, name, err)
+			}
+			var maybe *asset.TxMaybeSentError
+			if errors.As(err, &maybe) != tt.maybe || errors.Is(err, asset.ErrTxMaybeSent) != tt.maybe {
+				t.Fatalf("%s, %s: want may have been sent %t, got error %v", tt.name, name, tt.maybe, err)
+			}
+			if txID := node.sentRawTx.TxHash().String(); tt.maybe && maybe.TxID != txID {
+				t.Fatalf("%s, %s: error names %s, want %s", tt.name, name, maybe.TxID, txID)
 			}
 		}
 	}

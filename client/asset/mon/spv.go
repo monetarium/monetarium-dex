@@ -416,7 +416,11 @@ func (w *spvWallet) startWallet(ctx context.Context) error {
 	w.wg.Add(2)
 	go func() {
 		defer w.wg.Done()
-		w.spvLoop(ctx)
+		w.spvLoop(ctx, func(ctx context.Context) error {
+			// Create a new syncer after every failure or dcrwallet will
+			// panic because of closing of a closed channel.
+			return w.newSpvSyncer().Run(ctx)
+		})
 	}()
 	go func() {
 		defer w.wg.Done()
@@ -438,22 +442,22 @@ func (w *spvWallet) stop() {
 	w.log.Info("SPV wallet closed")
 }
 
-func (w *spvWallet) spvLoop(ctx context.Context) {
+// syncerPause is the time between the end of a syncer and the start of the next. A
+// publish that has ended with its syncer drops its transaction in this time, see
+// SendRawTransaction.
+var syncerPause = 10 * time.Second
+
+func (w *spvWallet) spvLoop(ctx context.Context, runSyncer func(context.Context) error) {
 	for {
-		// Create a new syncer after every failure or dcrwallet will
-		// panic because of closing of a closed channel.
-		syncer := w.newSpvSyncer()
-		err := syncer.Run(ctx)
+		err := runSyncer(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		w.log.Errorf("SPV synchronization ended. trying again in 10 seconds: %v", err)
-		// A publish that has ended with its syncer drops its transaction in this time,
-		// see SendRawTransaction.
+		w.log.Errorf("SPV synchronization ended. trying again in %v: %v", syncerPause, err)
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(time.Second * 10):
+		case <-time.After(syncerPause):
 		}
 	}
 }
@@ -790,7 +794,8 @@ func (w *spvWallet) SignRawTransaction(ctx context.Context, baseTx *wire.MsgTx) 
 // SendRawTransaction broadcasts the provided transaction to the Decred network. It
 // ends with its syncer: the next one sends every unmined transaction of the wallet
 // again, also one that a longer publish could still report as failed, and its caller
-// may then pay a second time.
+// may then pay a second time. The built-in wallet starts the next one after
+// syncerPause; a host may do so at once.
 // Part of the Wallet interface.
 func (w *spvWallet) SendRawTransaction(ctx context.Context, tx *wire.MsgTx, allowHighFees bool) (*chainhash.Hash, error) {
 	syncer := w.syncer()

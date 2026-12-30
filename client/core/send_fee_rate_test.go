@@ -34,11 +34,15 @@ func TestSendAtEstimatedFeeRate(t *testing.T) {
 			t.Fatalf("subtract %v: EstimateSendTxFee error %v, valid address %v", subtract, err, valid)
 		}
 		feeRater.feeRate = 90 // the source moves before the send
+		tWallet.sendCoin.val = 0
 		if _, err := tCore.SendAtFeeRate(tPW, tUTXOAssetA.ID, 1e8, "addr", subtract, rate); err != nil {
 			t.Fatalf("subtract %v: send error: %v", subtract, err)
 		}
 		if tWallet.sendFeeSuggestion != estRate {
 			t.Fatalf("subtract %v: the send paid rate %d, want the estimate's %d", subtract, tWallet.sendFeeSuggestion, estRate)
+		}
+		if sent := tWallet.sendCoin.val != 0; sent == subtract { // Withdraw leaves it
+			t.Fatalf("subtract %v: the fee is not paid as asked", subtract)
 		}
 	}
 }

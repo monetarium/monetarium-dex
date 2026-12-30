@@ -569,8 +569,8 @@ step 1's refusal names a screen that is not there.
   4. For a taker whose maker has redeemed, "They redeemed", revoked or not.
   5. "Revoked".
   6. The last swap on record, "Their swap sent" or "Your swap sent"; with none, "Matched". The user's
-     swap is on record from just before it is sent, and core's `Match` does not say whether it got
-     out.
+     swap is on record from just before it is sent; while core's `Match` has `SwapUnsent` set, the
+     wallet is not known to have sent it.
 - **What went wrong.** Core's `Match` has no field for the cases below, and a refund core stopped
   watching looks like a confirmed one. Core stores a note of each, in English, with the order's ID
   in its text ([`client/core/notification.go:82-89`][dex:client/core/notification.go:82-89]), so an

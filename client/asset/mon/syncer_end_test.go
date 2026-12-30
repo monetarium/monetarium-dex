@@ -18,6 +18,7 @@ import (
 	"github.com/monetarium/monetarium-node/dcrutil"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
 	"github.com/monetarium/monetarium-node/wire"
+	walleterrors "github.com/monetarium/monetarium-wallet/errors"
 	walletjson "github.com/monetarium/monetarium-wallet/rpc/jsonrpc/types"
 	"github.com/monetarium/monetarium-wallet/wallet"
 )
@@ -38,6 +39,8 @@ func newTEndedSyncer() *tEndedSyncer {
 func (s *tEndedSyncer) wait(ctx context.Context) error {
 	s.calls++
 	s.begun <- struct{}{}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute) // as the wallet's peers do
+	defer cancel()
 	<-ctx.Done()
 	return ctx.Err()
 }
@@ -48,7 +51,7 @@ func (s *tEndedSyncer) Blocks(ctx context.Context, _ []*chainhash.Hash) ([]*wire
 
 func (s *tEndedSyncer) Done() <-chan struct{} { return s.done }
 
-func (s *tEndedSyncer) Err() error { return errors.New("no peers") }
+func (s *tEndedSyncer) Err() error { return walleterrors.E(walleterrors.NoPeers) }
 
 // tWaitingWallet waits for the network in the calls that are given a syncer.
 type tWaitingWallet struct {
@@ -293,6 +296,70 @@ func TestSpentCheckLimit(t *testing.T) {
 			}
 			if err := tt.call(wallet); errors.Is(err, context.DeadlineExceeded) || fetches < 2 {
 				t.Errorf("%d fetches, error %v", fetches, err)
+			}
+		})
+	}
+}
+
+// TestSyncerPause checks that the next syncer does not start before a publish that
+// ended with the last one has had time to drop its transaction, and that a wallet
+// that closes does not wait for that.
+func TestSyncerPause(t *testing.T) {
+	was := syncerPause
+	defer func() { syncerPause = was }()
+	if was < 5*time.Second || was > 30*time.Second {
+		t.Errorf("a pause of %v", was)
+	}
+	syncerPause = 100 * time.Millisecond
+	w, _ := tNewSpvWallet()
+	ctx, cancel := context.WithCancel(tCtx)
+	defer cancel()
+	var ended time.Time
+	runs := 0
+	w.spvLoop(ctx, func(context.Context) error {
+		if runs++; runs > 1 && time.Since(ended) < syncerPause {
+			t.Errorf("the next syncer after %v", time.Since(ended))
+		}
+		if runs == 3 {
+			syncerPause = time.Minute
+			time.AfterFunc(10*time.Millisecond, cancel)
+		}
+		ended = time.Now()
+		return errors.New("no peers")
+	})
+	if runs != 3 || time.Since(ended) > 10*time.Second {
+		t.Errorf("%d syncers, the loop ended after %v", runs, time.Since(ended))
+	}
+}
+
+// TestSendSyncerEnds checks that a user's send whose syncer ends under way is not
+// reported as failed: the next syncer may have sent it before the wallet dropped it.
+func TestSendSyncerEnds(t *testing.T) {
+	native := func() (*ExchangeWallet, *spvWallet, *tDcrWallet, func()) {
+		w, dcrw, shutdown := tNewNativeWallet()
+		return w.ExchangeWallet, w.spvw, dcrw, shutdown
+	}
+	host := func() (*ExchangeWallet, *spvWallet, *tDcrWallet, func()) {
+		w, dcrw, shutdown := tNewHostWallet()
+		return w, w.wallet.(*hostSPVWallet).spvWallet, dcrw, shutdown
+	}
+	for name, newWallet := range map[string]func() (*ExchangeWallet, *spvWallet, *tDcrWallet, func()){"built-in": native, "host": host} {
+		t.Run(name, func(t *testing.T) {
+			w, spvw, dcrw, shutdown := newWallet()
+			defer shutdown()
+			dcrw.unspents = []*walletjson.ListUnspentResult{{TxID: tTxID, Address: tPKHAddr.String(), Account: tAcctName,
+				Amount: toCoinStr(1), Confirmations: 5, ScriptPubKey: hex.EncodeToString(tP2PKHScript), Spendable: true}}
+			dcrw.txDetailsErr = walleterrors.E(walleterrors.NotExist)
+			syncer := newTEndedSyncer()
+			spvw.dcrWallet, spvw.spv = &tWaitingWallet{dcrw}, syncer
+			go func() {
+				<-syncer.begun
+				close(syncer.done)
+			}()
+			_, err := w.Send(tPKHAddr.String(), 5e7, optimalFeeRate)
+			var maybe *asset.TxMaybeSentError
+			if !errors.As(err, &maybe) || maybe.TxID == "" {
+				t.Errorf("not said that it may be out: %v", err)
 			}
 		})
 	}

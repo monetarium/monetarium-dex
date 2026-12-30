@@ -104,6 +104,11 @@ func (w *tStopWallet) SendTransaction(rawTx []byte) ([]byte, error) {
 	return w.bondTxCoinID, nil
 }
 
+func (w *tStopWallet) Send(address string, value, feeRate uint64) (asset.Coin, error) {
+	w.r.send()
+	return w.TXCWallet.Send(address, value, feeRate)
+}
+
 func (w *tStopWallet) Swap(swaps *asset.Swaps) ([]asset.Receipt, asset.Coin, uint64, error) {
 	w.r.send()
 	return w.TXCWallet.Swap(swaps)
@@ -264,6 +269,13 @@ var tStopCalls = []struct {
 				Placements: []*QtyRate{{Qty: f.Qty, Rate: f.Rate}}})[0].Error
 		}
 	}, false, []string{evFunded, evSent, evStored}},
+	{"send", func(_ *testing.T, r *tStopRig) func() error {
+		r.core.wallets[tUTXOAssetA.ID].Wallet.(*tStopWallet).sendCoin = &tCoin{id: encode.RandomBytes(36)}
+		return func() error {
+			_, err := r.core.Send(tPW, tUTXOAssetA.ID, 1e8, "addr", false)
+			return err
+		}
+	}, false, []string{evSent}},
 	{"swap", func(t *testing.T, r *tStopRig) func() error {
 		trade := r.addTrade(t, order.NewlyMatched)
 		return func() error {

@@ -252,6 +252,7 @@ type Match struct {
 	Side          order.MatchSide   `json:"side"`
 	FeeRate       uint64            `json:"feeRate"`
 	Swap          *Coin             `json:"swap,omitempty"`
+	SwapUnsent    bool              `json:"swapUnsent"` // Swap is on record, and the wallet is not known to have sent it
 	CounterSwap   *Coin             `json:"counterSwap,omitempty"`
 	Redeem        *Coin             `json:"redeem,omitempty"`
 	CounterRedeem *Coin             `json:"counterRedeem,omitempty"`
@@ -373,6 +374,7 @@ func matchFromMetaMatchWithConfs(ord order.Order, metaMatch *db.MetaMatch, swapC
 		Side:          userMatch.Side,
 		FeeRate:       userMatch.FeeRateSwap,
 		Stamp:         metaMatch.MetaData.Stamp,
+		SwapUnsent:    swapUnsent(metaMatch),
 		IsCancel:      userMatch.Address == "",
 		Swap:          swap,
 		CounterSwap:   counterSwap,

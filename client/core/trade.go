@@ -2950,8 +2950,12 @@ const unsentSwapWait = 15 * 24 * time.Hour
 
 // swapUnsent is whether the match has a swap on record that the wallet is not
 // known to have sent.
-func (m *matchTracker) swapUnsent() bool {
+func swapUnsent(m *db.MetaMatch) bool {
 	return m.MetaData.Proof.UnsentSwap != nil && m.Status != order.MatchConfirmed
+}
+
+func (m *matchTracker) swapUnsent() bool {
+	return swapUnsent(&m.MetaMatch)
 }
 
 // unsentSwap returns the matches of one unsent swap transaction, if there is any,
@@ -4194,7 +4198,7 @@ func (c *Core) sendRefunds(t *trackedTrade, refunds []*matchTracker, feeRate uin
 		return err
 	}
 	if refunded == 0 {
-		return nil // our swaps are spent
+		return nil // our swaps are spent, or never got out
 	}
 	subject, details := c.formatDetails(TopicMatchesRefunded,
 		ui.ConventionalString(refunded), ui.Conventional.Unit, makeOrderToken(t.token()))
@@ -4279,6 +4283,11 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 						errs.add("error storing match info in database: %v", err)
 					}
 				}
+			} else if notFound && match.swapUnsent() && refundWallet.checkPeersAndSyncStatus() == nil {
+				// The wallet would have it if it had got out.
+				match.spentSince = time.Time{}
+				match.delayTicks(time.Minute * 5)
+				c.log.Debugf("No refund of swap %s of match %s, which has not got out", swapCoinString, match)
 			} else {
 				match.spentSince = time.Time{}
 				match.delayTicks(time.Minute * 5)

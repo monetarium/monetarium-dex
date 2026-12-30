@@ -462,6 +462,11 @@ type unifiedExchangeAdaptor struct {
 	pendingBaseRebalance  atomic.Bool
 	pendingQuoteRebalance atomic.Bool
 
+	// depositUnclear is set when a deposit went out, or may have, and is not in
+	// pendingDeposits. A rebalance would make the same deposit again, so none is
+	// made until the bot is started again.
+	depositUnclear atomic.Bool
+
 	// The following are updated whenever a pending action is complete.
 	// For accurate run stats, the pending actions must be taken into
 	// account.
@@ -1778,11 +1783,26 @@ func (u *unifiedExchangeAdaptor) confirmDeposit(ctx context.Context, txID string
 	return false
 }
 
+var errDepositUnclear = errors.New("no deposit, nor a withdrawal planned with one, is made since a deposit that may have been sent is not tracked: check it, then restart the bot")
+
+// setDepositUnclear stops further deposits, and takes the amount from the bot's
+// balance: it would otherwise trade with funds that it may not have. The network fee
+// of an account's deposit, which nobody knows here, stays in.
+func (u *unifiedExchangeAdaptor) setDepositUnclear(assetID uint32, amount uint64) {
+	u.depositUnclear.Store(true)
+	u.balancesMtx.Lock()
+	u.baseDexBalances[assetID] -= int64(amount)
+	u.balancesMtx.Unlock()
+}
+
 // deposit deposits funds to the CEX. The deposited funds will be removed from
 // the bot's wallet balance and allocated to the bot's CEX balance. After both
 // the fees of the deposit transaction are confirmed by the wallet and the
 // CEX confirms the amount they received, the onConfirm callback is called.
 func (u *unifiedExchangeAdaptor) deposit(ctx context.Context, assetID uint32, amount uint64) error {
+	if u.depositUnclear.Load() {
+		return errDepositUnclear
+	}
 	balance := u.DEXBalance(assetID)
 	// TODO: estimate fee and make sure we have enough to cover it.
 	if balance.Available < amount {
@@ -1795,6 +1815,9 @@ func (u *unifiedExchangeAdaptor) deposit(ctx context.Context, assetID uint32, am
 	}
 	coin, err := u.clientCore.Send([]byte{}, assetID, amount, addr, u.isWithdrawer(assetID))
 	if err != nil {
+		if errors.Is(err, asset.ErrTxMaybeSent) {
+			u.setDepositUnclear(assetID, amount)
+		}
 		return err
 	}
 
@@ -1809,6 +1832,7 @@ func (u *unifiedExchangeAdaptor) deposit(ctx context.Context, assetID uint32, am
 		// If the wallet does not know about the transaction it just sent,
 		// this is a serious bug in the wallet. Should Send be updated to
 		// return asset.WalletTransaction?
+		u.setDepositUnclear(assetID, amount)
 		return err
 	}
 
@@ -3116,6 +3140,9 @@ func (u *unifiedExchangeAdaptor) transfer(dist *distribution, currEpoch uint64) 
 	baseInv, quoteInv := dist.baseInv, dist.quoteInv
 	if baseInv.toDeposit+baseInv.toWithdraw+quoteInv.toDeposit+quoteInv.toWithdraw == 0 {
 		return false, nil
+	}
+	if baseInv.toDeposit+quoteInv.toDeposit > 0 && u.depositUnclear.Load() {
+		return false, errDepositUnclear // before orders are canceled for it
 	}
 
 	var cancels []*dexOrderState

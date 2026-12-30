@@ -73,6 +73,10 @@ var originLocale = map[Topic]*translation{
 		subject:  intl.Translation{T: "Send successful"},
 		template: intl.Translation{Version: 1, T: "Sending %s %s to %s has completed successfully. Tx ID = %s", Notes: "args: [value string, ticker, destination address, coin ID]"},
 	},
+	TopicSendUnclear: {
+		subject:  intl.Translation{T: "Check before you send again"},
+		template: intl.Translation{T: "Your %s may have been sent, or may still be. Look up transaction %s before you send again, or you may pay twice.", Notes: "args: [ticker, transaction ID]"},
+	},
 	TopicAsyncOrderFailure: {
 		subject:  intl.Translation{T: "In-Flight Order Error"},
 		template: intl.Translation{T: "In-Flight order with ID %v failed: %v", Notes: "args: order ID, error]"},
