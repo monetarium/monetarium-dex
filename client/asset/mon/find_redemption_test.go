@@ -189,3 +189,51 @@ func TestFindRedemptionWalletClosed(t *testing.T) {
 		shutdown()
 	}
 }
+
+// tHungNode does not answer a request for a block until the request ends.
+type tHungNode struct {
+	*tRPCClient
+	asked func()
+}
+
+func (n *tHungNode) GetBlock(ctx context.Context, _ *chainhash.Hash) (*wire.MsgBlock, error) {
+	n.asked()
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestFindRedemptionClosedDuringScan checks that a wallet that is shut down ends
+// the search while it waits for a block, and not only once the scan's time is up.
+func TestFindRedemptionClosedDuringScan(t *testing.T) {
+	wallet, node, shutdown := tNewWalletMonitorBlocks(false)
+	defer shutdown()
+	lockTime := time.Now().Add(-time.Hour)
+	contract, err := dexmon.MakeContract(tPKHAddr.String(), tPKHAddr.String(), randBytes(32), lockTime.Unix(), tChainParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptAddr, _ := stdaddr.NewAddressScriptHashV0(contract, tChainParams)
+	_, pkScript := scriptAddr.PaymentScript()
+	contractTx := makeRawTx([]*wire.TxIn{makeRPCVin(&chainhash.Hash{}, 0, randBytes(100))}, []dex.Bytes{pkScript})
+	txHash := contractTx.TxHash()
+	hash, _ := node.blockchain.addRawTx(1, contractTx)
+	wallet.currentTip.Store(&block{height: 1, hash: hash})
+	txHex, err := makeTxHex(contractTx.TxIn, []dex.Bytes{pkScript})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.walletTxFn = func() (*walletjson.GetTransactionResult, error) {
+		return &walletjson.GetTransactionResult{Hex: txHex}, nil
+	}
+	var closed time.Time
+	rpcw := wallet.wallet.(*rpcWallet)
+	rpcw.spvMode = true
+	rpcw.rpcClient = &tHungNode{node, func() {
+		closed = time.Now()
+		shutdown()
+	}}
+	_, _, err = wallet.FindRedemption(tCtx, toCoinID(&txHash, 0), contract)
+	if closed.IsZero() || err == nil || time.Since(closed) > confCheckTimeout/2 {
+		t.Fatalf("closed %t, ended %v later: %v", !closed.IsZero(), time.Since(closed), err)
+	}
+}

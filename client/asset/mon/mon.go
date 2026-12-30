@@ -3728,10 +3728,6 @@ func (dcr *ExchangeWallet) ContractLockTimeExpired(ctx context.Context, contract
 // contract while it is not known.
 var contractBlockInterval = 10 * time.Second
 
-// maxContractScan is the longest that FindRedemption scans for a contract's block
-// at a time. Core gives its own checks of a contract as long.
-const maxContractScan = 40 * time.Second
-
 // FindRedemption watches for the input that spends the specified contract
 // coin, and returns the spending input and the contract's secret key when it
 // finds a spender.
@@ -3739,7 +3735,10 @@ const maxContractScan = 40 * time.Second
 // This method blocks until the redemption is found, an error occurs or the
 // provided context is canceled.
 func (dcr *ExchangeWallet) FindRedemption(ctx context.Context, coinID, contract dex.Bytes) (redemptionCoin, secret dex.Bytes, err error) {
-	walletCtx := dcr.ctx
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Core starts no other search while this one runs, so end it with its wallet.
+	defer context.AfterFunc(dcr.ctx, cancel)()
 	txHash, vout, err := decodeCoinID(coinID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot decode contract coin id: %w", err)
@@ -3773,15 +3772,14 @@ func (dcr *ExchangeWallet) FindRedemption(ctx context.Context, coinID, contract 
 	if dcr.wallet.SpvMode() && err != nil {
 		dcr.log.Errorf("Cannot scan for the block of contract %s: %v", contractOutpoint, err)
 	}
-	scanLimit := confCheckTimeout
 	look := func() {
 		if contractBlock == nil && scan {
-			scanCtx, cancel := context.WithTimeout(ctx, scanLimit)
+			// Core's own checks of the contract can wait for this scan.
+			scanCtx, cancel := context.WithTimeout(ctx, confCheckTimeout)
 			_, contractBlock, err = dcr.findContractOutput(scanCtx, contractOutpoint, contract, time.Unix(int64(lockTime), 0))
 			cancel()
 			if err != nil && !errors.Is(err, asset.CoinNotFoundError) {
 				dcr.log.Debugf("Error scanning for the block of contract %s: %v", contractOutpoint, err)
-				scanLimit = min(2*scanLimit, maxContractScan) // a scan that fails starts anew
 			}
 		}
 		if contractBlock == nil {
@@ -3825,8 +3823,6 @@ wait:
 			break wait
 		case <-ctx.Done():
 			break wait
-		case <-walletCtx.Done(): // the queue may have been emptied before this request
-			break wait
 		case <-ticker.C:
 			if contractBlock != nil {
 				ticker.Stop()
@@ -3848,6 +3844,12 @@ wait:
 	dcr.findRedemptionMtx.Lock()
 	delete(dcr.findRedemptionQueue, contractOutpoint)
 	dcr.findRedemptionMtx.Unlock()
+	if result == nil {
+		select {
+		case result = <-resultChan: // found just before the context was canceled
+		default:
+		}
+	}
 
 	// result would be nil if ctx is canceled or the result channel
 	// is closed without data, which would happen if the redemption
@@ -3855,10 +3857,8 @@ wait:
 	if result != nil {
 		return result.RedemptionCoinID, result.Secret, result.Err
 	}
-	if err = ctx.Err(); err == nil {
-		err = errors.New("the wallet is shut down")
-	}
-	return nil, nil, fmt.Errorf("aborted search for redemption of contract %s: %w", contractOutpoint, err)
+	return nil, nil, fmt.Errorf("aborted search for redemption of contract %s: %w",
+		contractOutpoint, ctx.Err())
 }
 
 // queueFindRedemptionRequest extracts the contract hash and tx block (if mined)
