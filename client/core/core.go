@@ -7883,7 +7883,7 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 			var needsAuditInfo bool
 			var counterSwap []byte
 			if match.Side == order.Maker {
-				if match.Status < order.MakerSwapCast {
+				if match.Status < order.MakerSwapCast && !match.MetaData.Proof.IsRevoked() {
 					matchesNeedingCoins = append(matchesNeedingCoins, match)
 				}
 				if match.Status >= order.TakerSwapCast && match.Status < order.MatchConfirmed {
@@ -7895,7 +7895,7 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 					addMatchRefund(match)
 				}
 			} else { // Taker
-				if match.Status < order.TakerSwapCast {
+				if match.Status < order.TakerSwapCast && !match.MetaData.Proof.IsRevoked() {
 					matchesNeedingCoins = append(matchesNeedingCoins, match)
 				}
 				if match.Status < order.MatchConfirmed && match.Status >= order.MakerSwapCast {
@@ -8223,7 +8223,7 @@ func (c *Core) reReserveFunding(w *xcWallet) {
 			var matchesNeedingCoins []*matchTracker
 			for _, match := range tracker.matches {
 				if match.Side == order.Maker {
-					if match.Status < order.MakerSwapCast {
+					if match.Status < order.MakerSwapCast && !match.MetaData.Proof.IsRevoked() {
 						matchesNeedingCoins = append(matchesNeedingCoins, match)
 					}
 					if match.Status < order.MakerRedeemed {
@@ -8231,7 +8231,7 @@ func (c *Core) reReserveFunding(w *xcWallet) {
 						addMatchRefund(match)
 					}
 				} else { // Taker
-					if match.Status < order.TakerSwapCast {
+					if match.Status < order.TakerSwapCast && !match.MetaData.Proof.IsRevoked() {
 						matchesNeedingCoins = append(matchesNeedingCoins, match)
 					}
 					if match.Status < order.MakerRedeemed {
@@ -8305,6 +8305,8 @@ func (c *Core) reReserveFunding(w *xcWallet) {
 			if coins != nil {
 				tracker.coinsLocked = len(coins) > 0
 				tracker.coins = mapifyCoins(coins)
+			} else if fromID == w.AssetID && !tracker.changeSought {
+				tracker.maybeReturnCoins() // the wallet may have been away when the last match was revoked
 			}
 			if unsent, _ := tracker.unsentSwap(); fromID == w.AssetID && tracker.changeSought && len(unsent) > 0 {
 				tracker.lockUnsentInputs(unsent[0].MetaData.Proof.UnsentSwap)
