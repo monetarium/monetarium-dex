@@ -224,7 +224,7 @@ func (dcr *ExchangeWallet) scanFiltersForTxBlock(ctx context.Context, tx *extern
 		if lastScannedBlock != nil && iHeight <= lastScannedBlock.height {
 			return scanCompletedWithoutResults()
 		}
-		iBlock, err := dcr.wallet.GetBlockHeader(dcr.ctx, iHash)
+		iBlock, err := dcr.wallet.GetBlockHeader(ctx, iHash)
 		if err != nil {
 			return nil, fmt.Errorf("getblockheader error for block %s: %w", iHash, translateRPCCancelErr(err))
 		}
