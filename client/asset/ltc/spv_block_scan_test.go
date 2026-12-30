@@ -3,6 +3,7 @@
 package ltc
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -231,6 +232,104 @@ func TestStoreWithoutWrite(t *testing.T) {
 	if err := c.store(new(chain.FilterBlocksRequest), new(chain.FilterBlocksResponse)); err == nil {
 		t.Fatal("no error without an open write")
 	}
+}
+
+// tNoCommitDB is a database whose commits fail.
+type tNoCommitDB struct {
+	walletdb.DB
+	err error
+}
+
+func (db *tNoCommitDB) Update(f func(walletdb.ReadWriteTx) error, reset func()) error {
+	return db.DB.Update(func(tx walletdb.ReadWriteTx) error {
+		if err := f(tx); err != nil {
+			return err
+		}
+		return db.err
+	}, reset)
+}
+
+// TestFailedWrite fails a write of a recovery, in the write or in its commit. The
+// height must go back, the next write must store the addresses, and the wallet must
+// unlock in between.
+func TestFailedWrite(t *testing.T) {
+	t.Run("write", func(t *testing.T) { tFailWrite(t, false) })
+	t.Run("commit", func(t *testing.T) { tFailWrite(t, true) })
+}
+
+func tFailWrite(t *testing.T, inCommit bool) {
+	r := newKeptRig(t, tNever)
+	// A wrapper of its own, as the wallet reads the other one meanwhile.
+	db, failure := &openTxDB{DB: r.w.walletDB.DB, mgr: r.w.Manager, log: tLogger}, errors.New("test")
+	scope, err := r.w.Manager.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0084WithBitcoinCoinID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string, wantHeight int32, wantAddrs uint32) {
+		t.Helper()
+		err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+			stored, err := waddrmgr.Open(tx.ReadBucket(waddrmgrNamespace), []byte(wallet.InsecurePubPassphrase), r.params)
+			if err != nil {
+				return err
+			}
+			defer stored.Close()
+			s, err := stored.FetchScopedKeyManager(scope.Scope())
+			if err != nil {
+				return err
+			}
+			p, err := s.AccountProperties(tx.ReadBucket(waddrmgrNamespace), 0)
+			if err != nil {
+				return err
+			}
+			if h := r.w.Manager.SyncedTo().Height; h != wantHeight || p.ExternalKeyCount != wantAddrs {
+				t.Errorf("%s: height %d and %d addresses, want %d and %d", when, h, p.ExternalKeyCount, wantHeight, wantAddrs)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	height := r.w.Manager.SyncedTo().Height
+	check("before", height, 1)
+
+	db.recovering.Store(true)
+	if err := walletdb.Update(db, func(walletdb.ReadWriteTx) error { return failure }); !errors.Is(err, failure) {
+		t.Fatalf("error %v, want %v", err, failure)
+	}
+	if db.behind { // the next write would derive the keys again for nothing
+		t.Error("behind after a write without new addresses")
+	}
+	inner := db.DB
+	if inCommit {
+		db.DB = &tNoCommitDB{inner, failure}
+	}
+	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		db.extends = true // as FilterBlocks
+		ns := tx.ReadWriteBucket(waddrmgrNamespace)
+		if err := scope.ExtendExternalAddresses(ns, 0, 5); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.w.Manager.SetSyncedTo(ns, &waddrmgr.BlockStamp{Height: height + 1}); err != nil {
+			t.Fatal(err)
+		}
+		if inCommit {
+			return nil
+		}
+		return failure
+	})
+	if !errors.Is(err, failure) {
+		t.Fatalf("error %v, want %v", err, failure)
+	}
+	db.DB = inner
+	check("after the failure", height, 1)
+	if err := r.w.Unlock([]byte("pass"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := walletdb.Update(db, func(walletdb.ReadWriteTx) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	check("after the next write", height, 6)
 }
 
 // checkClosed wants the stopped wallet's database closed and moves its files.

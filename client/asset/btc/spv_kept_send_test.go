@@ -505,7 +505,7 @@ func TestRescanFindsPendingTx(t *testing.T) {
 	defer cl.Stop()
 	r.serve(cl)
 	c := &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(r.params, cl), headers: &stoppableHeaders{BlockHeaderStore: cl.BlockHeaders},
-		wallet: r.w.Wallet, log: tLogger}
+		wallet: r.w.Wallet, db: new(openTxDB), log: tLogger}
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
