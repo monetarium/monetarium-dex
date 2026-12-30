@@ -4998,8 +4998,13 @@ func (btc *baseWallet) sendWithReturn(baseTx *wire.MsgTx, addr btcutil.Address,
 	return signedTx, err
 }
 
+// maxTxVSize is the size of the largest transaction that nodes relay, 400,000
+// weight units. A virtual size is rounded up, so none above that is let through.
+const maxTxVSize = 100_000
+
 // signTxAndAddChange signs the passed tx and adds a change output if the change
-// wouldn't be dust. Returns but does NOT broadcast the signed tx.
+// wouldn't be dust. Returns but does NOT broadcast the signed tx. One that nodes
+// would not relay is an asset.ErrTxTooLarge.
 func (btc *baseWallet) signTxAndAddChange(baseTx *wire.MsgTx, addr btcutil.Address,
 	totalIn, totalOut, feeRate uint64) (*wire.MsgTx, *Output, uint64, error) {
 
@@ -5096,6 +5101,11 @@ func (btc *baseWallet) signTxAndAddChange(baseTx *wire.MsgTx, addr btcutil.Addre
 	} else {
 		btc.log.Debugf("Foregoing change worth up to %v in tx %v because it is dust",
 			changeOutput.Value, btc.hashTx(msgTx))
+	}
+
+	if vSize > maxTxVSize {
+		return makeErr("%w: %d vB with %d inputs, and nodes relay up to %d vB. A smaller amount needs fewer inputs",
+			asset.ErrTxTooLarge, vSize, len(msgTx.TxIn), maxTxVSize)
 	}
 
 	txHash := btc.hashTx(msgTx)

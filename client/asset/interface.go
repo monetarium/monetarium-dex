@@ -238,7 +238,11 @@ const (
 	ErrTxLost         = dex.ErrorKind("tx lost")
 	ErrRequestTimeout = dex.ErrorKind("request timeout")
 	// ErrTxMaybeSent is the kind of a TxMaybeSentError.
-	ErrTxMaybeSent    = dex.ErrorKind("transaction may have been sent")
+	ErrTxMaybeSent = dex.ErrorKind("transaction may have been sent")
+	// ErrTxTooLarge is returned by the BTC-like wallets, Send and Withdraw
+	// included, for a transaction with so many inputs that nodes would not relay
+	// it. Nothing was sent.
+	ErrTxTooLarge     = dex.ErrorKind("transaction is too large")
 	ErrConnectionDown = dex.ErrorKind("wallet not connected")
 	ErrNotImplemented = dex.ErrorKind("not implemented")
 	ErrUnsupported    = dex.ErrorKind("unsupported")
