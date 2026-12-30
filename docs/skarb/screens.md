@@ -586,7 +586,7 @@ step 1's refusal names a screen that is not there.
   | `RefundNotConfirmed` | "Refund not confirmed. Check your BTC wallet." | On the match whose refund the note names, in place of "Refunded" |
   | `SwapSpent` | "Your swap is already spent. Check your BTC wallet." | On the order, while a match waits for its refund |
   | `RefundFailure` | "The refund failed. Keep Skarb running: it tries again by itself." | On the order, while an active match waits for its refund |
-  | `AuditRefused` | "The counterparty's swap failed the check, so Skarb stopped the exchange." | On the order, while a match can be the refused one: the user a taker whose swap is not on record, or a maker with no redeem |
+  | `AuditRefused` | "The counterparty's swap failed the check, so Skarb stopped the exchange." | On the order, while a match can be the refused one: the counterparty's swap, which core records only once it has passed the check, is not on record for it |
   | `MatchRefused` | "A match was refused: it did not fit the order, or this computer's clock is wrong." | On the order |
   | `SwapRefunded` | "The counterparty refunded their swap before you redeemed it." | On the match the note names, in place of its state |
 
@@ -604,9 +604,9 @@ step 1's refusal names a screen that is not there.
   the maker's shows only the refund time.
 - **`TestOrderNotes`.** Each topic in the table, stored with the order's ID, gives its line on that
   order and none on another, also with 1 000 later notes stored; the lines of a failed refund and a
-  spent swap go once the match has a refund, that of a refused contract once a taker's swap is on
-  record; a taker's match with a `SwapRefunded` note does not read "Redeem confirmed", nor one with
-  a `RefundNotConfirmed` note "Refunded".
+  spent swap go once the match has a refund, that of a refused contract once the counterparty's
+  swap is on record; a taker's match with a `SwapRefunded` note does not read "Redeem confirmed",
+  nor one with a `RefundNotConfirmed` note "Refunded".
 - **`TestOrderLists`.** Orders in their epoch, with no cancel button, booked orders and any order
   with an active match are open, an executed one reading Settling, a revoked one "Revoked /
   Settling"; canceled, revoked and executed
