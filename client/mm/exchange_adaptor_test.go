@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -4111,6 +4112,43 @@ func TestDEXTrade(t *testing.T) {
 
 	for _, test := range tests {
 		runTest(test)
+	}
+}
+
+// TestDepositNotRepeated checks that a deposit that went out, or may have, and is
+// not tracked is not made again. One that surely failed is.
+func TestDepositNotRepeated(t *testing.T) {
+	for name, tt := range map[string]struct {
+		sendErr, walletTxErr error
+		wantSends            int
+	}{
+		"may have been sent":  {sendErr: &asset.TxMaybeSentError{Err: errors.New("reply lost")}, wantSends: 1},
+		"sent, lookup failed": {walletTxErr: errors.New("lookup error"), wantSends: 1},
+		"failed":              {sendErr: errors.New("refused"), wantSends: 2},
+	} {
+		tCore := newTCore()
+		tCore.sendCoin = &tCoin{coinID: encode.RandomBytes(32), value: 1e6}
+		tCore.sendErr, tCore.walletTxErr = tt.sendErr, tt.walletTxErr
+		balances := map[uint32]uint64{42: 5e6, 0: 5e6}
+		tCEX := newTCEX()
+		tCEX.balances[42], tCEX.balances[0] = &libxc.ExchangeBalance{Available: 5e6}, &libxc.ExchangeBalance{Available: 5e6}
+		adaptor := mustParseAdaptor(&exchangeAdaptorCfg{
+			botID:           dexMarketID("host1", 42, 0),
+			core:            tCore,
+			cex:             tCEX,
+			baseDexBalances: balances,
+			baseCexBalances: balances,
+			mwh:             &MarketWithHost{Host: "host1", BaseID: 42, QuoteID: 0},
+			eventLogDB:      newTEventLogDB(),
+		})
+		for range 2 {
+			if err := adaptor.deposit(context.Background(), 42, 1e6); err == nil {
+				t.Fatalf("%s: no error", name)
+			}
+		}
+		if len(tCore.sends) != tt.wantSends {
+			t.Fatalf("%s: sent %d times, want %d", name, len(tCore.sends), tt.wantSends)
+		}
 	}
 }
 

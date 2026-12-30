@@ -84,6 +84,8 @@ type tCore struct {
 	bookFeed          *tBookFeed
 	sends             []*sendArgs
 	sendCoin          *tCoin
+	sendErr           error
+	walletTxErr       error
 	newDepositAddress string
 	orders            map[order.OrderID]*core.Order
 	walletTxsMtx      sync.Mutex
@@ -183,7 +185,7 @@ func (c *tCore) OpenWallet(assetID uint32, pw []byte) error {
 func (c *tCore) WalletTransaction(assetID uint32, txID string) (*asset.WalletTransaction, error) {
 	c.walletTxsMtx.Lock()
 	defer c.walletTxsMtx.Unlock()
-	return c.walletTxs[txID], nil
+	return c.walletTxs[txID], c.walletTxErr
 }
 
 func (c *tCore) Network() dex.Network {
@@ -205,7 +207,7 @@ func (c *tCore) Send(pw []byte, assetID uint32, value uint64, address string, su
 		address:  address,
 		subtract: subtract,
 	})
-	return c.sendCoin, nil
+	return c.sendCoin, c.sendErr
 }
 func (c *tCore) NewDepositAddress(assetID uint32) (string, error) {
 	return c.newDepositAddress, nil

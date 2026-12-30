@@ -345,6 +345,7 @@ type SendNote struct {
 const (
 	TopicSendError   Topic = "SendError"
 	TopicSendSuccess Topic = "SendSuccess"
+	TopicSendUnclear Topic = "SendUnclear"
 )
 
 func newSendNote(topic Topic, subject, details string, severity db.Severity) *SendNote {

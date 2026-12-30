@@ -39,6 +39,7 @@ import (
 	"github.com/btcsuite/btcd/wire"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	"github.com/decred/dcrd/dcrjson/v4" // for dcrjson.RPCError returns from rpcclient
 	"github.com/decred/dcrd/rpcclient/v8"
 )
 
@@ -4766,7 +4767,13 @@ func (btc *baseWallet) send(address string, val uint64, feeRate uint64, subtract
 			if !errors.Is(txErr, asset.CoinNotFoundError) {
 				btc.log.Errorf("error checking if the wallet has %s after a broadcast error: %v", txHash, txErr)
 			}
-			return nil, 0, 0, err
+			// Only a node's answer says that the tx is not out. A built-in or an
+			// Electrum wallet does not tell what its peers or its server did.
+			var refused *dcrjson.RPCError
+			if errors.Is(txErr, asset.CoinNotFoundError) && errors.As(err, &refused) {
+				return nil, 0, 0, err
+			}
+			return nil, 0, 0, &asset.TxMaybeSentError{TxID: txHash.String(), Err: err}
 		}
 		btc.log.Errorf("error broadcasting %s, which the wallet has as sent: %v", txHash, err)
 	}
@@ -5110,7 +5117,7 @@ func (btc *baseWallet) signTxAndAddChange(baseTx *wire.MsgTx, addr btcutil.Addre
 func (btc *baseWallet) broadcastTx(signedTx *wire.MsgTx) (*chainhash.Hash, error) {
 	txHash, err := btc.node.SendRawTransaction(signedTx)
 	if err != nil {
-		return nil, fmt.Errorf("sendrawtx error: %v, raw tx: %x", err, btc.wireBytes(signedTx))
+		return nil, fmt.Errorf("sendrawtx error: %w, raw tx: %x", err, btc.wireBytes(signedTx))
 	}
 	checkHash := btc.hashTx(signedTx)
 	if *txHash != *checkHash {

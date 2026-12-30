@@ -462,6 +462,11 @@ type unifiedExchangeAdaptor struct {
 	pendingBaseRebalance  atomic.Bool
 	pendingQuoteRebalance atomic.Bool
 
+	// depositUnclear is set when a deposit went out, or may have, and is not in
+	// pendingDeposits. A rebalance would make the same deposit again, so none is
+	// made until the bot is started again.
+	depositUnclear atomic.Bool
+
 	// The following are updated whenever a pending action is complete.
 	// For accurate run stats, the pending actions must be taken into
 	// account.
@@ -1783,6 +1788,9 @@ func (u *unifiedExchangeAdaptor) confirmDeposit(ctx context.Context, txID string
 // the fees of the deposit transaction are confirmed by the wallet and the
 // CEX confirms the amount they received, the onConfirm callback is called.
 func (u *unifiedExchangeAdaptor) deposit(ctx context.Context, assetID uint32, amount uint64) error {
+	if u.depositUnclear.Load() {
+		return errors.New("no deposit is made since one that may have been sent is not tracked: check it, then restart the bot")
+	}
 	balance := u.DEXBalance(assetID)
 	// TODO: estimate fee and make sure we have enough to cover it.
 	if balance.Available < amount {
@@ -1795,6 +1803,9 @@ func (u *unifiedExchangeAdaptor) deposit(ctx context.Context, assetID uint32, am
 	}
 	coin, err := u.clientCore.Send([]byte{}, assetID, amount, addr, u.isWithdrawer(assetID))
 	if err != nil {
+		if errors.Is(err, asset.ErrTxMaybeSent) {
+			u.depositUnclear.Store(true)
+		}
 		return err
 	}
 
@@ -1809,6 +1820,7 @@ func (u *unifiedExchangeAdaptor) deposit(ctx context.Context, assetID uint32, am
 		// If the wallet does not know about the transaction it just sent,
 		// this is a serious bug in the wallet. Should Send be updated to
 		// return asset.WalletTransaction?
+		u.depositUnclear.Store(true)
 		return err
 	}
 

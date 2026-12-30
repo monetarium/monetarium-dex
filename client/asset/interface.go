@@ -5,6 +5,7 @@ package asset
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"decred.org/dcrdex/dex"
@@ -236,6 +237,8 @@ const (
 	// the caller should feel free to re-issue the tx.
 	ErrTxLost         = dex.ErrorKind("tx lost")
 	ErrRequestTimeout = dex.ErrorKind("request timeout")
+	// ErrTxMaybeSent is the kind of a TxMaybeSentError.
+	ErrTxMaybeSent    = dex.ErrorKind("transaction may have been sent")
 	ErrConnectionDown = dex.ErrorKind("wallet not connected")
 	ErrNotImplemented = dex.ErrorKind("not implemented")
 	ErrUnsupported    = dex.ErrorKind("unsupported")
@@ -270,6 +273,25 @@ const (
 	// wallet to use whatever is the newest version available.
 	VersionNewest = ^uint32(0)
 )
+
+// TxMaybeSentError is returned from Send and Withdraw when the broadcast failed
+// and the wallet cannot rule out that the transaction went out, or still will.
+// The caller must not send again before TxID is looked up: a second send may
+// spend other coins, and then both pay.
+type TxMaybeSentError struct {
+	TxID string
+	Err  error // from the broadcast
+}
+
+// Error satisfies the error interface.
+func (e *TxMaybeSentError) Error() string {
+	return fmt.Sprintf("transaction %s may have been sent, check it before you send again: %v", e.TxID, e.Err)
+}
+
+// Unwrap makes the error an ErrTxMaybeSent and the broadcast's error.
+func (e *TxMaybeSentError) Unwrap() []error {
+	return []error{ErrTxMaybeSent, e.Err}
+}
 
 type WalletDefinition struct {
 	// If seeded is true, the Create method will be called with a deterministic

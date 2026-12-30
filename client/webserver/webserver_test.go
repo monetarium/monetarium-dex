@@ -595,6 +595,10 @@ func TestSend(t *testing.T) {
 	if isOK() {
 		t.Fatalf("no error for Send/Withdraw error")
 	}
+	tCore.sendErr = &asset.TxMaybeSentError{TxID: "c0ffee", Err: tErr}
+	if isOK() || !strings.Contains(string(writer.b), "transaction c0ffee may have been sent") {
+		t.Fatalf("the user is not told of a send that may be out: %s", string(writer.b))
+	}
 	tCore.sendErr = nil
 
 	// re-success

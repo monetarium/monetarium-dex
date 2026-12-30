@@ -46,6 +46,7 @@ import (
 	"github.com/monetarium/monetarium-node/dcrec"
 	"github.com/monetarium/monetarium-node/dcrec/secp256k1"
 	"github.com/monetarium/monetarium-node/dcrec/secp256k1/ecdsa"
+	"github.com/monetarium/monetarium-node/dcrjson"
 	"github.com/monetarium/monetarium-node/dcrutil"
 	"github.com/monetarium/monetarium-node/hdkeychain"
 	chainjson "github.com/monetarium/monetarium-node/rpc/jsonrpc/types"
@@ -54,6 +55,7 @@ import (
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
 	"github.com/monetarium/monetarium-node/txscript/stdscript"
 	"github.com/monetarium/monetarium-node/wire"
+	walleterrors "github.com/monetarium/monetarium-wallet/errors"
 	walletjson "github.com/monetarium/monetarium-wallet/rpc/jsonrpc/types"
 	"github.com/monetarium/monetarium-wallet/wallet"
 	_ "github.com/monetarium/monetarium-wallet/wallet/drivers/bdb"
@@ -5280,7 +5282,16 @@ func (dcr *ExchangeWallet) sendCoins(coins asset.Coins, addr, addr2 stdaddr.Addr
 			if !errors.Is(txErr, asset.CoinNotFoundError) {
 				dcr.log.Errorf("error checking if the %s has %s after a broadcast error: %v", holder, txHash, txErr)
 			}
-			return nil, 0, err
+			// The tx is surely not out if the node refused it, or if an SPV wallet had
+			// no peers. An SPV wallet stores the tx before it sends it, so one that is
+			// closed while sending may send it at its next start.
+			var refused *dcrjson.RPCError
+			if errors.Is(txErr, asset.CoinNotFoundError) && (errors.Is(err, walleterrors.NoPeers) ||
+				!dcr.wallet.SpvMode() && errors.As(err, &refused)) {
+
+				return nil, 0, err
+			}
+			return nil, 0, &asset.TxMaybeSentError{TxID: txHash.String(), Err: err}
 		}
 		dcr.log.Errorf("error broadcasting %s, which the %s has: %v", txHash, holder, err)
 		if holder == "node" {
