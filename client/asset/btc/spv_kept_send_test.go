@@ -643,6 +643,17 @@ func TestNextPending(t *testing.T) {
 // pending transactions, if those cannot be read.
 func TestPendingReadError(t *testing.T) {
 	w := tEmptyWallet(t, &chaincfg.RegressionNetParams)
+	c := &stoppableClient{wallet: w, log: tLogger}
+	cs := &tSender{err: errors.New("refused")}
+	c.NeutrinoClient = &chain.NeutrinoClient{CS: cs}
+	// What pays to a script hash may be a late swap. A redemption or a refund does not.
+	swap := tKeptTx(&wire.OutPoint{}, nil, 1e8, append([]byte{0, 32}, make([]byte, 32)...))
+	swap.AddTxOut(wire.NewTxOut(1e7, append([]byte{0, 20}, make([]byte, 20)...))) // its change
+	refund := tKeptTx(&wire.OutPoint{}, nil, 1e8, append([]byte{0, 20}, make([]byte, 20)...))
+	if _, err := c.SendRawTransaction(swap, false); err == nil || cs.sent != 1 {
+		t.Errorf("%d sent while the wallet can be read, error %v", cs.sent, err)
+	}
+	cs.sent = 0
 	label := func() error { return (&btcSPVWallet{Wallet: w}).LabelSwap(&chainhash.Hash{}, time.Now()) }
 	if err := walletdb.Update(w.Database(), func(tx walletdb.ReadWriteTx) error {
 		return tx.ReadWriteBucket([]byte("wtxmgr")).Put([]byte("l"), []byte{1}) // in the place of the labels
@@ -655,18 +666,12 @@ func TestPendingReadError(t *testing.T) {
 	if err := w.Database().Close(); err != nil {
 		t.Fatal(err)
 	}
-	c := &stoppableClient{wallet: w, log: tLogger} // no client to scan with
-	cs := &tSender{err: errors.New("refused")}
-	c.NeutrinoClient = &chain.NeutrinoClient{CS: cs}
-	// What pays to a script hash may be a late swap. A redemption or a refund does not.
-	swap := tKeptTx(&wire.OutPoint{}, nil, 1e8, append([]byte{0, 32}, make([]byte, 32)...))
-	refund := tKeptTx(&wire.OutPoint{}, nil, 1e8, append([]byte{0, 20}, make([]byte, 20)...))
 	for i, tx := range []*wire.MsgTx{swap, refund} {
 		if hash, err := c.SendRawTransaction(tx, false); err != nil || *hash != tx.TxHash() || cs.sent != i {
 			t.Errorf("%d: %v, %d sent, error %v", i, hash, cs.sent, err)
 		}
 	}
-	c.NeutrinoClient = nil
+	c.NeutrinoClient = nil // no client to scan with
 	if _, err := c.FilterBlocks(&chain.FilterBlocksRequest{}); err == nil {
 		t.Error("no error from FilterBlocks")
 	}

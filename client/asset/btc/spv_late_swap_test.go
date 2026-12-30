@@ -82,6 +82,10 @@ func TestLateSwap(t *testing.T) {
 	if n := len(peer.taken); n != 0 {
 		t.Fatalf("%d more sent", n)
 	}
+	r.label(late, time.Now().Add(-time.Minute))
+	if _, err := r.w.chainClient.SendRawTransaction(late, false); err != nil || len(peer.taken) != 0 {
+		t.Fatalf("%d sent a minute after the lock time, error %v", len(peer.taken), err)
+	}
 	for _, tx := range []*wire.MsgTx{late, swap, parent, child} {
 		r.checkPending(tx, 3)
 	}
@@ -150,14 +154,21 @@ func TestLateSwapChange(t *testing.T) {
 	child := r.spend(2, 1e7) // a mined coin first
 	child.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&hash, 1), nil, nil))
 	child.AddTxOut(wire.NewTxOut(3e7, payTo(t, r.addr)))
-	if err := r.w.PublishTransaction(child, ""); err != nil {
-		t.Fatal(err)
+	childHash := child.TxHash()
+	grandchild := tKeptTx(wire.NewOutPoint(&childHash, 1), nil, 1e7, payTo(t, r.addr))
+	grandchild.AddTxOut(wire.NewTxOut(15e6, payTo(t, r.addr)))
+	foreign := tKeptTx(&wire.OutPoint{Hash: chainhash.Hash{8}}, nil, 2e7, payTo(t, r.addr))
+	for _, tx := range []*wire.MsgTx{child, grandchild, foreign} {
+		if err := r.w.PublishTransaction(tx, ""); err != nil {
+			t.Fatal(err)
+		}
 	}
-	hang[1] = child
+	hang[1] = grandchild
 
+	w := &spvWallet{log: tLogger, chainParams: r.params, acctName: "default"}
 	check := func(when string, late bool) {
 		t.Helper()
-		w := &spvWallet{wallet: r.w, log: tLogger, chainParams: r.params, acctName: "default"}
+		w.wallet = r.w
 		unspents, err := w.ListUnspent()
 		if err != nil {
 			t.Fatal(err)
@@ -168,13 +179,13 @@ func TestLateSwapChange(t *testing.T) {
 		}
 		coins, want := tCoins-3, uint64(tCoins-3)*1e8
 		if !late {
-			coins, want = coins+2, want+7e7
+			coins, want = coins+3, want+65e6
 		}
-		if len(utxos) != coins || sum != want || len(known) != tCoins-1 {
+		if len(utxos) != coins || sum != want || len(known) != tCoins {
 			t.Errorf("%s: %d coins of %d to choose from, want %d of %d, %d known", when, len(utxos), sum, coins, want, len(known))
 		}
 		bal, err := w.Balances()
-		if err != nil || toSatoshi(bal.Mine.Trusted) != want || toSatoshi(bal.Mine.Trusted+bal.Mine.Untrusted) != uint64(tCoins-3)*1e8+7e7 {
+		if err != nil || toSatoshi(bal.Mine.Trusted) != want || toSatoshi(bal.Mine.Trusted+bal.Mine.Untrusted) != uint64(tCoins-3)*1e8+85e6 {
 			t.Errorf("%s: balance %+v, want %d, error %v", when, bal.Mine, want, err)
 		}
 		btc := &baseWallet{node: w}
@@ -188,11 +199,25 @@ func TestLateSwapChange(t *testing.T) {
 				t.Errorf("%s: coin %d: error %v", when, i, err)
 			}
 		}
-		if err := btc.checkLateSwap(NewOutPoint(&chainhash.Hash{7}, 0), NewOutPoint(&hash, 9)); (err != nil) != late {
-			t.Errorf("%s: two coins, one unknown: error %v", when, err)
+		coin, unknown := NewOutPoint(&hash, 9), NewOutPoint(&chainhash.Hash{7}, 0)
+		for _, pts := range [][]OutPoint{{coin, unknown}, {unknown, coin}} {
+			if err := btc.checkLateSwap(pts...); (err != nil) != late {
+				t.Errorf("%s: two coins, one unknown: error %v", when, err)
+			}
 		}
 	}
 	check("before the lock time", false)
+
+	// What cannot be told to be free is not.
+	w.wallet = &tLabeler{BTCWallet: r.w, unread: &hash}
+	if unspents, err := w.ListUnspent(); err != nil {
+		t.Fatal(err)
+	} else if _, _, sum, err := ConvertUnspent(0, unspents, r.params); err != nil || sum != uint64(tCoins-3)*1e8+4e7 {
+		t.Errorf("a swap is not read: %d to choose from, error %v", sum, err)
+	}
+	if bal, err := w.Balances(); err != nil || toSatoshi(bal.Mine.Trusted) != uint64(tCoins-3)*1e8+4e7 {
+		t.Errorf("a swap is not read: balance %+v, error %v", bal, err)
+	}
 	for _, swap := range swaps {
 		r.label(swap, time.Now().Add(-time.Minute))
 	}
@@ -210,13 +235,18 @@ type tLabeler struct {
 	until time.Time
 	err   error
 
-	parent    *wtxmgr.TxDetails // of tTxHash
-	parentErr error
+	parent *wtxmgr.TxDetails // of tTxHash
+	unread *chainhash.Hash
 }
 
+var errUnread = errors.New("not read")
+
 func (w *tLabeler) WalletTransaction(txHash *chainhash.Hash) (*wtxmgr.TxDetails, error) {
-	if *txHash == *tTxHash && (w.parent != nil || w.parentErr != nil) {
-		return w.parent, w.parentErr
+	if w.unread != nil && *txHash == *w.unread {
+		return nil, errUnread
+	}
+	if w.parent != nil && *txHash == *tTxHash {
+		return w.parent, nil
 	}
 	return w.BTCWallet.WalletTransaction(txHash)
 }
@@ -247,7 +277,7 @@ func TestSwapLabel(t *testing.T) {
 	}
 	var handed *chainhash.Hash
 	swaps := &asset.Swaps{
-		Inputs:    asset.Coins{NewOutput(tTxHash, 0, toSatoshi(5))},
+		Inputs:    asset.Coins{NewOutput(&chainhash.Hash{7}, 0, toSatoshi(1)), NewOutput(tTxHash, 0, toSatoshi(5))},
 		Contracts: []*asset.Contract{contract(first.Add(time.Hour)), contract(first), contract(first.Add(time.Minute))},
 		FeeRate:   tBTC.MaxFeeRate,
 		BeforeSend: func([]byte, []asset.Receipt, asset.Coin, uint64) error {
@@ -262,22 +292,36 @@ func TestSwapLabel(t *testing.T) {
 
 	// A swap is not paid with an output that hangs on a late one, nor is it pulled
 	// into a block by an acceleration.
-	parent := &wtxmgr.TxDetails{Label: SwapLabel(time.Now().Add(-time.Minute))}
-	parent.Block.Height = -1
+	pending := func(label string) *wtxmgr.TxDetails {
+		tx := &wtxmgr.TxDetails{Label: label}
+		tx.MsgTx = *tKeptTx(&wire.OutPoint{Hash: chainhash.Hash{9}}, nil, 1e8, nil)
+		tx.Block.Height = -1
+		return tx
+	}
+	lateSwap := pending(SwapLabel(time.Now().Add(-time.Minute)))
 	change := NewOutput(tTxHash, 0, toSatoshi(5))
 	node.changeAddrErr = errors.New("an address is used")
-	for _, parentErr := range []error{nil, errors.New("not read")} {
-		labeler.parent, labeler.parentErr = parent, parentErr
-		if _, _, _, err := w.Swap(swaps); err == nil || errors.Is(err, asset.ErrLateSwap) != (parentErr == nil) || errors.Is(err, node.changeAddrErr) || labeler.hash != nil || handed != nil || node.sentRawTx != nil {
+	node.lockedCoins = []*RPCOutpoint{{TxID: tTxHash.String()}} // as while the order has more swaps
+	for _, tt := range []struct {
+		parent *wtxmgr.TxDetails
+		unread *chainhash.Hash
+		err    error
+	}{
+		{lateSwap, nil, asset.ErrLateSwap},
+		{nil, tTxHash, errUnread},
+		{pending(""), &chainhash.Hash{9}, errUnread},
+	} {
+		labeler.parent, labeler.unread = tt.parent, tt.unread
+		if _, _, _, err := w.Swap(swaps); !errors.Is(err, tt.err) || labeler.hash != nil || handed != nil || node.sentRawTx != nil {
 			t.Fatalf("paid with a late swap's change: label %t, handed over %t, sent %t, error %v", labeler.hash != nil, handed != nil, node.sentRawTx != nil, err)
 		}
-		if err := w.changeCanBeAccelerated(change, true); err == nil || parentErr != nil && !errors.Is(err, parentErr) ||
-			parentErr == nil && !errors.Is(err, asset.ErrLateSwap) {
+		if err := w.changeCanBeAccelerated(change, true); !errors.Is(err, tt.err) {
 			t.Fatalf("a late swap can be accelerated: error %v", err)
 		}
 	}
-	node.changeAddrErr, labeler.parentErr = nil, nil
-	parent.Block.Height = 5 // mined in between
+	node.changeAddrErr, node.lockedCoins = nil, nil
+	labeler.parent, labeler.unread = lateSwap, nil
+	lateSwap.Block.Height = 5 // mined in between
 	if _, _, _, err := w.Swap(swaps); err != nil {
 		t.Fatal(err)
 	}

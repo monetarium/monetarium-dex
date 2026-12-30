@@ -76,6 +76,10 @@ func TestLateSwap(t *testing.T) {
 	if n := len(peer.taken); n != 0 {
 		t.Fatalf("%d more sent", n)
 	}
+	r.label(late, time.Now().Add(-time.Minute))
+	if _, err := r.w.chainClient.SendRawTransaction(late, false); err != nil || len(peer.taken) != 0 {
+		t.Fatalf("%d sent a minute after the lock time, error %v", len(peer.taken), err)
+	}
 	for _, tx := range []*wire.MsgTx{late, swap, parent, child} {
 		r.checkPending(tx, 3)
 	}
