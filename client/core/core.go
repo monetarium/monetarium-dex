@@ -8312,8 +8312,15 @@ func (c *Core) reReserveFunding(w *xcWallet) {
 			if coins != nil {
 				tracker.coinsLocked = len(coins) > 0
 				tracker.coins = mapifyCoins(coins)
-			} else if fromID == w.AssetID && !tracker.changeSought {
-				tracker.maybeReturnCoins() // the wallet may have been away when the last match was revoked
+			} else if fromID == w.AssetID && !tracker.changeSought && !tracker.maySwapLater() {
+				// The wallet may have been away when the last match was revoked.
+				if w.traits.IsAccountLocker() {
+					// The new wallet has reserved nothing for this order. Fees that a
+					// token's parent has, if it is the old one, stay reserved in it.
+					tracker.coinsLocked, tracker.changeLocked = false, false
+				} else {
+					tracker.returnCoins()
+				}
 			}
 			if unsent, _ := tracker.unsentSwap(); fromID == w.AssetID && tracker.changeSought && len(unsent) > 0 {
 				tracker.lockUnsentInputs(unsent[0].MetaData.Proof.UnsentSwap)

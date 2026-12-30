@@ -204,6 +204,9 @@ func (w *tNetWallet) ReturnCoins(coins asset.Coins) error {
 }
 
 func (w *tNetWallet) Refund(coinID, contract dex.Bytes, _ uint64) (dex.Bytes, error) {
+	if w.refundErr != nil {
+		return nil, w.refundErr
+	}
 	tx := w.find(coinID)
 	if tx == nil || !tx.out {
 		return nil, asset.CoinNotFoundError

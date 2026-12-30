@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"decred.org/dcrdex/client/asset"
+	"decred.org/dcrdex/client/db"
 	"decred.org/dcrdex/dex"
 	"decred.org/dcrdex/dex/encode"
 )
@@ -123,11 +124,41 @@ func TestDisconnectWaitsForSend(t *testing.T) {
 	if err := send(); err != nil {
 		t.Fatalf("a send after the wallet is connected again: %v", err)
 	}
+	rig.shutdown()
+	tDone(t, tGo(rig.core.wg.Wait), "a send that has ended holds the stop")
+}
+
+// TestDisconnectWaitsForSends checks that the close of a wallet waits for each of
+// two sends.
+func TestDisconnectWaitsForSends(t *testing.T) {
+	_, wallet, w := tSlowSendRig(t, time.Minute)
+	release, err := wallet.holdOpen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseLast, err := wallet.holdOpen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	walletClosed := w.closed
+	disconnected := tGo(wallet.Disconnect)
+	releaseLast()
+	select {
+	case <-walletClosed:
+		t.Fatal("closed in the middle of the first send")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	tDone(t, disconnected, "Disconnect does not end")
+	tDone(t, walletClosed, "the wallet is not closed")
 }
 
 // TestHungSend checks that a send that never ends holds up neither the close of
 // its wallet nor the stop of core for more than sendWait.
 func TestHungSend(t *testing.T) {
+	if sendWait < 5*time.Second || sendWait > 30*time.Second {
+		t.Errorf("a stop waits %v for a send", sendWait)
+	}
 	for _, stop := range []bool{false, true} {
 		rig, wallet, w := tSlowSendRig(t, 100*time.Millisecond)
 		sent := tGo(func() { rig.core.Send(tPW, tUTXOAssetA.ID, 1e8, "addr", false) })
@@ -182,15 +213,17 @@ func TestSendMaybeSent(t *testing.T) {
 			errors.As(err, &sentErr) != maybe || maybe && sentErr.TxID != txID {
 			t.Fatalf("maybe sent %t: error %v", maybe, err)
 		}
-		found := false
+		found, balance := false, false
 		for more := true; more; {
 			select {
 			case note := <-feed.C:
+				balance = balance || note.Type() == NoteTypeBalance
 				if note.Type() != NoteTypeSend {
 					continue
 				}
 				found = true
-				if note.Topic() != wantTopic || maybe && !strings.Contains(note.Details(), txID) {
+				if note.Topic() != wantTopic || note.Severity() != db.ErrorLevel ||
+					maybe && !strings.Contains(note.Details(), "transaction "+txID) {
 					t.Fatalf("maybe sent %t: note %s: %s", maybe, note.Topic(), note.Details())
 				}
 			default:
@@ -198,8 +231,8 @@ func TestSendMaybeSent(t *testing.T) {
 			}
 		}
 		feed.ReturnFeed()
-		if !found {
-			t.Fatalf("maybe sent %t: no note", maybe)
+		if !found || balance != maybe {
+			t.Fatalf("maybe sent %t: note %t, balance %t", maybe, found, balance)
 		}
 	}
 }

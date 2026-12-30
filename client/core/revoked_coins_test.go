@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"decred.org/dcrdex/client/asset"
+	"decred.org/dcrdex/dex/encode"
 	"decred.org/dcrdex/dex/order"
 )
 
@@ -80,18 +82,42 @@ func TestRevokedMatchCoins(t *testing.T) {
 	})
 }
 
+// TestRevokedMatchAccount checks that a new account wallet is not asked to return what
+// the old one had reserved for an order without more swaps: it would take that from
+// what another order has.
+func TestRevokedMatchAccount(t *testing.T) {
+	for _, account := range []bool{true, false} {
+		a := newTAudit(t, order.Maker, order.NewlyMatched)
+		a.addOurMatch(t, order.Maker, a.store(t)).Status = order.MakerSwapCast // so that the order is not left out
+		a.tracker.metaData.Status, a.match.MetaData.Proof.ServerRevoked = order.OrderStatusExecuted, true
+		a.tracker.change, a.tracker.changeLocked = nil, false
+		a.tracker.coins, a.tracker.coinsLocked = map[string]asset.Coin{"": &tCoin{id: encode.RandomBytes(36)}}, true
+		wallet := a.tracker.wallets.fromWallet
+		if account {
+			wallet.traits |= asset.WalletTraitAccountLocker
+		}
+		a.from.returnedCoins = nil
+		a.rig.core.reReserveFunding(wallet)
+		if returned := len(a.from.returnedCoins) != 0; returned == account || a.tracker.hasFundingCoins() {
+			t.Errorf("account %t: returned %t, the order has coins: %t", account, returned, a.tracker.hasFundingCoins())
+		}
+	}
+}
+
 // TestUnsentSwapNoRefundNote checks that a maker's swap that never got out gives no
 // note of a failed refund. A wallet that is not synced cannot tell, and for a swap
-// that was sent the note is right.
+// that was sent, or after another error, the note is right.
 func TestUnsentSwapNoRefundNote(t *testing.T) {
 	for _, tt := range []struct {
 		name           string
 		sent, unsynced bool
+		err            error // of the refund, instead of not found
 		want           int
 	}{
 		{name: "never got out"},
 		{name: "wallet not synced", unsynced: true, want: 1},
 		{name: "sent", sent: true, want: 1},
+		{name: "another error", err: tErr, want: 1},
 	} {
 		a, w, _ := newTNetAudit(t, order.Maker)
 		w.set(false, false, errors.New("test error"))
@@ -100,7 +126,7 @@ func TestUnsentSwapNoRefundNote(t *testing.T) {
 			t.Fatalf("%s: the swap is not on record as unsent", tt.name)
 		}
 		a.matchedAgo(a.tracker.lockTimeMaker + time.Minute)
-		w.contractExpired = true
+		w.contractExpired, w.refundErr = true, tt.err
 		if tt.sent {
 			a.match.MetaData.Proof.UnsentSwap = nil
 		}
@@ -110,7 +136,7 @@ func TestUnsentSwapNoRefundNote(t *testing.T) {
 		if refunded, failed, _ := refundNotes(feed); refunded != 0 || failed != tt.want {
 			t.Errorf("%s: %d notes of a refund, %d of a failed one, want 0 and %d", tt.name, refunded, failed, tt.want)
 		}
-		if a.match.nextRefund.IsZero() {
+		if tt.err == nil && a.match.nextRefund.IsZero() {
 			t.Errorf("%s: no refund was tried", tt.name)
 		}
 		feed.ReturnFeed()

@@ -1783,10 +1783,11 @@ func (u *unifiedExchangeAdaptor) confirmDeposit(ctx context.Context, txID string
 	return false
 }
 
-var errDepositUnclear = errors.New("no deposit is made since one that may have been sent is not tracked: check it, then restart the bot")
+var errDepositUnclear = errors.New("no deposit, nor a withdrawal planned with one, is made since a deposit that may have been sent is not tracked: check it, then restart the bot")
 
 // setDepositUnclear stops further deposits, and takes the amount from the bot's
-// balance: it would otherwise trade with funds that it may not have.
+// balance: it would otherwise trade with funds that it may not have. The network fee
+// of an account's deposit, which nobody knows here, stays in.
 func (u *unifiedExchangeAdaptor) setDepositUnclear(assetID uint32, amount uint64) {
 	u.depositUnclear.Store(true)
 	u.balancesMtx.Lock()

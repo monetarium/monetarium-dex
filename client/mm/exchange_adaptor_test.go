@@ -4162,6 +4162,16 @@ func TestDepositNotRepeated(t *testing.T) {
 		if _, err := adaptor.transfer(planned, 1); (err != nil) != unclear {
 			t.Fatalf("%s: error %v before the funds are freed", name, err)
 		}
+		if unclear {
+			planned = &distribution{baseInv: &assetInventory{}, quoteInv: &assetInventory{toDeposit: 1e6, dexPending: 1e6}}
+			if _, err := adaptor.transfer(planned, 1); !errors.Is(err, errDepositUnclear) {
+				t.Fatalf("%s: error %v before the quote funds are freed", name, err)
+			}
+			planned = &distribution{baseInv: &assetInventory{toWithdraw: 1e6}, quoteInv: &assetInventory{}}
+			if _, err := adaptor.transfer(planned, 1); err != nil {
+				t.Fatalf("%s: a withdrawal alone: %v", name, err)
+			}
+		}
 	}
 }
 
