@@ -301,6 +301,37 @@ func TestSpentCheckLimit(t *testing.T) {
 	}
 }
 
+// TestSyncerPause checks that the next syncer does not start before a publish that
+// ended with the last one has had time to drop its transaction, and that a wallet
+// that closes does not wait for that.
+func TestSyncerPause(t *testing.T) {
+	was := syncerPause
+	defer func() { syncerPause = was }()
+	if was < 5*time.Second || was > 30*time.Second {
+		t.Errorf("a pause of %v", was)
+	}
+	syncerPause = 100 * time.Millisecond
+	w, _ := tNewSpvWallet()
+	ctx, cancel := context.WithCancel(tCtx)
+	defer cancel()
+	var ended time.Time
+	runs := 0
+	w.spvLoop(ctx, func(context.Context) error {
+		if runs++; runs > 1 && time.Since(ended) < syncerPause {
+			t.Errorf("the next syncer after %v", time.Since(ended))
+		}
+		if runs == 3 {
+			syncerPause = time.Minute
+			time.AfterFunc(10*time.Millisecond, cancel)
+		}
+		ended = time.Now()
+		return errors.New("no peers")
+	})
+	if runs != 3 || time.Since(ended) > 10*time.Second {
+		t.Errorf("%d syncers, the loop ended after %v", runs, time.Since(ended))
+	}
+}
+
 // TestSendSyncerEnds checks that a user's send whose syncer ends under way is not
 // reported as failed: the next syncer may have sent it before the wallet dropped it.
 func TestSendSyncerEnds(t *testing.T) {
