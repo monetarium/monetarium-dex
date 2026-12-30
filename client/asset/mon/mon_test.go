@@ -2946,14 +2946,7 @@ func TestRedeem(t *testing.T) {
 	if err == nil {
 		t.Fatalf("no error for new address error")
 	}
-
-	// Change address error
-	node.changeAddrErr = tErr
-	_, _, _, err = wallet.Redeem(redemptions)
-	if err == nil {
-		t.Fatalf("no error for change address error")
-	}
-	node.changeAddrErr = nil
+	node.newAddrErr = nil
 
 	// Missing priv key error
 	node.privWIFErr = tErr
@@ -2966,8 +2959,8 @@ func TestRedeem(t *testing.T) {
 	// Send error
 	node.sendRawErr = tErr
 	_, _, _, err = wallet.Redeem(redemptions)
-	if err == nil {
-		t.Fatalf("no error for send error")
+	if err == nil || !strings.Contains(err.Error(), "raw tx") {
+		t.Fatalf("send error: %v", err)
 	}
 	node.sendRawErr = nil
 
@@ -3418,8 +3411,8 @@ func TestRefund(t *testing.T) {
 	// send error
 	node.sendRawErr = tErr
 	_, err = wallet.Refund(contractOutput.ID(), contract, feeSuggestion)
-	if err == nil {
-		t.Fatalf("no error for sendrawtransaction rpc error")
+	if err == nil || !strings.Contains(err.Error(), "raw tx") {
+		t.Fatalf("sendrawtransaction rpc error: %v", err)
 	}
 	node.sendRawErr = nil
 

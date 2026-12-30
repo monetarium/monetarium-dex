@@ -4,7 +4,9 @@ package btc
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,4 +90,35 @@ func TestDroppedRedeemMined(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestSendErrorNoRawTx checks that the error of a send does not have the signed
+// transaction, and that the error of a refund does.
+func TestSendErrorNoRawTx(t *testing.T) {
+	runRubric(t, func(t *testing.T, segwit bool, walletType string) {
+		wallet, node, shutdown := tNewWallet(segwit, walletType)
+		defer shutdown()
+		addr := btcAddr(segwit)
+		node.signFunc = func(tx *wire.MsgTx) { signFunc(tx, 0, segwit) }
+		baseTx := wire.NewMsgTx(2)
+		baseTx.AddTxIn(wire.NewTxIn(wire.NewOutPoint(tTxHash, 0), nil, nil))
+		baseTx.AddTxOut(wire.NewTxOut(1e8, []byte{0x51}))
+		for _, badHash := range []bool{false, true} {
+			node.sendErr = tErr
+			if badHash {
+				node.sendErr, node.badSendHash = nil, tTxHash
+			}
+			tx, err := wallet.sendWithReturn(baseTx.Copy(), addr, 5e8, 1e8, 10)
+			if err == nil || tx == nil {
+				t.Fatalf("no error or no transaction: %v", err)
+			}
+			raw := hex.EncodeToString(wallet.wireBytes(tx))
+			if strings.Contains(err.Error(), raw) {
+				t.Errorf("a send's error has the transaction: %v", err)
+			}
+			if _, err = wallet.broadcastTx(tx); err == nil || !strings.Contains(err.Error(), raw) {
+				t.Errorf("a refund's error does not have the transaction: %v", err)
+			}
+		}
+	})
 }

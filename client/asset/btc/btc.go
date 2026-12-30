@@ -4994,7 +4994,7 @@ func (btc *baseWallet) sendWithReturn(baseTx *wire.MsgTx, addr btcutil.Address,
 		return nil, err
 	}
 
-	_, err = btc.broadcastTx(signedTx)
+	_, err = btc.sendTx(signedTx)
 	return signedTx, err
 }
 
@@ -5124,15 +5124,27 @@ func (btc *baseWallet) signTxAndAddChange(baseTx *wire.MsgTx, addr btcutil.Addre
 	return msgTx, change, fee, nil
 }
 
+// broadcastTx sends the transaction. Its error has the raw transaction, which may
+// be the only copy of a swap, a redemption or a refund.
 func (btc *baseWallet) broadcastTx(signedTx *wire.MsgTx) (*chainhash.Hash, error) {
+	txHash, err := btc.sendTx(signedTx)
+	if err != nil {
+		return nil, fmt.Errorf("%w, raw tx: %x", err, btc.wireBytes(signedTx))
+	}
+	return txHash, nil
+}
+
+// sendTx sends the transaction. Its error may be shown to the user and logged, so
+// it does not have the raw transaction.
+func (btc *baseWallet) sendTx(signedTx *wire.MsgTx) (*chainhash.Hash, error) {
 	txHash, err := btc.node.SendRawTransaction(signedTx)
 	if err != nil {
-		return nil, fmt.Errorf("sendrawtx error: %w, raw tx: %x", err, btc.wireBytes(signedTx))
+		return nil, fmt.Errorf("sendrawtx error: %w", err)
 	}
 	checkHash := btc.hashTx(signedTx)
 	if *txHash != *checkHash {
 		return nil, fmt.Errorf("transaction sent, but received unexpected transaction ID back from RPC server. "+
-			"expected %s, got %s. raw tx: %x", checkHash, *txHash, btc.wireBytes(signedTx))
+			"expected %s, got %s", checkHash, *txHash)
 	}
 	return txHash, nil
 }

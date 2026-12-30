@@ -3300,8 +3300,8 @@ func testRedeem(t *testing.T, segwit bool, walletType string) {
 	// Send error
 	node.sendErr = tErr
 	_, _, _, err = wallet.Redeem(redemptions)
-	if err == nil {
-		t.Fatalf("no error for send error")
+	if err == nil || !strings.Contains(err.Error(), "raw tx") {
+		t.Fatalf("send error: %v", err)
 	}
 	node.sendErr = nil
 
@@ -3701,6 +3701,9 @@ func testRefund(t *testing.T, segwit bool, walletType string) {
 	// send error
 	node.sendErr = tErr
 	ensureErr("send error")
+	if !strings.Contains(err.Error(), "raw tx") {
+		t.Fatalf("no transaction in the error: %v", err)
+	}
 	node.sendErr = nil
 
 	// bad checkhash

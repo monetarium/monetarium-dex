@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 
 	"decred.org/dcrdex/client/asset"
@@ -120,6 +121,13 @@ func TestSendBroadcastErrorWalletHasTx(t *testing.T) {
 			if tt.wantErr || tt.maybe {
 				if err == nil {
 					t.Fatalf("%s, withdraw %v: no error, coin %v", tt.name, withdraw, coin)
+				}
+				raw := hex.EncodeToString(wallet.wireBytes(node.sentRawTx))
+				if strings.Contains(err.Error(), raw) {
+					t.Fatalf("%s, withdraw %v: the error has the transaction: %v", tt.name, withdraw, err)
+				}
+				if _, err := wallet.broadcastTx(node.sentRawTx); tt.sendErr != nil && (err == nil || !strings.Contains(err.Error(), raw)) {
+					t.Fatalf("%s: a refund's error does not have the transaction: %v", tt.name, err)
 				}
 				if tt.sendErr != nil && !errors.Is(err, tt.sendErr) {
 					t.Fatalf("%s, withdraw %v: error %v is not the broadcast's", tt.name, withdraw, err)

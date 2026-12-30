@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,7 +80,11 @@ func checkBeforeSend(t *testing.T, wallet *baseWallet, node *testData, segwit bo
 		t.Error("the inputs of a refused swap are free")
 	}
 
-	refuse = nil
+	refuse, node.sendErr = nil, tErr
+	if _, _, _, err := wallet.Swap(swaps); err == nil || !strings.Contains(err.Error(), "raw tx") {
+		t.Fatalf("a swap that is not sent: %v", err)
+	}
+	node.sendErr, node.sentRawTx = nil, nil
 	rs, c, f, err := wallet.Swap(swaps)
 	if err != nil {
 		t.Fatal(err)
