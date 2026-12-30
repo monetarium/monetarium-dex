@@ -7974,7 +7974,13 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 		// coin(s). If they are not found, block new matches and swap attempts.
 		needsCoins := len(matchesNeedingCoins) > 0
 		isActive := tracker.metaData.Status == order.OrderStatusBooked || tracker.metaData.Status == order.OrderStatusEpoch
-		if isActive || needsCoins {
+		unsent, until := tracker.unsentSwap()
+		if len(unsent) > 0 && time.Now().Before(until) {
+			// The change is there only if the swap is sent. Until sendUnsentSwaps
+			// has found out, nothing else may take the coins.
+			tracker.changeSought = true
+			tracker.lockUnsentInputs(unsent[0].MetaData.Proof.UnsentSwap)
+		} else if isActive || needsCoins {
 			coinIDs := trade.Coins
 			if len(tracker.metaData.ChangeCoin) != 0 {
 				coinIDs = []order.CoinID{tracker.metaData.ChangeCoin}
@@ -8022,7 +8028,7 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 
 		// Balances should be updated for any orders with locked wallet coins,
 		// or orders with funds locked in contracts.
-		if isActive || needsCoins || tracker.unspentContractAmounts() > 0 {
+		if isActive || needsCoins || tracker.changeSought || tracker.unspentContractAmounts() > 0 {
 			relocks.count(tracker.wallets.fromWallet.AssetID)
 			if _, is := tracker.accountRedeemer(); is {
 				relocks.count(tracker.wallets.toWallet.AssetID)
@@ -8226,7 +8232,10 @@ func (c *Core) reReserveFunding(w *xcWallet) {
 			// nil coins = no locking required, empty coins = something went
 			// wrong, non-empty means locking required.
 			var coins asset.Coins
-			if fromID == w.AssetID && (isActive || needsCoins) {
+			tracker.mtx.RLock()
+			changeSought := tracker.changeSought // sendUnsentSwaps gets the coins
+			tracker.mtx.RUnlock()
+			if fromID == w.AssetID && !changeSought && (isActive || needsCoins) {
 				coins = []asset.Coin{} // should already be
 				coinIDs := trade.Coins
 				if len(tracker.metaData.ChangeCoin) != 0 {
@@ -8275,6 +8284,9 @@ func (c *Core) reReserveFunding(w *xcWallet) {
 			if coins != nil {
 				tracker.coinsLocked = len(coins) > 0
 				tracker.coins = mapifyCoins(coins)
+			}
+			if unsent, _ := tracker.unsentSwap(); fromID == w.AssetID && tracker.changeSought && len(unsent) > 0 {
+				tracker.lockUnsentInputs(unsent[0].MetaData.Proof.UnsentSwap)
 			}
 
 			// Refund and redemption reserves for booked orders.

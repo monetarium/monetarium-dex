@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/bits"
 	"slices"
@@ -366,6 +367,13 @@ type trackedTrade struct {
 	redemptionLocked uint64 // remaining locked of redemptionReserves
 	refundLocked     uint64 // remaining locked of refundReserves
 	readyToTick      bool   // this will be false if either of the wallets cannot be connected and unlocked
+
+	// changeSought is set from the failure of a swap that is on record, or a
+	// restart with one, until its change is found, and there is no other swap
+	// before that. See sendUnsentSwaps. Both are protected by mtx.
+	changeSought bool
+	unsentInputs asset.Coins // that this process has locked for the unsent swap
+	cancelAt     time.Time   // when an order that stays unfunded is canceled
 }
 
 // newTrackedTrade is a constructor for a trackedTrade.
@@ -750,21 +758,27 @@ func (t *trackedTrade) coreOrderInternal() *Order {
 	return corder
 }
 
-// hasFundingCoins indicates if either funding or change coins are locked.
+// hasFundingCoins indicates if either funding or change coins are locked, or the
+// change is being looked for.
 // This should be called with the mtx at least read locked.
 func (t *trackedTrade) hasFundingCoins() bool {
-	return t.changeLocked || t.coinsLocked
+	return t.changeLocked || t.coinsLocked || t.changeSought
 }
 
 // lockedAmount is the total value of all coins currently locked for this trade.
-// Returns the value sum of the initial funding coins if no swap has been sent,
-// otherwise, the value of the locked change coin is returned.
+// Returns the value sum of the initial funding coins if no swap has been sent, or
+// that of the inputs of a swap whose send has failed, otherwise, the value of the
+// locked change coin is returned.
 // NOTE: This amount only applies to the wallet from which swaps are sent. This
 // is the BASE asset wallet for a SELL order and the QUOTE asset wallet for a
 // BUY order.
 // lockedAmount should be called with the mtx >= RLocked.
 func (t *trackedTrade) lockedAmount() (locked uint64) {
-	if t.coinsLocked {
+	if len(t.unsentInputs) > 0 { // the change of the unsent swap is part of them
+		for _, coin := range t.unsentInputs {
+			locked += coin.Value()
+		}
+	} else if t.coinsLocked {
 		// This implies either no swap has been sent, or the trade has been
 		// resumed on restart after a swap that produced locked change (partial
 		// fill and still booked) since restarting loads into coins/coinsLocked.
@@ -1488,6 +1502,9 @@ func (t *trackedTrade) unspentContractAmounts() (amount uint64) {
 			// by Taker, we should consider it spent.
 			continue
 		}
+		if match.swapUnsent() {
+			continue // its coins are still ours, and locked
+		}
 		if (side == order.Maker && status >= order.MakerSwapCast) ||
 			(side == order.Taker && status == order.TakerSwapCast) {
 			swapAmount := match.Quantity
@@ -1498,6 +1515,17 @@ func (t *trackedTrade) unspentContractAmounts() (amount uint64) {
 		}
 	}
 	return
+}
+
+// tooLateToSwap is whether our contract would expire in the past, as the taker,
+// or, as the maker, the taker's could not be redeemed any more, with the same
+// margin as in isRedeemable, and ours would only wait for its refund.
+func (t *trackedTrade) tooLateToSwap(match *matchTracker) bool {
+	left := time.Until(match.matchTime().Add(t.lockTimeTaker))
+	if match.Side == order.Maker {
+		return left < t.lockTimeTaker/8
+	}
+	return left < 0
 }
 
 // isSwappable will be true if the match is ready for a swap transaction to be
@@ -1549,6 +1577,7 @@ func (t *trackedTrade) isSwappable(ctx context.Context, match *matchTracker) (re
 				t.ID(), match, unbip(wallet.AssetID))
 			ready = false
 		}
+		ready = ready && !t.changeSought // it pays for this swap
 		// Read after the status: it is set before a reconnect.
 		_, checkServerRevoke := match.exceptions()
 		ready = ready && !checkServerRevoke
@@ -1559,10 +1588,9 @@ func (t *trackedTrade) isSwappable(ctx context.Context, match *matchTracker) (re
 		if match.Side != order.Maker || len(match.MetaData.Proof.ContractData) != 0 {
 			return false, false
 		}
-		// The same margin as in isRedeemable: the taker's swap could not be
-		// redeemed any more, ours would only wait for its refund.
-		if lockTime := match.matchTime().Add(t.lockTimeTaker); time.Until(lockTime) < t.lockTimeTaker/8 {
-			t.dc.log.Errorf("Too late to redeem the taker's swap, which would expire at %v. REVOKING!", lockTime)
+		if t.tooLateToSwap(match) {
+			t.dc.log.Errorf("Too late to redeem the taker's swap, which would expire at %v. REVOKING!",
+				match.matchTime().Add(t.lockTimeTaker))
 			return false, true // REVOKE!
 		}
 		return true, false
@@ -1592,9 +1620,8 @@ func (t *trackedTrade) isSwappable(ctx context.Context, match *matchTracker) (re
 				t.dc.log.Errorf("Counter-party's swap expired before we could broadcast our own. REVOKING!")
 				return false, true // REVOKE!
 			}
-			matchTime := match.matchTime()
-			if lockTime := matchTime.Add(t.lockTimeTaker); time.Until(lockTime) < 0 {
-				t.dc.log.Errorf("Our contract would expire in the past (%v). REVOKING!", lockTime)
+			if t.tooLateToSwap(match) {
+				t.dc.log.Errorf("Our contract would expire in the past (%v). REVOKING!", match.matchTime().Add(t.lockTimeTaker))
 				return false, true // REVOKE!
 			}
 			ready = confs >= req
@@ -2056,6 +2083,10 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 	defer t.tickLock.Unlock()
 	tLock = time.Since(tStart)
 
+	if c.sendUnsentSwaps(t, assets) {
+		defer c.cancelUnfunded(t) // after the redeems and the refunds
+	}
+
 	var swaps, asks, redeems, refunds, revokes, searches, redemptionConfirms,
 		dynamicSwapFeeConfirms, dynamicRedemptionFeeConfirms []*matchTracker
 	watchesEnded := make(map[*matchTracker]bool) // whether the refund is confirmed
@@ -2385,6 +2416,9 @@ func (c *Core) resendPendingRequests(t *trackedTrade) {
 	}
 
 	for _, match := range t.matches {
+		if match.swapUnsent() {
+			continue // sendUnsentSwaps is first
+		}
 		proof, auth := &match.MetaData.Proof, &match.MetaData.Proof.Auth
 		// Do not resend pending requests for revoked matches.
 		// Matches where we've refunded our swap or we auto-redeemed maker's
@@ -2561,6 +2595,9 @@ func (c *Core) swapMatches(t *trackedTrade, matches []*matchTracker) error {
 // This method modifies match fields and MUST be called with the trackedTrade
 // mutex lock held for writes.
 func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *errorSet) {
+	if t.changeSought { // a group before this one has failed
+		return
+	}
 	// Prepare the asset.Contracts.
 	contracts := make([]*asset.Contract, len(matches))
 	// These matches may have different fee rates, matched in different epochs.
@@ -2677,7 +2714,32 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 	// too late.
 	isAway := func() bool { return !fromWallet.connected() || fromWallet.checkPeersAndSyncStatus() != nil }
 	walletAway := isAway()
+	// The swap is on record before a peer can have it: without its contract and,
+	// for the maker, the secret there is no refund and no redemption.
+	var recorded bool
+	swaps.BeforeSend = func(rawTx []byte, receipts []asset.Receipt, change asset.Coin, fees uint64) error {
+		unsent := &db.UnsentSwap{Tx: rawTx, Inputs: coinIDs}
+		if err := t.recordSwaps(matches, receipts, change, fees, lockChange, unsent); err != nil {
+			return err
+		}
+		recorded = true
+		return nil
+	}
 	receipts, change, fees, err := fromWallet.Swap(swaps)
+	if recorded && (err != nil || t.lookUpSwap(c.ctx, matches[0]) != nil) {
+		// It may be out. From here on this transaction is sent and no other.
+		t.coinsLocked = false
+		if err != nil || !lockChange || change == nil { // else Swap has locked the change
+			t.changeLocked, t.change = false, nil
+		}
+		t.changeSought, t.unsentInputs = true, inputs
+		t.lockUnsentInputs(matches[0].MetaData.Proof.UnsentSwap)
+		if err == nil {
+			err = errors.New("the wallet does not have it")
+		}
+		errs.add("the %s swap transaction may not have been sent and will be sent again: %v", fromWallet.Symbol, err)
+		return
+	}
 	if err != nil {
 		walletAway = walletAway || isAway()
 		bTimeout, tickInterval := t.broadcastTimeout(), t.dc.ticker.Dur() // bTimeout / tickCheckInterval
@@ -2742,6 +2804,50 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 			"contracts automatically.\nRefund Txs: {%s}", refundTxs)
 	}
 
+	for i, receipt := range receipts {
+		match, coin := matches[i], receipt.Coin()
+		match.swapAwayErrs = 0
+		c.log.Infof("Contract coin %v (%s), value = %d, refundable at %v (receipt = %v), match = %v",
+			coin, fromWallet.Symbol, coin.Value(), receipt.Expiration(), receipt.String(), match)
+		if secret := match.MetaData.Proof.Secret; len(secret) > 0 {
+			c.log.Tracef("Contract coin %v secret = %x", coin, secret)
+		}
+	}
+
+	// Update the db with the swap details before attempting to notify the server
+	// of the swaps.
+	var storeErr error
+	if recorded {
+		storeErr = t.storeSwapsSent(matches[:len(receipts)])
+	} else {
+		storeErr = t.recordSwaps(matches, receipts, change, fees, lockChange, nil)
+	}
+	if storeErr != nil {
+		errs.addErr(storeErr)
+	}
+
+	for i, receipt := range receipts {
+		c.sendInitAsync(t, matches[i], receipt.Coin().ID(), receipt.Contract())
+	}
+}
+
+// recordSwaps updates the order and the matches with a swap transaction, and
+// stores them. Saving the swap details makes it possible to resend the `init`
+// request at a later time OR to refund the swap after locktime expires if the
+// trade does not progress as expected. If the transaction is still to be sent
+// and cannot be stored, nothing is changed.
+//
+// This method modifies match fields and MUST be called with the trackedTrade
+// mutex lock held for writes.
+func (t *trackedTrade) recordSwaps(matches []*matchTracker, receipts []asset.Receipt, change asset.Coin,
+	fees uint64, lockChange bool, unsent *db.UnsentSwap) error {
+
+	fromWallet := t.wallets.fromWallet
+	coinsLocked, changeLocked, oldChange := t.coinsLocked, t.changeLocked, t.change
+	feesPaid, changeCoin, coins := t.metaData.SwapFeesPaid, t.metaData.ChangeCoin, maps.Clone(t.coins)
+	statuses := make([]order.MatchStatus, len(receipts))
+	proofs := make([]db.MatchProof, len(receipts))
+
 	// If this is the first swap (and even if not), the funding coins
 	// would have been spent and unlocked.
 	t.coinsLocked = false
@@ -2759,41 +2865,27 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 		}
 		t.coins[cid.String()] = change
 		t.metaData.ChangeCoin = []byte(cid)
-		c.log.Debugf("Saving change coin %v (%v) to DB for order %v",
+		t.dc.log.Debugf("Saving change coin %v (%v) to DB for order %v",
 			coinIDString(fromWallet.AssetID, t.metaData.ChangeCoin), fromWallet.Symbol, t.ID())
 	}
 	t.change = change
 
-	// Process the swap for each match by updating the match with swap
-	// details and sending the `init` request to the DEX.
-	// Saving the swap details now makes it possible to resend the `init`
-	// request at a later time if sending it now fails OR to refund the
-	// swap after locktime expires if the trade does not progress as expected.
 	swapped := make([]*db.MetaMatch, len(receipts))
 	for i, receipt := range receipts {
 		match := matches[i]
-		match.swapAwayErrs = 0
-		coin := receipt.Coin()
-		c.log.Infof("Contract coin %v (%s), value = %d, refundable at %v (receipt = %v), match = %v",
-			coin, fromWallet.Symbol, coin.Value(), receipt.Expiration(), receipt.String(), match)
-		if secret := match.MetaData.Proof.Secret; len(secret) > 0 {
-			c.log.Tracef("Contract coin %v secret = %x", coin, secret)
-		}
-
-		// Update the match db data with the swap details before attempting
-		// to notify the server of the swap.
 		proof := &match.MetaData.Proof
-		contract, coinID := receipt.Contract(), []byte(coin.ID())
+		statuses[i], proofs[i] = match.Status, *proof
 		// NOTE: receipt.Contract() uniquely identifies this swap. Only the
 		// asset backend can decode this information, which may be a redeem
 		// script with UTXO assets, or a secret hash + contract version for
 		// contracts on account-based assets.
-		proof.ContractData = contract
+		proof.ContractData = receipt.Contract()
+		proof.UnsentSwap = unsent
 		if match.Side == order.Taker {
-			proof.TakerSwap = coinID
+			proof.TakerSwap = []byte(receipt.Coin().ID())
 			match.Status = order.TakerSwapCast
 		} else {
-			proof.MakerSwap = coinID
+			proof.MakerSwap = []byte(receipt.Coin().ID())
 			match.Status = order.MakerSwapCast
 		}
 		swapped[i] = &match.MetaMatch
@@ -2801,19 +2893,292 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 
 	// Store the change coin and the swaps together: with the change coin alone,
 	// a restart would find the coins for a second swap and no first one.
-	if err := t.db.UpdateOrderAndMatches(t.ID(), t.metaData, swapped); err != nil {
-		c.log.Errorf("Error storing order %s with its swaps, storing the swaps alone: %v", t.ID(), err)
-		// The swaps are sent and must be on record, whatever is wrong with the order.
-		for i, m := range swapped {
-			if err := t.db.UpdateMatch(m); err != nil {
-				errs.add("error storing swap details in database for match %s, coin %s: %v",
-					m.MatchID, coinIDString(fromWallet.AssetID, receipts[i].Coin().ID()), err)
+	err := t.db.UpdateOrderAndMatches(t.ID(), t.metaData, swapped)
+	if err == nil {
+		return nil
+	}
+	if unsent != nil {
+		t.coinsLocked, t.changeLocked, t.change = coinsLocked, changeLocked, oldChange
+		t.metaData.SwapFeesPaid, t.metaData.ChangeCoin, t.coins = feesPaid, changeCoin, coins
+		for i := range receipts {
+			matches[i].Status, matches[i].MetaData.Proof = statuses[i], proofs[i]
+		}
+		return fmt.Errorf("error storing order %s with its swaps, which are not sent: %w", t.ID(), err)
+	}
+	t.dc.log.Errorf("Error storing order %s with its swaps, storing the swaps alone: %v", t.ID(), err)
+	// The swaps are sent and must be on record, whatever is wrong with the order.
+	return t.storeMatches(matches[:len(receipts)])
+}
+
+func (t *trackedTrade) storeMatches(matches []*matchTracker) error {
+	errs := newErrorSet("order %s - ", t.ID())
+	for _, match := range matches {
+		if err := t.db.UpdateMatch(&match.MetaMatch); err != nil {
+			errs.add("error storing swap details in database for match %s: %v", match, err)
+		}
+	}
+	return errs.ifAny()
+}
+
+// storeSwapsSent records that the wallet has sent the matches' swaps.
+func (t *trackedTrade) storeSwapsSent(matches []*matchTracker) error {
+	for _, match := range matches {
+		match.MetaData.Proof.UnsentSwap = nil
+	}
+	return t.storeMatches(matches)
+}
+
+// unsentSwapWait is how long a match is kept after the last time its unsent swap
+// could be sent. Nodes drop a transaction that is not mined in 14 days.
+const unsentSwapWait = 15 * 24 * time.Hour
+
+// swapUnsent is whether the match has a swap on record that the wallet is not
+// known to have sent.
+func (m *matchTracker) swapUnsent() bool {
+	return m.MetaData.Proof.UnsentSwap != nil && m.Status != order.MatchConfirmed
+}
+
+// unsentSwap returns the matches of one unsent swap transaction, if there is any,
+// and the time until which it is sent: the first lock time of its contracts. After
+// it a maker's swap would only wait for its refund, and the refund of a taker's
+// shows the contract to a maker who, once its own swap can be refunded, could take
+// ours too.
+func (t *trackedTrade) unsentSwap() (matches []*matchTracker, until time.Time) {
+	for _, match := range t.matches {
+		if !match.swapUnsent() || len(matches) > 0 &&
+			!bytes.Equal(match.MetaData.Proof.UnsentSwap.Tx, matches[0].MetaData.Proof.UnsentSwap.Tx) {
+			continue
+		}
+		matches = append(matches, match)
+		lockTime := match.matchTime().Add(t.lockTimeTaker)
+		if match.Side == order.Maker {
+			lockTime = match.matchTime().Add(t.lockTimeMaker)
+		}
+		if until.IsZero() || lockTime.Before(until) {
+			until = lockTime
+		}
+	}
+	return matches, until
+}
+
+// lookUpSwap returns nil if the wallet has the transaction with our swap, however
+// its send has ended: a wallet that says it was sent may not have stored it.
+func (t *trackedTrade) lookUpSwap(ctx context.Context, match *matchTracker) error {
+	coinID := match.MetaData.Proof.TakerSwap
+	if match.Side == order.Maker {
+		coinID = match.MetaData.Proof.MakerSwap
+	}
+	_, err := t.wallets.fromWallet.RegFeeConfirmations(ctx, dex.Bytes(coinID))
+	return err
+}
+
+// sendUnsentSwaps sends a swap transaction on record that may not have got out
+// again, also for a revoked match: it may be out, and only once it is mined can it
+// be refunded. Then it looks for the transaction's change. It returns whether the
+// order has nothing to pay other swaps with and may never have.
+//
+// tickLock MUST be held, and the trackedTrade mutex not.
+func (c *Core) sendUnsentSwaps(t *trackedTrade, assets assetMap) (unfunded bool) {
+	t.mtx.RLock()
+	matches, _ := t.unsentSwap()
+	idle := !t.readyToTick || len(matches) == 0 && !t.changeSought || !t.wallets.fromWallet.connected()
+	t.mtx.RUnlock()
+	if idle {
+		return false
+	}
+
+	t.mtx.Lock()
+	defer t.mtx.Unlock()
+	locked := t.lockedAmount()
+	unfunded = c.sendUnsentSwapAndFindChange(t)
+	if still, _ := t.unsentSwap(); len(still) != len(matches) || t.lockedAmount() != locked {
+		assets.count(t.fromAssetID)
+		// Only now: a market maker goes by the locked amount of the last note.
+		t.notify(newOrderNote(TopicOrderStatusUpdate, "", "", db.Data, t.coreOrderInternal()))
+	}
+	if !unfunded {
+		t.cancelAt = time.Time{}
+	}
+	return unfunded
+}
+
+// cancelUnfunded cancels a standing order, as a login does: nothing would pay for
+// its next matches. It waits for two minutes, since a wallet may fail to answer
+// once. A server that does not answer holds up the trade for a minute, and with it
+// the ticks of the others, so it is not asked often.
+func (c *Core) cancelUnfunded(t *trackedTrade) {
+	t.mtx.Lock()
+	defer t.mtx.Unlock()
+	lo, is := t.Order.(*order.LimitOrder)
+	if t.cancelAt.IsZero() {
+		t.cancelAt = time.Now().Add(2 * time.Minute)
+	}
+	if !is || lo.Force != order.StandingTiF || t.cancel != nil || t.dc.status() != comms.Connected || time.Now().Before(t.cancelAt) ||
+		t.metaData.Status != order.OrderStatusEpoch && t.metaData.Status != order.OrderStatusBooked {
+		return
+	}
+	t.cancelAt = time.Now().Add(10 * time.Minute)
+	c.log.Warnf("Canceling standing limit order %v, whose last swap does not get out", t.ID())
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		if err := c.tryCancelTrade(t.dc, t); err != nil {
+			c.log.Warnf("Unable to cancel trade %v: %v", t.ID(), err)
+		}
+	}()
+}
+
+// sendUnsentSwapAndFindChange is sendUnsentSwaps for a wallet that is connected.
+//
+// This method modifies match fields and MUST be called with the trackedTrade
+// mutex lock held for writes.
+func (c *Core) sendUnsentSwapAndFindChange(t *trackedTrade) (unfunded bool) {
+	matches, until := t.unsentSwap()
+	if len(matches) > 0 && !c.sendUnsentSwap(t, matches, until) {
+		return !slices.ContainsFunc(matches, func(m *matchTracker) bool { return !m.MetaData.Proof.IsRevoked() })
+	}
+	if !t.changeSought {
+		return false
+	}
+	if len(t.metaData.ChangeCoin) == 0 {
+		t.changeSought = t.metaData.Status < order.OrderStatusExecuted // until it is canceled
+		return true
+	}
+	if !t.maySwapLater() { // the change is free, and may pay for something else by now
+		t.changeSought = false
+		t.returnCoins() // if this order has locked it
+		return false
+	}
+	coins, err := t.wallets.fromWallet.FundingCoins([]dex.Bytes{dex.Bytes(t.metaData.ChangeCoin)})
+	if err != nil || len(coins) == 0 {
+		c.log.Debugf("The change of the last swap of order %s is not found yet: %v", t.ID(), err)
+		return t.wallets.fromWallet.checkPeersAndSyncStatus() == nil
+	}
+	t.coins, t.coinsLocked, t.changeSought = mapifyCoins(coins), false, false
+	t.change, t.changeLocked = coins[0], true
+	return false
+}
+
+// sendUnsentSwap is sendUnsentSwaps for one transaction. It returns whether the
+// wallet has sent it.
+//
+// This method modifies match fields and MUST be called with the trackedTrade
+// mutex lock held for writes.
+func (c *Core) sendUnsentSwap(t *trackedTrade, matches []*matchTracker, until time.Time) bool {
+	wallet, unsent := t.wallets.fromWallet, matches[0].MetaData.Proof.UnsentSwap
+	expired := time.Now().After(until)
+	for _, match := range matches {
+		// The server is not told of a swap that comes too late.
+		if (expired || t.tooLateToSwap(match)) && !match.MetaData.Proof.IsRevoked() {
+			if err := t.revokeMatch(match.MatchID, false); err != nil {
+				c.log.Errorf("Error revoking match %s: %v", match, err)
 			}
 		}
 	}
 
-	for i, receipt := range receipts {
-		c.sendInitAsync(t, matches[i], receipt.Coin().ID(), receipt.Contract())
+	if !expired {
+		if !wallet.hasPeers() {
+			t.lockUnsentInputs(unsent)
+			return false
+		}
+		if _, err := wallet.SendTransaction(unsent.Tx); err != nil {
+			c.log.Errorf("Error sending the %s swap transaction for order %v again: %v", wallet.Symbol, t.ID(), err)
+			t.lockUnsentInputs(unsent)
+			return false
+		}
+	}
+
+	err := t.lookUpSwap(c.ctx, matches[0])
+	if err == nil {
+		c.log.Infof("The %s swap transaction for order %v, which failed before, is sent", wallet.Symbol, t.ID())
+		t.unsentInputs, t.changeSought = nil, true
+		if err := t.storeSwapsSent(matches); err != nil {
+			c.log.Errorf("Error storing a sent swap: %v", err)
+		}
+		return true
+	}
+	if !expired {
+		t.lockUnsentInputs(unsent)
+		return false
+	}
+	// Only a synced wallet has each mined transaction that spends its coins, and any
+	// other error says nothing.
+	if !errors.Is(err, asset.CoinNotFoundError) || wallet.checkPeersAndSyncStatus() != nil {
+		return false
+	}
+	t.dropUnsentSwap()
+	returned := len(t.unsentInputs) == 0 && !t.changeSought // else again at the next tick
+	if returned && time.Since(until) > unsentSwapWait {
+		for _, match := range matches {
+			c.log.Errorf("The swap of match %s never got out. Giving up.", match)
+			if err := t.giveUpMatch(match); err != nil {
+				c.log.Errorf("Error storing match %s: %v", match, err)
+			}
+		}
+	}
+	return false
+}
+
+// lockUnsentInputs locks the coins that an unsent swap transaction spends, unless
+// they are locked. They are not after a restart, in a wallet that was made again,
+// or if the wallet has said that it sent the transaction and does not have it. If
+// it has the transaction after all, the change is locked, if the order may need it.
+//
+// This method MUST be called with the trackedTrade mutex lock held for writes.
+func (t *trackedTrade) lockUnsentInputs(unsent *db.UnsentSwap) {
+	if change := t.metaData.ChangeCoin; len(change) > 0 && t.maySwapLater() {
+		coins, err := t.wallets.fromWallet.FundingCoins([]dex.Bytes{dex.Bytes(change)})
+		if err != nil || len(coins) == 0 {
+			t.dc.log.Debugf("The change of the last swap of order %s is not locked: %v", t.ID(), err)
+			t.changeLocked, t.change = false, nil
+		} else {
+			t.changeLocked, t.change = true, coins[0]
+		}
+	}
+	var locked asset.Coins
+	for _, id := range unsent.Inputs {
+		// One by one: of several, a wallet keeps those it has found as locked, and
+		// returns none, if it does not find another.
+		coins, err := t.wallets.fromWallet.FundingCoins([]dex.Bytes{dex.Bytes(id)})
+		if err != nil {
+			t.dc.log.Debugf("A coin of the unsent swap of order %s is not locked: %v", t.ID(), err)
+			continue
+		}
+		locked = append(locked, coins...)
+	}
+	if len(locked) > 0 {
+		t.unsentInputs = locked
+	}
+}
+
+// dropUnsentSwap ends the wait for the change of a swap transaction that is not
+// sent any more, and returns its inputs. Without the change there is nothing to
+// pay the order's other swaps with.
+//
+// This method modifies match fields and MUST be called with the trackedTrade
+// mutex lock held for writes.
+func (t *trackedTrade) dropUnsentSwap() {
+	if len(t.unsentInputs) > 0 {
+		if err := t.wallets.fromWallet.ReturnCoins(t.unsentInputs); err != nil {
+			t.dc.log.Warnf("Unable to return the coins of an unsent swap of order %s: %v", t.ID(), err)
+		} else {
+			t.unsentInputs = nil
+		}
+	}
+	if !t.changeSought {
+		return
+	}
+	if t.changeLocked { // though the wallet has no such coin
+		if t.returnCoins(); t.changeLocked {
+			return // again at the next tick
+		}
+		t.change = nil
+	}
+	t.coins, t.changeSought = make(map[string]asset.Coin), false
+	for _, match := range t.matches {
+		if len(match.MetaData.Proof.ContractData) == 0 && match.swapErr == nil {
+			match.swapErr = errors.New("no funding coins for swap")
+		}
 	}
 }
 
@@ -3832,16 +4197,6 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 	symbol, assetID := refundWallet.Symbol, refundWallet.AssetID
 	var refundedQty uint64
 
-	unlockReserves := func(match *matchTracker) {
-		if t.isMarketBuy() {
-			t.unlockRedemptionFraction(1, uint64(len(t.matches)))
-			t.unlockRefundFraction(1, uint64(len(t.matches)))
-		} else {
-			t.unlockRedemptionFraction(match.Quantity, t.Trade().Quantity)
-			t.unlockRefundFraction(match.Quantity, t.Trade().Quantity)
-		}
-	}
-
 	for _, match := range matches {
 		again := match.refundLost && match.MetaData.Proof.RefundUnconfirmed
 		if len(match.MetaData.Proof.RefundCoin) != 0 && !again {
@@ -3872,6 +4227,15 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 		c.log.Infof("Refunding %s contract %s for match %s (%s)",
 			symbol, swapCoinString, match, matchFailureReason)
 
+		if match.Side == order.Maker {
+			// An SPV wallet that was not asked for a revoked match's swap since the
+			// start would search for it from the first block. This has the time.
+			ctx, cancel := context.WithTimeout(c.ctx, 40*time.Second)
+			if _, _, err := refundWallet.swapConfirmations(ctx, swapCoinID, contractToRefund, match.MetaData.Stamp); err != nil {
+				c.log.Debugf("No confirmations of swap %s before its refund: %v", swapCoinString, err)
+			}
+			cancel()
+		}
 		refundCoin, err := refundWallet.Refund(swapCoinID, contractToRefund, feeRate)
 		if err != nil {
 			// CRITICAL - Refund must indicate if the swap is spent (i.e.
@@ -3895,10 +4259,7 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 			} else if notFound && t.makerSwapSpent(c.ctx, match, swapCoinID) {
 				if time.Since(match.spentSince) > refundWatchTime {
 					c.log.Errorf("Swap %s of match %s stays spent, and not by a refund on record. Giving up.", swapCoinString, match)
-					unlockReserves(match)
-					match.Status = order.MatchConfirmed
-					match.MetaData.Proof.SelfRevoked = true
-					if err := t.db.UpdateMatch(&match.MetaMatch); err != nil {
+					if err := t.giveUpMatch(match); err != nil {
 						errs.add("error storing match info in database: %v", err)
 					}
 				}
@@ -3919,7 +4280,7 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 		if again {
 			match.refundLost = false // the reserves were unlocked the first time
 		} else {
-			unlockReserves(match)
+			t.unlockReserves(match)
 		}
 
 		if t.Trade().Sell {
@@ -3941,6 +4302,29 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 	t.maybeReturnCoins() // the trade is not retired while a refund is watched
 
 	return refundedQty, errs.ifAny()
+}
+
+// unlockReserves unlocks the reserves of a match that needs neither a redemption
+// nor a refund any more.
+func (t *trackedTrade) unlockReserves(match *matchTracker) {
+	if t.isMarketBuy() {
+		t.unlockRedemptionFraction(1, uint64(len(t.matches)))
+		t.unlockRefundFraction(1, uint64(len(t.matches)))
+	} else {
+		t.unlockRedemptionFraction(match.Quantity, t.Trade().Quantity)
+		t.unlockRefundFraction(match.Quantity, t.Trade().Quantity)
+	}
+}
+
+// giveUpMatch ends a match that nothing can be done for any more.
+//
+// This method modifies match fields and MUST be called with the trackedTrade
+// mutex lock held for writes.
+func (t *trackedTrade) giveUpMatch(match *matchTracker) error {
+	t.unlockReserves(match)
+	match.Status = order.MatchConfirmed
+	match.MetaData.Proof.SelfRevoked = true
+	return t.db.UpdateMatch(&match.MetaMatch)
 }
 
 // makerSwapSpent is true if our wallet says that our swap as the maker is mined
@@ -4386,12 +4770,25 @@ func (t *trackedTrade) processMakersRedemption(match *matchTracker, coinID, secr
 // This method modifies match fields and MUST be called with the trackedTrade
 // mutex lock held for writes.
 func (t *trackedTrade) maybeReturnCoins() bool {
+	if t.maySwapLater() {
+		return false
+	}
+
+	// Safe to unlock coins now.
+	t.returnCoins()
+	return true
+}
+
+// maySwapLater is whether the order may still have a swap to send.
+//
+// This method MUST be called with the trackedTrade mutex lock held for reads.
+func (t *trackedTrade) maySwapLater() bool {
 	// Status of the order itself.
 	if t.metaData.Status < order.OrderStatusExecuted {
 		// Booked and epoch orders may get matched any moment from
 		// now, keep the coins locked.
 		t.dc.log.Tracef("Not unlocking coins for order with status %s", t.metaData.Status)
-		return false
+		return true
 	}
 
 	// Status of all matches for the order. If a match exists for
@@ -4409,13 +4806,10 @@ func (t *trackedTrade) maybeReturnCoins() bool {
 			// Match is active (not revoked, not refunded) and client
 			// is yet to execute swap. Keep coins locked.
 			t.dc.log.Tracef("Not unlocking coins for order %v with match side %s, status %s", t.ID(), side, status)
-			return false
+			return true
 		}
 	}
-
-	// Safe to unlock coins now.
-	t.returnCoins()
-	return true
+	return false
 }
 
 // returnCoins unlocks this trade's funding coins (if unspent) or the change
@@ -4509,6 +4903,9 @@ func (t *trackedTrade) orderAccelerationParameters() (swapCoins, accelerationCoi
 
 	if t.metaData.ChangeCoin == nil {
 		return makeError(fmt.Errorf("order does not have change which can be accelerated"))
+	}
+	if matches, _ := t.unsentSwap(); len(matches) > 0 || t.changeSought {
+		return makeError(fmt.Errorf("the last swap of the order is not sent yet"))
 	}
 
 	if len(t.metaData.AccelerationCoins) >= 10 {

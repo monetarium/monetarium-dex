@@ -649,6 +649,43 @@ type MatchProof struct {
 	// transaction won, and this match has not been redeemed again. It is stored
 	// like RefundUnconfirmed.
 	RedeemBeaten bool
+
+	// UnsentSwap is our swap transaction until our wallet is known to have sent
+	// it, else nil. A peer may have it all the same. It is stored like
+	// RefundUnconfirmed.
+	UnsentSwap *UnsentSwap
+}
+
+// UnsentSwap is a signed swap transaction, which may be of several matches, and
+// the coins that it spends.
+type UnsentSwap struct {
+	Tx     []byte
+	Inputs []order.CoinID
+}
+
+// Encode encodes the UnsentSwap to a versioned blob.
+func (u *UnsentSwap) Encode() []byte {
+	b := versionedBytes(0).AddData(u.Tx)
+	for _, id := range u.Inputs {
+		b = b.AddData(id)
+	}
+	return b
+}
+
+// DecodeUnsentSwap decodes the versioned blob of an UnsentSwap.
+func DecodeUnsentSwap(b []byte) (*UnsentSwap, error) {
+	ver, pushes, err := encode.DecodeBlob(b)
+	if err != nil {
+		return nil, err
+	}
+	if ver != 0 || len(pushes) == 0 {
+		return nil, fmt.Errorf("unsent swap of version %d with %d pushes", ver, len(pushes))
+	}
+	u := &UnsentSwap{Tx: pushes[0]}
+	for _, id := range pushes[1:] {
+		u.Inputs = append(u.Inputs, id)
+	}
+	return u, nil
 }
 
 func boolByte(b bool) []byte {

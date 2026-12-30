@@ -3257,9 +3257,26 @@ func (dcr *ExchangeWallet) Swap(swaps *asset.Swaps) ([]asset.Receipt, asset.Coin
 		})
 	}
 
+	// If change is nil, return a nil asset.Coin.
+	var changeCoin asset.Coin
+	if change != nil {
+		changeCoin = change
+	}
+
+	if swaps.BeforeSend != nil {
+		rawTx, err := msgTx.Bytes()
+		if err != nil {
+			return nil, nil, 0, fmt.Errorf("error serializing swap tx: %w", err)
+		}
+		if err := swaps.BeforeSend(rawTx, receipts, changeCoin, fees); err != nil {
+			return nil, nil, 0, err
+		}
+	}
+
 	// Refund txs prepared and signed. Can now broadcast the swap(s).
 	_, err = dcr.broadcastTx(msgTx)
 	if err != nil {
+		dcr.relockInputs(msgTx)
 		return nil, nil, 0, err
 	}
 
@@ -3288,12 +3305,26 @@ func (dcr *ExchangeWallet) Swap(swaps *asset.Swaps) ([]asset.Receipt, asset.Coin
 		}
 	}
 
-	// If change is nil, return a nil asset.Coin.
-	var changeCoin asset.Coin
-	if change != nil {
-		changeCoin = change
-	}
 	return receipts, changeCoin, fees, nil
+}
+
+// relockInputs locks the funding coins that a transaction spends again after a
+// failed broadcast: the wallet drops their locks when it stores a transaction,
+// and does not put them back when it abandons it. fundingMtx MUST be locked.
+func (dcr *ExchangeWallet) relockInputs(tx *wire.MsgTx) {
+	var ops []*wire.OutPoint
+	for _, txIn := range tx.TxIn {
+		op := &txIn.PreviousOutPoint
+		if _, found := dcr.fundingCoins[newOutPoint(&op.Hash, op.Index)]; found {
+			ops = append(ops, op)
+		}
+	}
+	if len(ops) == 0 {
+		return
+	}
+	if err := dcr.wallet.LockUnspent(dcr.ctx, false, ops); err != nil {
+		dcr.log.Errorf("error locking the inputs of %s, which was not sent: %v", tx.TxHash(), err)
+	}
 }
 
 // Redeem sends the redemption transaction, which may contain more than one
@@ -4709,15 +4740,27 @@ out:
 	return decodeV0BondTx(msgTx)
 }
 
-// SendTransaction broadcasts a valid fully-signed transaction.
+// SendTransaction broadcasts a valid fully-signed transaction. One that the
+// wallet has already counts as sent, though a node may refuse it.
 func (dcr *ExchangeWallet) SendTransaction(rawTx []byte) ([]byte, error) {
 	msgTx, err := msgTxFromBytes(rawTx)
 	if err != nil {
 		return nil, err
 	}
+	dcr.fundingMtx.Lock()
+	defer dcr.fundingMtx.Unlock()
 	txHash, err := dcr.wallet.SendRawTransaction(dcr.ctx, msgTx, false)
 	if err != nil {
-		return nil, translateRPCCancelErr(err)
+		hash := msgTx.TxHash()
+		if _, txErr := dcr.wallet.GetTransaction(dcr.ctx, &hash); txErr != nil {
+			dcr.relockInputs(msgTx)
+			return nil, translateRPCCancelErr(err)
+		}
+		dcr.log.Infof("%s, which the wallet has, was not sent again: %v", hash, err)
+		txHash = &hash
+	}
+	for _, txIn := range msgTx.TxIn { // spent
+		delete(dcr.fundingCoins, newOutPoint(&txIn.PreviousOutPoint.Hash, txIn.PreviousOutPoint.Index))
 	}
 	dcr.markTxAsSubmitted(txHash)
 	return toCoinID(txHash, 0), nil

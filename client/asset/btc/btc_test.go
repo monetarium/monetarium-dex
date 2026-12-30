@@ -129,6 +129,7 @@ type testData struct {
 	mempoolTxs        map[chainhash.Hash]*wire.MsgTx
 	rawVerboseErr     error
 	lockedCoins       []*RPCOutpoint
+	unlockedCoins     int
 	estFeeErr         error
 	listLockUnspent   []*RPCOutpoint
 	getBalances       *GetBalancesResult
@@ -427,6 +428,8 @@ func (c *tRawRequester) RawRequest(_ context.Context, method string, params []js
 			} else {
 				c.lockedCoins = coins
 			}
+		} else {
+			c.unlockedCoins += len(coins)
 		}
 		return json.Marshal(true)
 	case methodListLockUnspent:
@@ -2162,6 +2165,11 @@ func testAvailableFund(t *testing.T, segwit bool, walletType string) {
 	if bal.Locked != lockedVal {
 		t.Fatalf("expected locked = %d, got %d", lockedVal, bal.Locked)
 	}
+	node.listUnspent, bals.Mine.Trusted = nil, float64(lockedVal-1)/1e8
+	if bal, err = wallet.Balance(); err != nil || bal.Available != 0 {
+		t.Fatalf("more locked than there is: available %d, error %v", bal.Available, err)
+	}
+	node.listUnspent, bals.Mine.Trusted = unspents, float64(littleFunds)/1e8
 
 	var lottaLots uint64 = 100
 	lottaOrder := tLotSize * lottaLots

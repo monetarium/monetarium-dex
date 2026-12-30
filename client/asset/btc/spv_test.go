@@ -123,7 +123,7 @@ func (c *tBtcWallet) LockOutpoint(op wire.OutPoint) {
 	}}
 }
 
-func (c *tBtcWallet) UnlockOutpoint(op wire.OutPoint) {}
+func (c *tBtcWallet) UnlockOutpoint(op wire.OutPoint) { c.unlockedCoins++ }
 
 func (c *tBtcWallet) LockedOutpoints() []btcjson.TransactionInput {
 	unspents := make([]btcjson.TransactionInput, 0)
