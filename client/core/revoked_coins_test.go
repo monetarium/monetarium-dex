@@ -82,24 +82,50 @@ func TestRevokedMatchCoins(t *testing.T) {
 	})
 }
 
-// TestRevokedMatchAccount checks that a new account wallet is not asked to return what
-// the old one had reserved for an order without more swaps: it would take that from
-// what another order has.
+// TestRevokedMatchAccount checks what a wallet that is configured again is asked for
+// an order without more swaps. A new account wallet is not asked to return what the
+// old one had reserved: it would take that from what another order has. The order's
+// other wallet has nothing to do with its coins, and sendUnsentSwaps gets a change
+// that is looked for. An order that may still swap keeps its coins when the wallet
+// does not find them.
 func TestRevokedMatchAccount(t *testing.T) {
-	for _, account := range []bool{true, false} {
+	for _, tt := range []struct {
+		name                           string
+		account, change, other, sought bool
+		live                           bool // booked, and the wallet does not find the coins
+		returned, held                 bool
+	}{
+		{name: "coins", returned: true},
+		{name: "change", change: true, returned: true},
+		{name: "account", account: true},
+		{name: "account, change", account: true, change: true},
+		{name: "the other wallet", other: true, held: true},
+		{name: "change looked for", sought: true, held: true},
+		{name: "a live order", live: true, held: true},
+	} {
 		a := newTAudit(t, order.Maker, order.NewlyMatched)
 		a.addOurMatch(t, order.Maker, a.store(t)).Status = order.MakerSwapCast // so that the order is not left out
-		a.tracker.metaData.Status, a.match.MetaData.Proof.ServerRevoked = order.OrderStatusExecuted, true
-		a.tracker.change, a.tracker.changeLocked = nil, false
-		a.tracker.coins, a.tracker.coinsLocked = map[string]asset.Coin{"": &tCoin{id: encode.RandomBytes(36)}}, true
-		wallet := a.tracker.wallets.fromWallet
-		if account {
+		tr, coin := a.tracker, &tCoin{id: encode.RandomBytes(36)}
+		tr.metaData.Status, a.match.MetaData.Proof.ServerRevoked = order.OrderStatusExecuted, true
+		tr.change, tr.changeLocked = nil, false
+		tr.coins, tr.coinsLocked, tr.changeSought = map[string]asset.Coin{"": coin}, !tt.change, tt.sought
+		if tt.change {
+			tr.change, tr.changeLocked = coin, true
+		}
+		if tt.live {
+			tr.metaData.Status, a.from.fundingCoinErr = order.OrderStatusBooked, tErr
+		}
+		wallet := tr.wallets.fromWallet
+		if tt.other {
+			wallet = tr.wallets.toWallet
+		}
+		if tt.account {
 			wallet.traits |= asset.WalletTraitAccountLocker
 		}
 		a.from.returnedCoins = nil
 		a.rig.core.reReserveFunding(wallet)
-		if returned := len(a.from.returnedCoins) != 0; returned == account || a.tracker.hasFundingCoins() {
-			t.Errorf("account %t: returned %t, the order has coins: %t", account, returned, a.tracker.hasFundingCoins())
+		if returned := len(a.from.returnedCoins) != 0; returned != tt.returned || (tr.coinsLocked || tr.changeLocked) != tt.held {
+			t.Errorf("%s: returned %t, coins held %t, change held %t", tt.name, returned, tr.coinsLocked, tr.changeLocked)
 		}
 	}
 }
@@ -131,6 +157,7 @@ func TestUnsentSwapNoRefundNote(t *testing.T) {
 			a.match.MetaData.Proof.UnsentSwap = nil
 		}
 		a.tracker.wallets.fromWallet.syncStatus.Synced = !tt.unsynced
+		a.match.spentSince = time.Now() // as if it was seen spent before
 		feed := a.rig.core.NotificationFeed()
 		a.tryAgain(t)
 		if refunded, failed, _ := refundNotes(feed); refunded != 0 || failed != tt.want {
@@ -138,6 +165,9 @@ func TestUnsentSwapNoRefundNote(t *testing.T) {
 		}
 		if tt.err == nil && a.match.nextRefund.IsZero() {
 			t.Errorf("%s: no refund was tried", tt.name)
+		}
+		if waits := a.match.tickGovernor != nil; !waits || !a.match.spentSince.IsZero() {
+			t.Errorf("%s: waits for the next try %t, spent since %v", tt.name, waits, a.match.spentSince)
 		}
 		feed.ReturnFeed()
 	}

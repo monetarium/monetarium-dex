@@ -23,7 +23,7 @@ func TestExternalFeeRateLimit(t *testing.T) {
 		asked := false
 		http.DefaultClient.Transport = tRoundTripper(func(req *http.Request) (*http.Response, error) {
 			asked = true
-			if end, limited := req.Context().Deadline(); !limited || time.Until(end) > 4*time.Second {
+			if end, limited := req.Context().Deadline(); !limited || time.Until(end) > 4*time.Second || time.Until(end) < 2*time.Second {
 				t.Errorf("%s: the request has until %v", net, end)
 			}
 			return nil, errors.New("test error")

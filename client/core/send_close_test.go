@@ -95,6 +95,12 @@ func TestDisconnectWaitsForSend(t *testing.T) {
 	walletClosed := w.closed
 	disconnected := tGo(wallet.Disconnect)
 	for { // until the close has begun
+		select {
+		case <-walletClosed:
+			close(w.finish)
+			t.Fatal("the wallet was closed at once")
+		default:
+		}
 		wallet.mtx.RLock()
 		closing := wallet.closing
 		wallet.mtx.RUnlock()
@@ -103,8 +109,22 @@ func TestDisconnectWaitsForSend(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if err := send(); !errors.Is(err, asset.ErrConnectionDown) {
-		t.Fatalf("a send while the wallet closes: error %v", err)
+	refused := make(chan error, 1)
+	go func() { refused <- send() }()
+	select {
+	case err := <-refused:
+		if !errors.Is(err, asset.ErrConnectionDown) {
+			t.Fatalf("a send while the wallet closes: error %v", err)
+		}
+	case <-w.sending:
+		for range 2 { // one after the other: they share the fake wallet
+			w.finish <- struct{}{}
+			select {
+			case <-sent:
+			case <-refused:
+			}
+		}
+		t.Fatal("a send begins while the wallet closes")
 	}
 	select {
 	case <-walletClosed:
@@ -151,6 +171,23 @@ func TestDisconnectWaitsForSends(t *testing.T) {
 	release()
 	tDone(t, disconnected, "Disconnect does not end")
 	tDone(t, walletClosed, "the wallet is not closed")
+}
+
+// TestSendSubtractUnsupported checks that nothing is sent when the fee is to come out
+// of the amount and the wallet cannot do that.
+func TestSendSubtractUnsupported(t *testing.T) {
+	rig := newTestRig()
+	defer rig.shutdown()
+	wallet, tWallet := newTWallet(tUTXOAssetA.ID)
+	tWallet.sendCoin = &tCoin{id: encode.RandomBytes(36)}
+	wallet.Wallet = struct{ asset.Wallet }{tWallet} // no Withdraw
+	rig.core.wallets[tUTXOAssetA.ID] = wallet
+	if coin, err := rig.core.Send(tPW, tUTXOAssetA.ID, 1e8, "addr", true); err == nil {
+		t.Fatalf("sent %v", coin)
+	}
+	if _, err := rig.core.Send(tPW, tUTXOAssetA.ID, 1e8, "addr", false); err != nil {
+		t.Fatalf("a send with the fee on top: %v", err)
+	}
 }
 
 // TestHungSend checks that a send that never ends holds up neither the close of
