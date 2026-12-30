@@ -277,6 +277,8 @@ func (w *tDcrWallet) Synced(context.Context) (bool, int32) {
 	return true, 0
 }
 
+func (w *tDcrWallet) Done() <-chan struct{} { return tCtx.Done() }
+
 func (w *tDcrWallet) GetRemotePeers() map[string]*p2p.RemotePeer {
 	return w.remotePeers
 }

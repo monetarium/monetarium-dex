@@ -112,6 +112,11 @@ type dcrWallet interface {
 	NewVSPClient(cfg wallet.VSPClientConfig, log slog.Logger, dialer wallet.DialFunc) (*wallet.VSPClient, error)
 }
 
+// networkTryLimit is how long a download waits for one syncer. A syncer that has
+// lost its last peer has ended, and a download that waits on it waits for ever. A
+// peer has 30 seconds for a block, so this is enough for two.
+var networkTryLimit = time.Minute
+
 // Interface for *spv.Syncer so that we can test with a stub.
 type spvSyncer interface {
 	wallet.NetworkBackend
@@ -169,8 +174,16 @@ type spvWallet struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	spvMtx sync.RWMutex
-	spv    spvSyncer // *spv.Syncer
+	spvMtx sync.RWMutex // never held over a call to the network, see syncer
+	spv    spvSyncer    // *spv.Syncer
+}
+
+// syncer is the current syncer. It may have ended, and the wallet then waits for
+// spvMtx to set the next one, so no caller holds spvMtx while it uses this one.
+func (w *spvWallet) syncer() spvSyncer {
+	w.spvMtx.RLock()
+	defer w.spvMtx.RUnlock()
+	return w.spv
 }
 
 var _ Wallet = (*spvWallet)(nil)
@@ -435,6 +448,8 @@ func (w *spvWallet) spvLoop(ctx context.Context) {
 			return
 		}
 		w.log.Errorf("SPV synchronization ended. trying again in 10 seconds: %v", err)
+		// A publish that has ended with its syncer drops its transaction in this time,
+		// see SendRawTransaction.
 		select {
 		case <-ctx.Done():
 			return
@@ -772,13 +787,17 @@ func (w *spvWallet) SignRawTransaction(ctx context.Context, baseTx *wire.MsgTx) 
 	return tx, nil
 }
 
-// SendRawTransaction broadcasts the provided transaction to the Decred network.
+// SendRawTransaction broadcasts the provided transaction to the Decred network. It
+// ends with its syncer: the next one sends every unmined transaction of the wallet
+// again, also one that a longer publish could still report as failed, and its caller
+// may then pay a second time.
 // Part of the Wallet interface.
 func (w *spvWallet) SendRawTransaction(ctx context.Context, tx *wire.MsgTx, allowHighFees bool) (*chainhash.Hash, error) {
-	w.spvMtx.RLock()
-	defer w.spvMtx.RUnlock()
+	syncer := w.syncer()
+	ctx, cancel := wallet.WrapNetworkBackendContext(syncer, ctx)
+	defer cancel()
 	// TODO: Conditional high fee check?
-	return w.PublishTransaction(ctx, tx, w.spv)
+	return w.PublishTransaction(ctx, tx, syncer)
 }
 
 // BlockTimestamp gets the timestamp of the block.
@@ -858,18 +877,28 @@ func (w *spvWallet) medianTime(ctx context.Context, iBlkHeader *wire.BlockHeader
 	return timestamps[len(timestamps)/2], nil
 }
 
-// GetBlock returns the MsgBlock.
+// GetBlock returns the MsgBlock. If the syncer ends during the download, it goes on
+// with the next one, for as long as ctx lives.
 // Part of the Wallet interface.
 func (w *spvWallet) GetBlock(ctx context.Context, blockHash *chainhash.Hash) (*wire.MsgBlock, error) {
 	if block := w.cachedBlock(blockHash); block != nil {
 		return block, nil
 	}
 
-	w.spvMtx.RLock()
-	blocks, err := w.spv.Blocks(ctx, []*chainhash.Hash{blockHash})
-	w.spvMtx.RUnlock()
-	if err != nil {
-		return nil, err
+	var blocks []*wire.MsgBlock
+	for {
+		tryCtx, cancel := context.WithTimeout(ctx, networkTryLimit)
+		var err error
+		blocks, err = w.syncer().Blocks(tryCtx, []*chainhash.Hash{blockHash})
+		again := tryCtx.Err() != nil && ctx.Err() == nil
+		cancel()
+		if err == nil {
+			break
+		}
+		if !again {
+			return nil, err
+		}
+		w.log.Debugf("Block %s not received in %v, trying again: %v", blockHash, networkTryLimit, err)
 	}
 	if len(blocks) == 0 { // Shouldn't actually be possible.
 		return nil, fmt.Errorf("network returned 0 blocks")
@@ -1021,9 +1050,7 @@ func (w *spvWallet) SyncStatus(ctx context.Context) (*asset.SyncStatus, error) {
 	height = utils.Clamp(height, 0, targetHeight)
 	ss.Blocks = uint64(height)
 
-	w.spvMtx.RLock()
-	ss.Synced, _ = w.spv.Synced(ctx)
-	w.spvMtx.RUnlock()
+	ss.Synced, _ = w.syncer().Synced(ctx)
 
 	if rescanHash, err := w.dcrWallet.RescanPoint(ctx); err != nil {
 		return nil, fmt.Errorf("error getting rescan point: %w", err)
@@ -1043,9 +1070,7 @@ func (w *spvWallet) SyncStatus(ctx context.Context) (*asset.SyncStatus, error) {
 // spv peers. If no peers are connected, the last observed max peer height is
 // returned.
 func (w *spvWallet) bestPeerInitialHeight() int32 {
-	w.spvMtx.RLock()
-	peers := w.spv.GetRemotePeers()
-	w.spvMtx.RUnlock()
+	peers := w.syncer().GetRemotePeers()
 	if len(peers) == 0 {
 		return atomic.LoadInt32(&w.bestSpvPeerHeight)
 	}
@@ -1084,11 +1109,13 @@ func (w *spvWallet) newVSPClient(vspHost, vspPubKey string, log dex.Logger) (*wa
 	}, log, new(net.Dialer).DialContext)
 }
 
-// rescan performs a blocking rescan, sending updates on the channel.
+// rescan performs a blocking rescan, sending updates on the channel. It ends with
+// its syncer.
 func (w *spvWallet) rescan(ctx context.Context, fromHeight int32, c chan wallet.RescanProgress) {
-	w.spvMtx.RLock()
-	defer w.spvMtx.RUnlock()
-	w.dcrWallet.RescanProgressFromHeight(ctx, w.spv, fromHeight, c)
+	syncer := w.syncer()
+	ctx, cancel := wallet.WrapNetworkBackendContext(syncer, ctx)
+	defer cancel()
+	w.dcrWallet.RescanProgressFromHeight(ctx, syncer, fromHeight, c)
 }
 
 // PurchaseTickets purchases n tickets, tells the provided vspd to monitor the
@@ -1125,9 +1152,7 @@ func (w *spvWallet) PurchaseTickets(ctx context.Context, n int, vspHost, vspPubK
 		}
 	}
 
-	w.spvMtx.RLock()
-	res, err := w.dcrWallet.PurchaseTickets(ctx, w.spv, req)
-	w.spvMtx.RUnlock()
+	res, err := w.dcrWallet.PurchaseTickets(ctx, w.syncer(), req)
 	if err != nil {
 		return nil, err
 	}
@@ -1516,9 +1541,7 @@ func (w *spvWallet) cachedBlock(blockHash *chainhash.Hash) *wire.MsgBlock {
 
 // PeerCount returns the count of currently connected peers.
 func (w *spvWallet) PeerCount(ctx context.Context) (uint32, error) {
-	w.spvMtx.RLock()
-	defer w.spvMtx.RUnlock()
-	return uint32(len(w.spv.GetRemotePeers())), nil
+	return uint32(len(w.syncer().GetRemotePeers())), nil
 }
 
 // cleanBlockCache discards from the blockCache any blocks that have not been
