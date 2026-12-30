@@ -3188,6 +3188,8 @@ func (r *tReceipt) Contract() dex.Bytes   { return r.contract }
 func TestFindRedemption(t *testing.T) {
 	wallet, node, shutdown := tNewWallet()
 	defer shutdown()
+	tCtx, cancelAll := context.WithTimeout(tCtx, 20*time.Second) // a search that finds nothing has no end
+	defer cancelAll()
 
 	_, bestBlockHeight, err := node.GetBestBlock(context.Background())
 	if err != nil {
