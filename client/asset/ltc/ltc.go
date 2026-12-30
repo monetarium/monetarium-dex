@@ -284,6 +284,8 @@ func fetchBlockCypherFees(ctx context.Context) (uint64, error) {
 		Medium float64 `json:"medium_fee_per_kb"`
 		High   float64 `json:"high_fee_per_kb"`
 	}
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second) // the wallet's connect waits for it
+	defer cancel()
 	if err := dexnet.Get(ctx, uri, &res); err != nil {
 		return 0, err
 	}
