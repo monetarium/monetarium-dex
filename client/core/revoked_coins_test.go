@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"decred.org/dcrdex/dex/order"
 )
@@ -77,4 +78,41 @@ func TestRevokedMatchCoins(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestUnsentSwapNoRefundNote checks that a maker's swap that never got out gives no
+// note of a failed refund. A wallet that is not synced cannot tell, and for a swap
+// that was sent the note is right.
+func TestUnsentSwapNoRefundNote(t *testing.T) {
+	for _, tt := range []struct {
+		name           string
+		sent, unsynced bool
+		want           int
+	}{
+		{name: "never got out"},
+		{name: "wallet not synced", unsynced: true, want: 1},
+		{name: "sent", sent: true, want: 1},
+	} {
+		a, w, _ := newTNetAudit(t, order.Maker)
+		w.set(false, false, errors.New("test error"))
+		a.rig.core.tick(a.tracker)
+		if !a.match.swapUnsent() {
+			t.Fatalf("%s: the swap is not on record as unsent", tt.name)
+		}
+		a.matchedAgo(a.tracker.lockTimeMaker + time.Minute)
+		w.contractExpired = true
+		if tt.sent {
+			a.match.MetaData.Proof.UnsentSwap = nil
+		}
+		a.tracker.wallets.fromWallet.syncStatus.Synced = !tt.unsynced
+		feed := a.rig.core.NotificationFeed()
+		a.tryAgain(t)
+		if refunded, failed, _ := refundNotes(feed); refunded != 0 || failed != tt.want {
+			t.Errorf("%s: %d notes of a refund, %d of a failed one, want 0 and %d", tt.name, refunded, failed, tt.want)
+		}
+		if a.match.nextRefund.IsZero() {
+			t.Errorf("%s: no refund was tried", tt.name)
+		}
+		feed.ReturnFeed()
+	}
 }

@@ -4182,7 +4182,7 @@ func (c *Core) sendRefunds(t *trackedTrade, refunds []*matchTracker, feeRate uin
 		return err
 	}
 	if refunded == 0 {
-		return nil // our swaps are spent
+		return nil // our swaps are spent, or never got out
 	}
 	subject, details := c.formatDetails(TopicMatchesRefunded,
 		ui.ConventionalString(refunded), ui.Conventional.Unit, makeOrderToken(t.token()))
@@ -4267,6 +4267,11 @@ func (c *Core) refundMatches(t *trackedTrade, matches []*matchTracker, feeRate u
 						errs.add("error storing match info in database: %v", err)
 					}
 				}
+			} else if notFound && match.swapUnsent() && refundWallet.checkPeersAndSyncStatus() == nil {
+				// The wallet would have it if it had got out.
+				match.spentSince = time.Time{}
+				match.delayTicks(time.Minute * 5)
+				c.log.Debugf("No refund of swap %s of match %s, which has not got out", swapCoinString, match)
 			} else {
 				match.spentSince = time.Time{}
 				match.delayTicks(time.Minute * 5)
