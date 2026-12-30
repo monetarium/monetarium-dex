@@ -247,6 +247,14 @@ func (dcr *ExchangeWallet) findTxInBlock(ctx context.Context, txHash chainhash.H
 		return nil, nil, nil
 	}
 
+	// The filters before this one can have used up a scan's time limit, which the
+	// built-in wallet's reads of them ignore, and the next scan begins with them
+	// again. So this fetch has a limit of its own.
+	if _, limited := ctx.Deadline(); limited {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(dcr.ctx, confCheckTimeout)
+		defer cancel()
+	}
 	blk, err := dcr.wallet.GetBlock(ctx, blockHash)
 	if err != nil {
 		return nil, nil, fmt.Errorf("error retrieving block %s: %w", blockHash, err)

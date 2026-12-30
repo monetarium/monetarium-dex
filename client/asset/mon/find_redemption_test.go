@@ -237,3 +237,36 @@ func TestFindRedemptionClosedDuringScan(t *testing.T) {
 		t.Fatalf("closed %t, ended %v later: %v", !closed.IsZero(), time.Since(closed), err)
 	}
 }
+
+// tSlowFiltersNode answers a request for a block only within its time, as the
+// built-in wallet does. That wallet reads the filters from its files, which takes
+// no notice of a time limit.
+type tSlowFiltersNode struct {
+	*tRPCClient
+}
+
+func (n *tSlowFiltersNode) GetBlock(ctx context.Context, hash *chainhash.Hash) (*wire.MsgBlock, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return n.tRPCClient.GetBlock(ctx, hash)
+}
+
+// TestScanFiltersPastLimit checks that a scan whose time was used up by the
+// filters still fetches the block that they lead to: the next scan would begin
+// with the same filters.
+func TestScanFiltersPastLimit(t *testing.T) {
+	wallet, node, shutdown := tNewWallet()
+	defer shutdown()
+	contractTx := makeRawTx([]*wire.TxIn{makeRPCVin(&chainhash.Hash{}, 0, randBytes(100))}, []dex.Bytes{tP2PKHScript})
+	txHash := contractTx.TxHash()
+	hash, _ := node.blockchain.addRawTx(1, contractTx)
+	wallet.currentTip.Store(&block{height: 1, hash: hash})
+	wallet.wallet.(*rpcWallet).rpcClient = &tSlowFiltersNode{node}
+	ctx, cancel := context.WithDeadline(tCtx, time.Now().Add(-time.Second))
+	defer cancel()
+	_, blk, err := wallet.externalTxOutput(ctx, newOutPoint(&txHash, 0), tP2PKHScript, time.Time{})
+	if err != nil || blk == nil || *blk.hash != *hash {
+		t.Fatalf("block %v, error %v, want %s", blk, err, hash)
+	}
+}
