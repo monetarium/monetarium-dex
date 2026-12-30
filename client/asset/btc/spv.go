@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/btcsuite/btclog"
 	"github.com/btcsuite/btcwallet/chain"
@@ -103,10 +105,8 @@ func (h *stoppableHeaders) FetchHeaderByHeight(height uint32) (*wire.BlockHeader
 // either can happen in Stop. It gives no error: the address is in the wallet,
 // which watches it from the next start.
 //
-// And it keeps what the wallet has sent. The wallet deletes a transaction that
-// its client gives an error for, though others may have it, and frees its coins.
-// Here such an answer is only logged, and the transaction stays pending until a
-// block has it, or has another spend of its coins.
+// And it keeps what the wallet has sent: that stays pending until a block has it,
+// or has another spend of what it spends.
 type stoppableClient struct {
 	*chain.NeutrinoClient
 	headers   *stoppableHeaders
@@ -118,10 +118,14 @@ type stoppableClient struct {
 }
 
 // Rescan is the client's Rescan, also for the addresses requested since the last
-// one, one at a time with NotifyReceived.
+// one and the coins of pending transactions, one at a time with NotifyReceived.
 func (c *stoppableClient) Rescan(start *chainhash.Hash, addrs []btcutil.Address, ops map[wire.OutPoint]btcutil.Address) error {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
+	ops, err := c.withPendingCoins(ops)
+	if err != nil {
+		return err
+	}
 	if err := c.NeutrinoClient.Rescan(start, slices.Concat(addrs, c.early), ops); err != nil {
 		return err
 	}
@@ -151,22 +155,74 @@ func (c *stoppableClient) NotifyReceived(addrs []btcutil.Address) error {
 // starts above it the next time.
 func (c *stoppableClient) NotifyBlocks() error { return nil }
 
+// FilterBlocks is the client's FilterBlocks, also for the coins of pending
+// transactions. The wallet calls it inside an open write to its database. The reads
+// here cannot block that, as each is closed before the next and before the write
+// goes on. They see the database as before it, which has every pending transaction
+// and its coins.
+func (c *stoppableClient) FilterBlocks(req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
+	ops, err := c.withPendingCoins(req.WatchedOutPoints)
+	if err != nil {
+		return nil, err
+	}
+	withPending := *req
+	withPending.WatchedOutPoints = ops
+	return c.NeutrinoClient.FilterBlocks(&withPending)
+}
+
+// withPendingCoins returns ops and what the wallet's pending transactions spend: its
+// coins, and swap contracts and bonds. The wallet leaves those out, but without them
+// a pending transaction that pays nothing back to the wallet is not found in its
+// block, nor is a redemption that a pending refund has lost to. So an error must end
+// the scan, which would not come back to a block it has passed.
+func (c *stoppableClient) withPendingCoins(ops map[wire.OutPoint]btcutil.Address) (map[wire.OutPoint]btcutil.Address, error) {
+	all := make(map[wire.OutPoint]btcutil.Address, len(ops))
+	maps.Copy(all, ops)
+	pending, err := c.pending()
+	if err != nil {
+		return nil, fmt.Errorf("error reading the pending transactions: %w", err)
+	}
+	for _, tx := range pending {
+		for _, debit := range tx.Debits {
+			op := tx.MsgTx.TxIn[debit.Index].PreviousOutPoint
+			parent, err := wallet.UnstableAPI(c.wallet).TxDetails(&op.Hash)
+			if err != nil || parent == nil {
+				return nil, fmt.Errorf("error reading %s, which %s spends: %v", op, tx.Hash, err)
+			}
+			_, addrs, _, err := txscript.ExtractPkScriptAddrs(parent.MsgTx.TxOut[op.Index].PkScript, c.wallet.ChainParams())
+			if err != nil || len(addrs) != 1 {
+				return nil, fmt.Errorf("%d addresses of %s, which %s spends, error %v", len(addrs), op, tx.Hash, err)
+			}
+			all[op] = addrs[0]
+		}
+		for _, in := range tx.MsgTx.TxIn {
+			if !SpendsDEXScript(in.Witness) {
+				continue
+			}
+			addr, err := btcutil.NewAddressWitnessScriptHash(chainhash.HashB(in.Witness[len(in.Witness)-1]), c.wallet.ChainParams())
+			if err != nil {
+				return nil, fmt.Errorf("no address of the contract that %s spends: %w", tx.Hash, err)
+			}
+			all[in.PreviousOutPoint] = addr
+		}
+	}
+	return all, nil
+}
+
 // pending returns the wallet's transactions that are not in a block, in the order
 // of their hashes.
 func (c *stoppableClient) pending() (txs []wtxmgr.TxDetails, err error) {
 	err = wallet.UnstableAPI(c.wallet).RangeTransactions(-1, -1, func(details []wtxmgr.TxDetails) (bool, error) {
-		if details[0].Block.Height < 0 { // those of a block come if none is pending
-			txs = details
-		}
-		return true, nil
+		txs = details
+		return true, nil // not those in blocks
 	})
 	return txs, err
 }
 
 // SendRawTransaction is the client's SendRawTransaction, but gives no error for a
 // transaction that the wallet must not delete. It gives the error for one that the
-// wallet does not have, and for a redemption or a counterparty's contract: core
-// sees that its redemption is gone, and redeems again at the fee rate of that time.
+// wallet does not have, and for a deletable one: core sees that its redemption is
+// gone, and redeems again at the fee rate of that time.
 func (c *stoppableClient) SendRawTransaction(tx *wire.MsgTx, allowHighFees bool) (*chainhash.Hash, error) {
 	txHash, err := c.NeutrinoClient.SendRawTransaction(tx, allowHighFees)
 	if err == nil {
@@ -181,9 +237,10 @@ func (c *stoppableClient) SendRawTransaction(tx *wire.MsgTx, allowHighFees bool)
 	return &hash, nil
 }
 
-// deletable is whether the wallet may delete the transaction: it is not in a
-// block, spends no coin of the wallet, is no refund, which has a lock time, and
-// nothing spends its outputs, as the wallet would delete that too.
+// deletable is whether the wallet may delete the transaction, as it may a redemption
+// or a counterparty's contract: it is not in a block, spends no coin of the wallet,
+// has no lock time, as a refund has, and no output of it that is the wallet's is
+// spent, as that spend would be deleted too.
 func deletable(tx *wtxmgr.TxDetails) bool {
 	return tx.Block.Height < 0 && len(tx.Debits) == 0 && tx.MsgTx.LockTime == 0 &&
 		!slices.ContainsFunc(tx.Credits, func(c wtxmgr.CreditRecord) bool { return c.Spent })
@@ -198,9 +255,7 @@ var resendInterval = pushtx.DefaultRebroadcastInterval
 var recoveryWindow uint32 = 250
 
 // resendPending sends one of the wallet's own pending transactions at each
-// interval, in turn, until the stop: the chain service does not repeat all of them
-// itself. One at a time, because each can hold up the next publish for the
-// broadcast timeout.
+// interval, in turn, until the stop. One at a time, as a publish waits for it.
 func (c *stoppableClient) resendPending(interval time.Duration) {
 	var last chainhash.Hash
 	for {

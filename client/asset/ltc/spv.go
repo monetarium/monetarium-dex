@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -134,10 +135,14 @@ type stoppableClient struct {
 }
 
 // Rescan is the client's Rescan, also for the addresses requested since the last
-// one, one at a time with NotifyReceived.
+// one and the coins of pending transactions, one at a time with NotifyReceived.
 func (c *stoppableClient) Rescan(start *ltcchainhash.Hash, addrs []ltcutil.Address, ops map[ltcwire.OutPoint]ltcutil.Address) error {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
+	ops, err := c.withPendingCoins(ops)
+	if err != nil {
+		return err
+	}
 	if err := c.NeutrinoClient.Rescan(start, slices.Concat(addrs, c.early), ops); err != nil {
 		return err
 	}
@@ -163,22 +168,62 @@ func (c *stoppableClient) NotifyReceived(addrs []ltcutil.Address) error {
 // NotifyBlocks does nothing. The comment on btc's says why.
 func (c *stoppableClient) NotifyBlocks() error { return nil }
 
-// pending returns the wallet's transactions that are not in a block, in the order
-// of their hashes.
+// FilterBlocks is the LTC version of btc's.
+func (c *stoppableClient) FilterBlocks(req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
+	ops, err := c.withPendingCoins(req.WatchedOutPoints)
+	if err != nil {
+		return nil, err
+	}
+	withPending := *req
+	withPending.WatchedOutPoints = ops
+	return c.NeutrinoClient.FilterBlocks(&withPending)
+}
+
+// withPendingCoins is the LTC version of btc's.
+func (c *stoppableClient) withPendingCoins(ops map[ltcwire.OutPoint]ltcutil.Address) (map[ltcwire.OutPoint]ltcutil.Address, error) {
+	all := make(map[ltcwire.OutPoint]ltcutil.Address, len(ops))
+	maps.Copy(all, ops)
+	pending, err := c.pending()
+	if err != nil {
+		return nil, fmt.Errorf("error reading the pending transactions: %w", err)
+	}
+	for _, tx := range pending {
+		for _, debit := range tx.Debits {
+			op := tx.MsgTx.TxIn[debit.Index].PreviousOutPoint
+			parent, err := wallet.UnstableAPI(c.wallet).TxDetails(&op.Hash)
+			if err != nil || parent == nil {
+				return nil, fmt.Errorf("error reading %s, which %s spends: %v", op, tx.Hash, err)
+			}
+			_, addrs, _, err := ltctxscript.ExtractPkScriptAddrs(parent.MsgTx.TxOut[op.Index].PkScript, c.wallet.ChainParams())
+			if err != nil || len(addrs) != 1 {
+				return nil, fmt.Errorf("%d addresses of %s, which %s spends, error %v", len(addrs), op, tx.Hash, err)
+			}
+			all[op] = addrs[0]
+		}
+		for _, in := range tx.MsgTx.TxIn {
+			if !btc.SpendsDEXScript(in.Witness) {
+				continue
+			}
+			addr, err := ltcutil.NewAddressWitnessScriptHash(ltcchainhash.HashB(in.Witness[len(in.Witness)-1]), c.wallet.ChainParams())
+			if err != nil {
+				return nil, fmt.Errorf("no address of the contract that %s spends: %w", tx.Hash, err)
+			}
+			all[in.PreviousOutPoint] = addr
+		}
+	}
+	return all, nil
+}
+
+// pending is the LTC version of btc's.
 func (c *stoppableClient) pending() (txs []ltcwtxmgr.TxDetails, err error) {
 	err = wallet.UnstableAPI(c.wallet).RangeTransactions(-1, -1, func(details []ltcwtxmgr.TxDetails) (bool, error) {
-		if details[0].Block.Height < 0 { // those of a block come if none is pending
-			txs = details
-		}
-		return true, nil
+		txs = details
+		return true, nil // not those in blocks
 	})
 	return txs, err
 }
 
-// SendRawTransaction is the client's SendRawTransaction, but gives no error for a
-// transaction that the wallet must not delete. It gives the error for one that the
-// wallet does not have, and for a redemption or a counterparty's contract: core
-// sees that its redemption is gone, and redeems again at the fee rate of that time.
+// SendRawTransaction is the LTC version of btc's.
 func (c *stoppableClient) SendRawTransaction(tx *ltcwire.MsgTx, allowHighFees bool) (*ltcchainhash.Hash, error) {
 	txHash, err := c.NeutrinoClient.SendRawTransaction(tx, allowHighFees)
 	if err == nil {
@@ -193,9 +238,7 @@ func (c *stoppableClient) SendRawTransaction(tx *ltcwire.MsgTx, allowHighFees bo
 	return &hash, nil
 }
 
-// deletable is whether the wallet may delete the transaction: it is not in a
-// block, spends no coin of the wallet, is no refund, which has a lock time, and
-// nothing spends its outputs, as the wallet would delete that too.
+// deletable is the LTC version of btc's.
 func deletable(tx *ltcwtxmgr.TxDetails) bool {
 	return tx.Block.Height < 0 && len(tx.Debits) == 0 && tx.MsgTx.LockTime == 0 &&
 		!slices.ContainsFunc(tx.Credits, func(c ltcwtxmgr.CreditRecord) bool { return c.Spent })
@@ -207,10 +250,7 @@ var (
 	recoveryWindow uint32 = 250
 )
 
-// resendPending sends one of the wallet's own pending transactions at each
-// interval, in turn, until the stop: the chain service does not repeat all of them
-// itself. One at a time, because each can hold up the next publish for the
-// broadcast timeout.
+// resendPending is the LTC version of btc's.
 func (c *stoppableClient) resendPending(interval time.Duration) {
 	var last ltcchainhash.Hash
 	for {
@@ -229,9 +269,7 @@ func (c *stoppableClient) resendPending(interval time.Duration) {
 	}
 }
 
-// nextPending returns the wallet's own pending transaction that follows the one
-// with the hash, or the first. There is none before the wallet's first rescan:
-// until then it may show one that is in a block as pending.
+// nextPending is the LTC version of btc's.
 func (c *stoppableClient) nextPending(after ltcchainhash.Hash) (next *ltcwire.MsgTx) {
 	c.mtx.Lock()
 	rescanned := c.rescanned

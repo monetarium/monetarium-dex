@@ -4,6 +4,7 @@ package btc
 
 import (
 	"net"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,9 +16,11 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/snacl"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
+	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightninglabs/neutrino"
 	"github.com/lightninglabs/neutrino/filterdb"
@@ -120,6 +123,7 @@ type tKeptRig struct {
 	addr   btcutil.Address
 	coins  *wire.MsgTx
 	blocks []*wire.MsgBlock
+	spent  [][]byte // scripts of the coins that the blocks spend
 }
 
 func newKeptRig(t *testing.T, resend time.Duration) *tKeptRig {
@@ -220,7 +224,7 @@ func (r *tKeptRig) writeHeaders(dir string, blocks []*wire.MsgBlock) {
 func (r *tKeptRig) serve(cl *neutrino.ChainService) {
 	r.Helper()
 	for i, b := range r.blocks {
-		filter, err := builder.BuildBasicFilter(b, [][]byte{r.coins.TxOut[0].PkScript}) // as if each block spends a coin
+		filter, err := builder.BuildBasicFilter(b, append(r.spent, r.coins.TxOut[0].PkScript)) // as if each block spends them all
 		if err != nil {
 			r.Fatal(err)
 		}
@@ -336,7 +340,7 @@ func TestSentTxStaysPending(t *testing.T) {
 		}
 		r.checkPending(tx, i+1)
 	}
-	// The answers are counted when a peer that is silent has had its time.
+	// Also after the send has returned.
 	other.refuse.Store(tInvalid)
 	r.connect(&tPeer{})
 	tx := r.spend(3, 5e7)
@@ -371,7 +375,9 @@ func TestPendingTxSentAgain(t *testing.T) {
 }
 
 // TestPendingTxAtStart checks that a transaction which is still pending at the
-// wallet's next start stays so, whatever a peer answers then.
+// wallet's next start stays so, whatever a peer answers then, until a block has it
+// or has another spend of its coin, though the wallet was stopped when the block
+// came.
 func TestPendingTxAtStart(t *testing.T) {
 	r := newKeptRig(t, tNever)
 	r.connect(&tPeer{asks: true})
@@ -397,6 +403,106 @@ func TestPendingTxAtStart(t *testing.T) {
 	for _, tx := range txs {
 		r.checkPending(tx, 2)
 	}
+
+	r.w.Stop()
+	other := r.spend(1, 4e7)
+	r.mine(txs[0], other)
+	r.start()
+	r.sync()
+	if h := r.height(txs[0]); h != 2 {
+		t.Errorf("height %d of the transaction in block 2", h)
+	}
+	if h := r.height(other); h != 2 {
+		t.Errorf("height %d of the other spend in block 2", h)
+	}
+	if h := r.height(txs[1]); h != -2 {
+		t.Errorf("height %d of a transaction whose coin is spent", h)
+	}
+	r.checkBalance(2)
+}
+
+// TestLostRefundAtStart checks that a pending refund ends at the wallet's next start
+// if a block has the redemption of its contract.
+func TestLostRefundAtStart(t *testing.T) {
+	r := newKeptRig(t, tNever)
+	r.connect(&tPeer{asks: true})
+	_, refund, _ := r.tDEXTxs()
+	if err := r.send(refund); err != nil {
+		t.Fatal(err)
+	}
+	r.w.Stop()
+	in := refund.TxIn[0]
+	script := chainhash.HashB(in.Witness[len(in.Witness)-1])
+	r.spent = append(r.spent, append([]byte{0, 32}, script...)) // P2WSH
+	redeem := tKeptTx(&in.PreviousOutPoint, nil, 1e6, []byte{0x51})
+	r.mine(redeem)
+	r.start()
+	r.sync()
+	if got, lost := r.height(redeem), r.height(refund); got != 2 || lost != -2 {
+		t.Fatalf("redemption at height %d, refund at %d", got, lost)
+	}
+	r.checkBalance(0)
+}
+
+// TestRescanFindsPendingTx checks that a rescan which is told of no address and no
+// coin reports the block of a pending transaction, as when that block comes after
+// the wallet's start.
+func TestRescanFindsPendingTx(t *testing.T) {
+	r := newKeptRig(t, tNever)
+	tx := r.spend(0, 5e7)
+	if err := r.send(tx); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	hash := r.blocks[0].BlockHash()
+	b := wire.NewMsgBlock(&wire.BlockHeader{Version: 1, PrevBlock: hash, Bits: r.params.PowLimitBits,
+		Timestamp: time.Unix(time.Now().Add(-time.Hour).Unix(), 0)})
+	if err := b.AddTransaction(tx); err != nil {
+		t.Fatal(err)
+	}
+	r.blocks = append(r.blocks, b)
+	r.newDB(dir).Close()
+	r.writeHeaders(dir, r.blocks)
+	db := r.newDB(dir)
+	defer db.Close()
+	cl, err := neutrino.NewChainService(neutrino.Config{DataDir: dir, Database: db, ChainParams: *r.params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer CloseHeaderFiles(cl.BlockHeaders, cl.RegFilterHeaders)
+	defer cl.Stop()
+	r.serve(cl)
+	c := &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(r.params, cl), headers: &stoppableHeaders{BlockHeaderStore: cl.BlockHeaders},
+		wallet: r.w.Wallet, log: tLogger}
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Stop()
+	if err := c.Rescan(r.params.GenesisHash, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for timeout := time.After(20 * time.Second); ; {
+		select {
+		case n := <-c.Notifications():
+			if n, is := n.(chain.FilteredBlockConnected); is && len(n.RelevantTxs) > 0 {
+				if got := n.RelevantTxs[0].Hash; got != tx.TxHash() || n.Block.Height != 2 {
+					t.Fatalf("found %s in block %d", got, n.Block.Height)
+				}
+				return
+			}
+		case <-timeout:
+			t.Fatal("not found")
+		}
+	}
+}
+
+func (r *tKeptRig) newDB(dir string) walletdb.DB {
+	r.Helper()
+	db, err := walletdb.Create("bdb", filepath.Join(dir, neutrinoDBName), true, dbTimeout)
+	if err != nil {
+		r.Fatal(err)
+	}
+	return db
 }
 
 // tDEXTxs are a redemption and the refunds of a swap and of a bond, which spend
@@ -417,8 +523,8 @@ func (r *tKeptRig) tDEXTxs() (redeem, refund, bondRefund *wire.MsgTx) {
 	return redeem, refund, bondRefund
 }
 
-// TestRefusedDEXTxs checks that a refused refund stays pending, as it is made only
-// once, and that a refused redemption does not, as another one is then made.
+// TestRefusedDEXTxs checks that a refused refund stays pending, as a maker's or a
+// bond's is made only once, and that a refused redemption does not, as another one is then made.
 func TestRefusedDEXTxs(t *testing.T) {
 	r := newKeptRig(t, tNever)
 	r.connect(refusing(tInvalid, true))
@@ -472,6 +578,38 @@ func TestNextPending(t *testing.T) {
 	c.rescanned = false
 	if tx := c.nextPending(last); tx != nil {
 		t.Fatalf("%s is next before the first rescan", tx.TxHash())
+	}
+}
+
+// TestPendingReadError checks that no block is scanned without the coins of the
+// pending transactions, if those cannot be read.
+func TestPendingReadError(t *testing.T) {
+	w := tEmptyWallet(t, &chaincfg.RegressionNetParams)
+	if err := w.Database().Close(); err != nil {
+		t.Fatal(err)
+	}
+	c := &stoppableClient{wallet: w, log: tLogger} // no client to scan with
+	if _, err := c.FilterBlocks(&chain.FilterBlocksRequest{}); err == nil {
+		t.Error("no error from FilterBlocks")
+	}
+	if err := c.Rescan(chaincfg.RegressionNetParams.GenesisHash, nil, nil); err == nil || c.rescanned {
+		t.Errorf("rescanned %t, error %v", c.rescanned, err)
+	}
+}
+
+// TestResendPendingEnds checks that nothing is sent again after the stop.
+func TestResendPendingEnds(t *testing.T) {
+	c := &stoppableClient{headers: new(stoppableHeaders)}
+	ended := make(chan struct{})
+	go func() {
+		c.resendPending(time.Millisecond)
+		close(ended)
+	}()
+	c.headers.stopped.Store(true)
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("goes on after the stop")
 	}
 }
 
