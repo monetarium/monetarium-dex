@@ -5,6 +5,7 @@ package mon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -224,7 +225,7 @@ func (dcr *ExchangeWallet) scanFiltersForTxBlock(ctx context.Context, tx *extern
 		if lastScannedBlock != nil && iHeight <= lastScannedBlock.height {
 			return scanCompletedWithoutResults()
 		}
-		iBlock, err := dcr.wallet.GetBlockHeader(dcr.ctx, iHash)
+		iBlock, err := dcr.wallet.GetBlockHeader(ctx, iHash)
 		if err != nil {
 			return nil, fmt.Errorf("getblockheader error for block %s: %w", iHash, translateRPCCancelErr(err))
 		}
@@ -247,6 +248,25 @@ func (dcr *ExchangeWallet) findTxInBlock(ctx context.Context, txHash chainhash.H
 		return nil, nil, nil
 	}
 
+	// The filters before this one can have used up a scan's time limit, which the
+	// built-in wallet's reads of them ignore, and the next scan begins with them
+	// again. So this fetch has a limit of its own, and ends if the
+	// caller cancels before its deadline.
+	limit := confCheckTimeout
+	if d, is := ctx.Value(fetchLimitKey{}).(time.Duration); is {
+		limit = d
+	}
+	if end, limited := ctx.Deadline(); limited && time.Until(end) < limit {
+		caller := ctx
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(dcr.ctx, limit)
+		defer cancel()
+		defer context.AfterFunc(caller, func() {
+			if errors.Is(caller.Err(), context.Canceled) {
+				cancel()
+			}
+		})()
+	}
 	blk, err := dcr.wallet.GetBlock(ctx, blockHash)
 	if err != nil {
 		return nil, nil, fmt.Errorf("error retrieving block %s: %w", blockHash, err)

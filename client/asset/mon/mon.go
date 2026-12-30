@@ -83,10 +83,6 @@ const (
 	walletTypeLegacy  = "" // dcrwallet RPC prior to wallet types
 	walletTypeSPV     = "SPV"
 
-	// confCheckTimeout is the amount of time allowed to check for
-	// confirmations. If SPV, this might involve pulling a full block.
-	confCheckTimeout = 4 * time.Second
-
 	// acctInternalBranch is the child number used when performing BIP0044 style
 	// hierarchical deterministic key derivation for the internal branch of an
 	// account.
@@ -110,6 +106,19 @@ const (
 	ticketSize               = dexmon.MsgTxOverhead + dexmon.P2PKHInputSize + 2*dexmon.P2SHOutputSize /* stakesubmission and sstxchanges */ + 32 /* see e.g. RewardCommitmentScript */
 	minVSPTicketPurchaseSize = dexmon.MsgTxOverhead + dexmon.P2PKHInputSize + dexmon.P2PKHOutputSize + ticketSize
 )
+
+// confCheckTimeout is the amount of time allowed to check for
+// confirmations. If SPV, this might involve pulling a full block.
+var confCheckTimeout = 4 * time.Second
+
+// spentCheckTimeout is the time for the search of what spends one contract, in a
+// refund and for a lost redeem, and again for each block that its scan fetches.
+// Core ticks the server's other trades after it.
+var spentCheckTimeout = 40 * time.Second
+
+// fetchLimitKey is the context key of the time that a scan's fetch of a block has,
+// confCheckTimeout without it.
+type fetchLimitKey struct{}
 
 var (
 	// ContractSearchLimit is how far back in time AuditContract in SPV mode
@@ -3724,13 +3733,21 @@ func (dcr *ExchangeWallet) ContractLockTimeExpired(ctx context.Context, contract
 	return expired, contractExpiry, nil
 }
 
+// contractBlockInterval is how often FindRedemption asks for the block of a
+// contract while it is not known.
+var contractBlockInterval = 10 * time.Second
+
 // FindRedemption watches for the input that spends the specified contract
 // coin, and returns the spending input and the contract's secret key when it
 // finds a spender.
 //
 // This method blocks until the redemption is found, an error occurs or the
 // provided context is canceled.
-func (dcr *ExchangeWallet) FindRedemption(ctx context.Context, coinID, _ dex.Bytes) (redemptionCoin, secret dex.Bytes, err error) {
+func (dcr *ExchangeWallet) FindRedemption(ctx context.Context, coinID, contract dex.Bytes) (redemptionCoin, secret dex.Bytes, err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Core starts no other search while this one runs, so end it with its wallet.
+	defer context.AfterFunc(dcr.ctx, cancel)()
 	txHash, vout, err := decodeCoinID(coinID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("cannot decode contract coin id: %w", err)
@@ -3755,17 +3772,39 @@ func (dcr *ExchangeWallet) FindRedemption(ctx context.Context, coinID, _ dex.Byt
 		return nil, nil, err
 	}
 
-	// Run initial search for redemption. If this contract is unmined,
-	// only scan mempool transactions as mempool contracts can only be
-	// spent by another mempool tx. If the contract is mined, scan all
-	// mined tx inputs starting from the block in which the contract is
-	// mined, up till the current best block. If the redemption is not
-	// found in that block range, proceed to check mempool.
+	// Without the contract's block, only the blocks after the current tip are
+	// searched. A wallet that has the contract as unmined may be wrong: an SPV
+	// wallet's tip rises before it finds its transactions in the new blocks, and it
+	// can miss one for good (see lookupTxOutput). So scan for the block too.
+	_, _, lockTime, _, err := dexmon.ExtractSwapDetails(contract, dcr.chainParams)
+	scan := dcr.wallet.SpvMode() && err == nil
+	if dcr.wallet.SpvMode() && err != nil {
+		dcr.log.Errorf("Cannot scan for the block of contract %s: %v", contractOutpoint, err)
+	}
+	look := func() {
+		if contractBlock == nil && scan {
+			// Core's own checks of the contract can wait for this scan.
+			scanCtx, cancel := context.WithTimeout(ctx, confCheckTimeout)
+			_, contractBlock, err = dcr.findContractOutput(scanCtx, contractOutpoint, contract, time.Unix(int64(lockTime), 0))
+			cancel()
+			if err != nil && !errors.Is(err, asset.CoinNotFoundError) {
+				dcr.log.Debugf("Error scanning for the block of contract %s: %v", contractOutpoint, err)
+			}
+		}
+		if contractBlock == nil {
+			return
+		}
+		// The wallet's tip may be ahead of the reported one. A block that is
+		// searched again when it is reported does no harm.
+		endHeight := dcr.cachedBestBlock().height
+		if tip, err := dcr.getBestBlock(ctx); err == nil {
+			endHeight = max(endHeight, tip.height)
+		}
+		dcr.findRedemptionsInBlockRange(contractBlock.height, endHeight, []outPoint{contractOutpoint})
+	}
+	look()
 	if contractBlock == nil {
 		dcr.findRedemptionsInMempool([]outPoint{contractOutpoint})
-	} else {
-		bestBlock := dcr.cachedBestBlock()
-		dcr.findRedemptionsInBlockRange(contractBlock.height, bestBlock.height, []outPoint{contractOutpoint})
 	}
 
 	// Wait for a find redemption result or context cancellation.
@@ -3778,10 +3817,35 @@ func (dcr *ExchangeWallet) FindRedemption(ctx context.Context, coinID, _ dex.Byt
 	// the context cancellation will be caught here and the contract
 	// will be removed from queue to prevent further searches when new
 	// blocks are observed.
+	//
+	// While the contract's block is not known, keep asking for it: the tip may
+	// have passed it, and the redemption's, before the search began, and a new
+	// tip only searches the blocks after the last one. The wallet can learn the
+	// block with no new tip.
 	var result *findRedemptionResult
-	select {
-	case result = <-resultChan:
-	case <-ctx.Done():
+	ticker := time.NewTicker(contractBlockInterval)
+	defer ticker.Stop()
+wait:
+	for {
+		select {
+		case result = <-resultChan:
+			break wait
+		case <-ctx.Done():
+			break wait
+		case <-ticker.C:
+			if contractBlock != nil {
+				ticker.Stop()
+				continue
+			}
+			tx, err := dcr.wallet.GetTransaction(ctx, txHash)
+			if err == nil {
+				contractBlock, err = dcr.walletTxBlock(tx)
+			}
+			if err != nil {
+				dcr.log.Debugf("Error looking for the block of contract %s: %v", contractOutpoint, err)
+			}
+			look()
+		}
 	}
 
 	// If this contract is still in the findRedemptionQueue, remove from the queue
@@ -3789,6 +3853,12 @@ func (dcr *ExchangeWallet) FindRedemption(ctx context.Context, coinID, _ dex.Byt
 	dcr.findRedemptionMtx.Lock()
 	delete(dcr.findRedemptionQueue, contractOutpoint)
 	dcr.findRedemptionMtx.Unlock()
+	if result == nil {
+		select {
+		case result = <-resultChan: // found just before the context was canceled
+		default:
+		}
+	}
 
 	// result would be nil if ctx is canceled or the result channel
 	// is closed without data, which would happen if the redemption
@@ -3825,18 +3895,9 @@ func (dcr *ExchangeWallet) queueFindRedemptionRequest(ctx context.Context, contr
 	if !stdscript.IsScriptHashScript(contractScriptVer, contractScript) {
 		return nil, nil, fmt.Errorf("coin %s not a valid contract", contractOutpoint.String())
 	}
-	var contractBlock *block
-	if tx.BlockHash != "" {
-		blockHash, err := chainhash.NewHashFromStr(tx.BlockHash)
-		if err != nil {
-			return nil, nil, fmt.Errorf("invalid blockhash %s for contract %s: %w", tx.BlockHash, contractOutpoint.String(), err)
-		}
-		header, err := dcr.wallet.GetBlockHeader(dcr.ctx, blockHash)
-		if err != nil {
-			return nil, nil, fmt.Errorf("error fetching block header %s for contract %s: %w",
-				tx.BlockHash, contractOutpoint.String(), err)
-		}
-		contractBlock = &block{height: int64(header.Height), hash: blockHash}
+	contractBlock, err := dcr.walletTxBlock(tx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("error finding the block of contract %s: %w", contractOutpoint, err)
 	}
 
 	resultChan := make(chan *findRedemptionResult, 1)
@@ -3847,6 +3908,41 @@ func (dcr *ExchangeWallet) queueFindRedemptionRequest(ctx context.Context, contr
 		resultChan:              resultChan,
 	}
 	return resultChan, contractBlock, nil
+}
+
+// walletTxBlock is the block of a wallet transaction, or nil if the wallet has
+// the transaction as unmined.
+func (dcr *ExchangeWallet) walletTxBlock(tx *WalletTransaction) (*block, error) {
+	if tx.BlockHash == "" {
+		return nil, nil
+	}
+	blockHash, err := chainhash.NewHashFromStr(tx.BlockHash)
+	if err != nil {
+		return nil, fmt.Errorf("invalid blockhash %s: %w", tx.BlockHash, err)
+	}
+	header, err := dcr.wallet.GetBlockHeader(dcr.ctx, blockHash)
+	if err != nil {
+		return nil, fmt.Errorf("error fetching block header %s: %w", tx.BlockHash, err)
+	}
+	return &block{height: int64(header.Height), hash: blockHash}, nil
+}
+
+// findContractOutput scans the block filters for the output of a contract that is
+// or was locked until lockTime, and its block. It can wait for another scan for
+// the same transaction, so findRedemptionMtx MUST NOT be locked.
+func (dcr *ExchangeWallet) findContractOutput(ctx context.Context, op outPoint, contract []byte, lockTime time.Time) (*outputSpenderFinder, *block, error) {
+	scriptAddr, err := stdaddr.NewAddressScriptHashV0(contract, dcr.chainParams)
+	if err != nil {
+		return nil, nil, fmt.Errorf("error encoding contract address: %w", err)
+	}
+	_, pkScript := scriptAddr.PaymentScript()
+	// The scan must start before the contract's block. Count back from the
+	// lock time, but not from a future one: the counterparty may have chosen it.
+	searchFrom := time.Now()
+	if lockTime.Before(searchFrom) {
+		searchFrom = lockTime
+	}
+	return dcr.externalTxOutput(ctx, op, pkScript, searchFrom.Add(-ContractSearchLimit))
 }
 
 // findRedemptionsInMempool attempts to find spending info for the specified
@@ -4141,13 +4237,15 @@ func (dcr *ExchangeWallet) refundTx(coinID, contract dex.Bytes, val uint64, refu
 				return nil, 0, 0, fmt.Errorf("error encoding contract address: %w", err)
 			}
 			_, pkScript := scriptAddr.PaymentScript()
-			outFound, _, err := dcr.externalTxOutput(dcr.ctx, newOutPoint(txHash, vout),
+			ctx, cancel := dcr.spentCheckContext()
+			defer cancel()
+			outFound, _, err := dcr.externalTxOutput(ctx, newOutPoint(txHash, vout),
 				pkScript, time.Now().Add(-60*24*time.Hour)) // search up to 60 days ago
 			if err != nil {
 				return nil, 0, 0, err // possibly the contract is still in mempool
 			}
 			// Try to find a transaction that spends it.
-			spent, err := dcr.isOutputSpent(dcr.ctx, outFound) // => findTxOutSpender
+			spent, err := dcr.isOutputSpent(ctx, outFound) // => findTxOutSpender
 			if err != nil {
 				return nil, 0, 0, fmt.Errorf("error checking if contract %v:%d is spent: %w", txHash, vout, err)
 			}
@@ -4636,6 +4734,10 @@ func (dcr *ExchangeWallet) RefundBond(ctx context.Context, ver uint16, coinID, s
 
 // FindBond finds the bond with coinID and returns the values used to create it.
 func (dcr *ExchangeWallet) FindBond(ctx context.Context, coinID []byte, searchUntil time.Time) (bond *asset.BondDetails, err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(dcr.ctx, cancel)() // core may outlive the wallet
+
 	txHash, vout, err := decodeCoinID(coinID)
 	if err != nil {
 		return nil, err
@@ -7439,6 +7541,18 @@ func (dcr *ExchangeWallet) contractCheckDue(secretHash [32]byte) bool {
 	return true
 }
 
+// spentCheckContext limits a search to spentCheckTimeout, but not with an RPC wallet:
+// its filter reads obey the limit, and the scan for a contract's block begins again
+// each time, so after a long time off it might never end. The other wallets' reads
+// ignore the limit, so each block that the scan has to fetch has all of it again.
+func (dcr *ExchangeWallet) spentCheckContext() (context.Context, context.CancelFunc) {
+	if _, is := dcr.wallet.(*rpcWallet); is {
+		return context.WithCancel(dcr.ctx)
+	}
+	ctx := context.WithValue(dcr.ctx, fetchLimitKey{}, spentCheckTimeout)
+	return context.WithTimeout(ctx, spentCheckTimeout)
+}
+
 // contractSpender returns the redeem of a contract and its confirmations, or no
 // transaction if the contract is unspent. The error is asset.ErrSwapRefunded if
 // a refund has requiredRedeemConfirms.
@@ -7460,22 +7574,13 @@ func (dcr *ExchangeWallet) contractSpender(contract *asset.AuditInfo) (op outPoi
 	}
 
 	// First find the block containing the output itself.
-	scriptAddr, err := stdaddr.NewAddressScriptHashV0(contract.Contract, dcr.chainParams)
-	if err != nil {
-		return op, nil, 0, fmt.Errorf("error encoding contract address: %w", err)
-	}
-	_, pkScript := scriptAddr.PaymentScript()
-	// The scan must start before the contract's block. Count back from the
-	// lock time, but not from a future one: the counterparty chose it.
-	searchFrom := time.Now()
-	if contract.Expiration.Before(searchFrom) {
-		searchFrom = contract.Expiration
-	}
-	outFound, _, err := dcr.externalTxOutput(dcr.ctx, op, pkScript, searchFrom.Add(-ContractSearchLimit))
+	ctx, cancel := dcr.spentCheckContext()
+	defer cancel()
+	outFound, _, err := dcr.findContractOutput(ctx, op, contract.Contract, contract.Expiration)
 	if err != nil {
 		return op, nil, 0, err // possibly the contract is still in mempool
 	}
-	spent, err := dcr.isOutputSpent(dcr.ctx, outFound)
+	spent, err := dcr.isOutputSpent(ctx, outFound)
 	if err != nil {
 		return op, nil, 0, fmt.Errorf("error checking if contract %s is spent: %w", op, err)
 	}

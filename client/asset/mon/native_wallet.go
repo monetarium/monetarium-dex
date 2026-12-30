@@ -371,12 +371,17 @@ func (w *NativeWallet) Rescan(ctx context.Context, bday uint64) (err error) {
 
 	w.wg.Add(1)
 	go func() {
+		var failed bool
 		defer func() {
+			go func() { // the rescan may still have something to report
+				for range c {
+				}
+			}()
 			w.rescan.Lock()
 			lastUpdate := w.rescan.progress
 			w.rescan.progress = nil
 			w.rescan.Unlock()
-			if lastUpdate != nil && lastUpdate.scannedThrough > 0 {
+			if !failed && lastUpdate != nil && lastUpdate.scannedThrough > 0 {
 				w.log.Infof("Completed rescan of %d blocks", lastUpdate.scannedThrough)
 			}
 			w.wg.Done()
@@ -398,13 +403,14 @@ func (w *NativeWallet) Rescan(ctx context.Context, bday uint64) (err error) {
 				}
 				sendErr(u.Err) // Hopefully nil, causing Rescan to return nil.
 				timeout = nil  // Any update cancels timeout.
-				if u.Err == nil {
+				if failed = u.Err != nil; !failed {
 					setProgress(u.ScannedThrough)
 				}
 			case <-timeout:
 				sendErr(errors.New("rescan never sent progress updates"))
 				return
 			case <-ctx.Done():
+				failed = true
 				sendErr(ctx.Err())
 				return
 			}
