@@ -33,6 +33,7 @@ import (
 	"github.com/dcrlabs/ltcwallet/chain"
 	neutrino "github.com/dcrlabs/ltcwallet/spv"
 	ltcheaderfs "github.com/dcrlabs/ltcwallet/spv/headerfs"
+	"github.com/dcrlabs/ltcwallet/spv/pushtx"
 	ltcwaddrmgr "github.com/dcrlabs/ltcwallet/waddrmgr"
 	"github.com/dcrlabs/ltcwallet/wallet"
 	"github.com/dcrlabs/ltcwallet/wallet/txauthor"
@@ -128,6 +129,8 @@ type stoppableClient struct {
 	mtx       sync.Mutex
 	early     []ltcutil.Address // requested since the last rescan
 	rescanned bool              // a rescan has started
+	wallet    *wallet.Wallet
+	log       dex.Logger
 }
 
 // Rescan is the client's Rescan, also for the addresses requested since the last
@@ -159,6 +162,101 @@ func (c *stoppableClient) NotifyReceived(addrs []ltcutil.Address) error {
 
 // NotifyBlocks does nothing. The comment on btc's says why.
 func (c *stoppableClient) NotifyBlocks() error { return nil }
+
+// pending returns the wallet's transactions that are not in a block, in the order
+// of their hashes.
+func (c *stoppableClient) pending() (txs []ltcwtxmgr.TxDetails, err error) {
+	err = wallet.UnstableAPI(c.wallet).RangeTransactions(-1, -1, func(details []ltcwtxmgr.TxDetails) (bool, error) {
+		if details[0].Block.Height < 0 { // those of a block come if none is pending
+			txs = details
+		}
+		return true, nil
+	})
+	return txs, err
+}
+
+// SendRawTransaction is the client's SendRawTransaction, but gives no error for a
+// transaction that the wallet must not delete. It gives the error for one that the
+// wallet does not have, and for a redemption or a counterparty's contract: core
+// sees that its redemption is gone, and redeems again at the fee rate of that time.
+func (c *stoppableClient) SendRawTransaction(tx *ltcwire.MsgTx, allowHighFees bool) (*ltcchainhash.Hash, error) {
+	txHash, err := c.NeutrinoClient.SendRawTransaction(tx, allowHighFees)
+	if err == nil {
+		return txHash, nil
+	}
+	hash := tx.TxHash()
+	details, dbErr := wallet.UnstableAPI(c.wallet).TxDetails(&hash)
+	if dbErr == nil && (details == nil || deletable(details)) {
+		return nil, err
+	}
+	c.log.Warnf("Transaction %s stays pending, and will be sent again: %v", hash, err)
+	return &hash, nil
+}
+
+// deletable is whether the wallet may delete the transaction: it is not in a
+// block, spends no coin of the wallet, is no refund, which has a lock time, and
+// nothing spends its outputs, as the wallet would delete that too.
+func deletable(tx *ltcwtxmgr.TxDetails) bool {
+	return tx.Block.Height < 0 && len(tx.Debits) == 0 && tx.MsgTx.LockTime == 0 &&
+		!slices.ContainsFunc(tx.Credits, func(c ltcwtxmgr.CreditRecord) bool { return c.Spent })
+}
+
+// Variables for the tests, as in btc.
+var (
+	resendInterval        = pushtx.DefaultRebroadcastInterval
+	recoveryWindow uint32 = 250
+)
+
+// resendPending sends one of the wallet's own pending transactions at each
+// interval, in turn, until the stop: the chain service does not repeat all of them
+// itself. One at a time, because each can hold up the next publish for the
+// broadcast timeout.
+func (c *stoppableClient) resendPending(interval time.Duration) {
+	var last ltcchainhash.Hash
+	for {
+		time.Sleep(interval)
+		if c.headers.stopped.Load() {
+			return
+		}
+		tx := c.nextPending(last)
+		if tx == nil {
+			continue
+		}
+		last = tx.TxHash()
+		if _, err := c.NeutrinoClient.SendRawTransaction(tx, false); err != nil {
+			c.log.Warnf("Pending transaction %s was not taken, and will be sent again: %v", last, err)
+		}
+	}
+}
+
+// nextPending returns the wallet's own pending transaction that follows the one
+// with the hash, or the first. There is none before the wallet's first rescan:
+// until then it may show one that is in a block as pending.
+func (c *stoppableClient) nextPending(after ltcchainhash.Hash) (next *ltcwire.MsgTx) {
+	c.mtx.Lock()
+	rescanned := c.rescanned
+	c.mtx.Unlock()
+	if !rescanned {
+		return nil
+	}
+	pending, err := c.pending()
+	if err != nil {
+		c.log.Errorf("Error reading the pending transactions: %v", err)
+	}
+	for i := range pending {
+		tx := &pending[i]
+		if len(tx.Debits) == 0 && !btc.SpendsDEXScript(tx.MsgTx.TxIn[0].Witness) {
+			continue // only pays the wallet
+		}
+		if bytes.Compare(tx.Hash[:], after[:]) > 0 {
+			return &tx.MsgTx
+		}
+		if next == nil {
+			next = &tx.MsgTx
+		}
+	}
+	return next
+}
 
 // openSPVWallet creates a ltcSPVWallet, but does not Start.
 func openSPVWallet(dir string, cfg *btc.WalletConfig, btcParams *chaincfg.Params, log dex.Logger) btc.BTCWallet {
@@ -192,7 +290,7 @@ func createSPVWallet(privPass []byte, seed []byte, bday time.Time, walletDir str
 	}()
 
 	// timeout and recoverWindow arguments borrowed from btcwallet directly.
-	loader := wallet.NewLoader(net, walletDir, true, dbTimeout, 250)
+	loader := wallet.NewLoader(net, walletDir, true, dbTimeout, recoveryWindow)
 
 	pubPass := []byte(wallet.InsecurePubPassphrase)
 
@@ -255,7 +353,7 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 
 	// recoverWindow arguments borrowed from ltcwallet directly.
 
-	w.loader = wallet.NewLoader(w.walletParams(), w.dir, true, dbTimeout, 250)
+	w.loader = wallet.NewLoader(w.walletParams(), w.dir, true, dbTimeout, recoveryWindow)
 
 	exists, err := w.loader.WalletExists()
 	if err != nil {
@@ -302,7 +400,7 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 	w.cl.BlockHeaders = w.headers
 	errCloser.Add(w.stopChainService)
 
-	w.chainClient = &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(w.chainParams, w.cl), headers: w.headers}
+	w.chainClient = &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(w.chainParams, w.cl), headers: w.headers, wallet: w.Wallet, log: w.log}
 
 	var defaultPeers []string
 	switch w.chainParams.Net {
@@ -326,6 +424,7 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 
 	errCloser.Success()
 
+	go w.chainClient.resendPending(resendInterval)
 	w.peerManager.ConnectToInitialWalletPeers()
 
 	return &spvService{w.cl}, nil

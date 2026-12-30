@@ -72,7 +72,8 @@ func TestEarlyAddresses(t *testing.T) {
 	gate := make(chan struct{})
 	cl.BlockHeaders = &gatedHeaders{cl.BlockHeaders, gate}
 
-	c := &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(net, cl), headers: &stoppableHeaders{BlockHeaderStore: cl.BlockHeaders}}
+	c := &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(net, cl), headers: &stoppableHeaders{BlockHeaderStore: cl.BlockHeaders},
+		wallet: tEmptyWallet(t, net), log: tLogger}
 	request := func(addr btcutil.Address) {
 		t.Helper()
 		if err := c.NotifyReceived([]btcutil.Address{addr}); err != nil {
