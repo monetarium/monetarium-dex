@@ -242,7 +242,11 @@ const (
 	// ErrTxTooLarge is returned by the BTC-like wallets other than ZEC's, Send
 	// and Withdraw included, for a transaction with so many inputs that nodes would
 	// not relay it. Nothing was sent.
-	ErrTxTooLarge     = dex.ErrorKind("transaction is too large")
+	ErrTxTooLarge = dex.ErrorKind("transaction is too large")
+	// ErrLateSwap is returned by Swap and the acceleration for a coin that hangs on
+	// a swap that is past its lock time and not mined. Nothing was sent. Once a
+	// block has that swap, the coin can be spent.
+	ErrLateSwap       = dex.ErrorKind("past its lock time and not mined")
 	ErrConnectionDown = dex.ErrorKind("wallet not connected")
 	ErrNotImplemented = dex.ErrorKind("not implemented")
 	ErrUnsupported    = dex.ErrorKind("unsupported")

@@ -3251,7 +3251,7 @@ func (btc *baseWallet) checkLateSwap(pts ...OutPoint) error {
 			return fmt.Errorf("error looking for a late swap before %s: %w", pt, err)
 		}
 		if hangs {
-			return fmt.Errorf("%s hangs on a swap that is not mined and is past its lock time", pt)
+			return fmt.Errorf("%s hangs on a swap that is %w", pt, asset.ErrLateSwap)
 		}
 	}
 	return nil

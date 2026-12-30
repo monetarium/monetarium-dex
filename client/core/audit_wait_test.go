@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -291,6 +292,59 @@ func TestSwapWaitsForWallet(t *testing.T) {
 		again()
 		if a.match.Status != status+1 || a.match.swapAwayErrs != 0 {
 			t.Errorf("%d and %d swaps failed, error %v, %s", a.match.swapAwayErrs, a.match.swapErrCount, a.match.swapErr, a.state())
+		}
+	})
+}
+
+// TestSwapWaitsForLateSwap checks that a swap whose coins hang on a late swap goes
+// out with them once a block has the late one, though the time in which a failed
+// swap is tried again has passed, and that the user is told once.
+func TestSwapWaitsForLateSwap(t *testing.T) {
+	bothSides(t, func(t *testing.T, side order.MatchSide) {
+		status := order.NewlyMatched
+		if side == order.Taker {
+			status = order.MakerSwapCast
+		}
+		a := newTAudit(t, side, status)
+		a.allowSwap()
+		auth := &a.match.MetaData.Proof.Auth
+		auth.MatchStamp = uint64(time.Now().Add(-a.tracker.broadcastTimeout() - time.Minute).UnixMilli())
+		notes := a.rig.core.NotificationFeed()
+		defer notes.ReturnFeed()
+		a.from.swapErr = fmt.Errorf("test error: %w", asset.ErrLateSwap)
+		tries := 0
+		again := func() {
+			a.match.exceptionMtx.Lock()
+			if a.match.tickGovernor != nil {
+				a.match.tickGovernor.Stop()
+				a.match.tickGovernor = nil
+			}
+			a.match.exceptionMtx.Unlock()
+			a.rig.core.tick(a.tracker)
+			tries++
+		}
+		for _, auth.AuditStamp = range []uint64{auth.MatchStamp, 0} {
+			for range tickCheckDivisions + 1 {
+				again()
+			}
+		}
+		if n := len(a.from.lastSwaps); n != tries || a.match.swapAwayErrs != tries || a.match.swapErrCount != 0 || a.match.swapErr != nil {
+			t.Fatalf("%d swaps in %d tries, %d and %d failed, error %v", n, tries, a.match.swapAwayErrs, a.match.swapErrCount, a.match.swapErr)
+		}
+		told := 0
+		for len(notes.C) > 0 {
+			if (<-notes.C).Topic() == TopicSwapSendError {
+				told++
+			}
+		}
+		if told != 1 {
+			t.Errorf("told %d times, want once", told)
+		}
+		a.from.swapErr = nil
+		again()
+		first, last := a.from.lastSwaps[0].Inputs, a.from.lastSwaps[tries-1].Inputs
+		if a.match.Status != status+1 || a.match.swapAwayErrs != 0 || len(first) == 0 || !slices.EqualFunc(first, last, func(a, b asset.Coin) bool { return bytes.Equal(a.ID(), b.ID()) }) {
+			t.Errorf("%s, %d swaps failed, paid with %v, want %v", a.state(), a.match.swapAwayErrs, last, first)
 		}
 	})
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -268,11 +267,11 @@ func TestSwapLabel(t *testing.T) {
 	node.changeAddrErr = errors.New("an address is used")
 	for _, parentErr := range []error{nil, errors.New("not read")} {
 		labeler.parent, labeler.parentErr = parent, parentErr
-		if _, _, _, err := w.Swap(swaps); err == nil || errors.Is(err, node.changeAddrErr) || labeler.hash != nil || handed != nil || node.sentRawTx != nil {
+		if _, _, _, err := w.Swap(swaps); err == nil || errors.Is(err, asset.ErrLateSwap) != (parentErr == nil) || errors.Is(err, node.changeAddrErr) || labeler.hash != nil || handed != nil || node.sentRawTx != nil {
 			t.Fatalf("paid with a late swap's change: label %t, handed over %t, sent %t, error %v", labeler.hash != nil, handed != nil, node.sentRawTx != nil, err)
 		}
 		if err := w.changeCanBeAccelerated(change, true); err == nil || parentErr != nil && !errors.Is(err, parentErr) ||
-			parentErr == nil && !strings.Contains(err.Error(), "past its lock time") {
+			parentErr == nil && !errors.Is(err, asset.ErrLateSwap) {
 			t.Fatalf("a late swap can be accelerated: error %v", err)
 		}
 	}
