@@ -119,8 +119,9 @@ type stoppableClient struct {
 	log       dex.Logger
 
 	notesMtx sync.Mutex
-	notesIn  <-chan any // the client's
-	notes    chan any   // what Notifications gives
+	notesIn  <-chan any      // the client's
+	notes    chan any        // what Notifications gives
+	ctx      context.Context // from Start until end
 	end      context.CancelFunc
 }
 
@@ -238,7 +239,7 @@ func (c *stoppableClient) Start() error {
 	c.db.recovering.Store(true)
 	ctx, cancel := context.WithCancel(context.Background())
 	out := make(chan any)
-	c.notesIn, c.notes, c.end = in, out, cancel
+	c.notesIn, c.notes, c.ctx, c.end = in, out, ctx, cancel
 	go func() {
 		defer close(out)
 		for {
@@ -263,10 +264,10 @@ func (c *stoppableClient) Start() error {
 	return nil
 }
 
-// WaitForShutdown is the client's WaitForShutdown, and ends Start's goroutine. The
-// client does not always close its channel.
-func (c *stoppableClient) WaitForShutdown() {
-	c.NeutrinoClient.WaitForShutdown()
+// stopping ends Start's goroutine and a FilterBlocks that waits, until the next Start.
+// The wallet waits for a FilterBlocks before it stops the client, and without peers
+// that one waits for good.
+func (c *stoppableClient) stopping() {
 	c.notesMtx.Lock()
 	defer c.notesMtx.Unlock()
 	if c.end != nil {
@@ -348,7 +349,7 @@ func (c *stoppableClient) FilterBlocks(req *chain.FilterBlocksRequest) (*chain.F
 	}
 	withPending := *req
 	withPending.WatchedOutPoints = ops
-	resp, err := c.NeutrinoClient.FilterBlocks(&withPending)
+	resp, err := c.filterBlocks(&withPending)
 	if err != nil || resp == nil {
 		return nil, err
 	}
@@ -363,6 +364,29 @@ func (c *stoppableClient) FilterBlocks(req *chain.FilterBlocksRequest) (*chain.F
 		}
 	}
 	return resp, nil
+}
+
+// filterBlocks is the client's FilterBlocks, or errStopping once stopping. The call
+// left behind ends with its block or with the chain service.
+func (c *stoppableClient) filterBlocks(req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
+	c.notesMtx.Lock()
+	ctx := c.ctx
+	c.notesMtx.Unlock()
+	type result struct {
+		resp *chain.FilterBlocksResponse
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp, err := c.NeutrinoClient.FilterBlocks(req)
+		done <- result{resp, err}
+	}()
+	select {
+	case r := <-done:
+		return r.resp, r.err
+	case <-ctx.Done():
+		return nil, errStopping
+	}
 }
 
 // store puts the found transactions of a block in the wallet's database, in the
@@ -835,6 +859,7 @@ func (w *btcSPVWallet) PrivKeyForAddress(a btcutil.Address) (*btcec.PrivateKey, 
 func (w *btcSPVWallet) Stop() {
 	w.log.Info("Unloading wallet")
 	w.headers.stopped.Store(true) // or UnloadWallet waits for a running rescan
+	w.chainClient.stopping()
 	if err := w.loader.UnloadWallet(); err != nil {
 		w.log.Errorf("UnloadWallet error: %v", err)
 	}
@@ -880,6 +905,7 @@ func (w *btcSPVWallet) RescanAsync() error {
 	}
 	defer atomic.StoreUint32(&w.rescanStarting, 0)
 	w.log.Info("Stopping wallet and chain client...")
+	w.chainClient.stopping()
 	w.Wallet.Stop() // stops Wallet and chainClient (not chainService)
 	w.Wallet.WaitForShutdown()
 	w.chainClient.WaitForShutdown()
