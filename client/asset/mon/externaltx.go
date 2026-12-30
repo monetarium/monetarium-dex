@@ -252,10 +252,14 @@ func (dcr *ExchangeWallet) findTxInBlock(ctx context.Context, txHash chainhash.H
 	// built-in wallet's reads of them ignore, and the next scan begins with them
 	// again. So this fetch has a limit of its own, and ends if the
 	// caller cancels before its deadline.
-	if end, limited := ctx.Deadline(); limited && time.Until(end) < confCheckTimeout {
+	limit := confCheckTimeout
+	if d, is := ctx.Value(fetchLimitKey{}).(time.Duration); is {
+		limit = d
+	}
+	if end, limited := ctx.Deadline(); limited && time.Until(end) < limit {
 		caller := ctx
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(dcr.ctx, confCheckTimeout)
+		ctx, cancel = context.WithTimeout(dcr.ctx, limit)
 		defer cancel()
 		defer context.AfterFunc(caller, func() {
 			if errors.Is(caller.Err(), context.Canceled) {

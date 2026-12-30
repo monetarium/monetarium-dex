@@ -308,9 +308,17 @@ const (
 	// activeMatchAge is how long the server's answer that a match is active lets
 	// our swap go out, counted from before the question. See askActiveMatches. It
 	// covers a slow answer (DefaultResponseTimeout, 1 min) and then a slow wallet
-	// check of a match (40 s in tick). Less could refuse an honest swap each time.
+	// check of one match (matchCheckTimeout). Less could refuse an honest swap each
+	// time, as the slow checks of several matches can.
 	activeMatchAge = 2 * time.Minute
 )
+
+// matchCheckTimeout is the time that tick's checks of one match have together.
+var matchCheckTimeout = 40 * time.Second
+
+// refundCheckTimeout is the least time that is left to ask whether our swap can be
+// refunded, whatever the checks before it took.
+const refundCheckTimeout = 5 * time.Second
 
 // trackedTrade is an order (issued by this client), its matches, and its cancel
 // order, if applicable. The trackedTrade has methods for handling requests
@@ -2092,7 +2100,7 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 	watchesEnded := make(map[*matchTracker]bool) // whether the refund is confirmed
 	var sent, quoteSent, received, quoteReceived uint64
 
-	checkMatch := func(match *matchTracker) error { // only errors on context.DeadlineExceeded or context.Canceled
+	checkMatch := func(match *matchTracker) error { // only errors when core stops
 		side := match.Side
 		if match.Status == order.MatchConfirmed {
 			return nil
@@ -2130,9 +2138,11 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 
 		// The trackedTrade mutex is locked, so we must not hang forever. Give
 		// this a generous timeout because it may be necessary to retrieve full
-		// blocks, and catch timeout/shutdown after each check. Individual
-		// requests can have shorter timeouts of their own. This is cumulative.
-		ctx, cancel := context.WithTimeout(c.ctx, 40*time.Second)
+		// blocks, and catch shutdown after each check. Individual requests can
+		// have shorter timeouts of their own. This is cumulative. When the time is
+		// used up, the checks that remain fail, but a refund still goes out, and
+		// the other matches are checked.
+		ctx, cancel := context.WithTimeout(c.ctx, matchCheckTimeout)
 		defer cancel()
 
 		ok, revoke := t.isSwappable(ctx, match) // rejects revoked matches
@@ -2151,8 +2161,8 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 			revokes = append(revokes, match) // may still need refund/redeem, continue
 			revoked = true
 		}
-		if ctx.Err() != nil { // may be here because of timeout or shutdown
-			return ctx.Err()
+		if c.ctx.Err() != nil {
+			return c.ctx.Err()
 		}
 
 		if t.checkSwapFeeConfirms(match) {
@@ -2171,8 +2181,8 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 			revokes = append(revokes, match) // may still need refund/redeem, continue
 			revoked = true
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if c.ctx.Err() != nil {
+			return c.ctx.Err()
 		}
 
 		if t.checkRedemptionFeeConfirms(match) {
@@ -2185,7 +2195,13 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 		if match.awaitingRefundRate {
 			return nil // refundAtServerRate refunds it
 		}
-		refundable := t.isRefundable(ctx, match) // does not matter if revoked
+		refundCtx := ctx
+		if end, _ := ctx.Deadline(); time.Until(end) < refundCheckTimeout {
+			var cancel context.CancelFunc
+			refundCtx, cancel = context.WithTimeout(c.ctx, refundCheckTimeout)
+			defer cancel()
+		}
+		refundable := t.isRefundable(refundCtx, match) // does not matter if revoked
 		if !refundable || t.wallets.fromWallet.checkPeersAndSyncStatus() != nil {
 			match.spentSince = time.Time{} // the wallet cannot tell
 		}
@@ -2194,8 +2210,8 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 			refunds = append(refunds, match)
 			return nil
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if c.ctx.Err() != nil {
+			return c.ctx.Err()
 		}
 
 		if t.shouldBeginFindRedemption(ctx, match, revoked /* consider new pending self-revoke */) {
@@ -2223,7 +2239,7 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 			// retire. We need a way to force-cancel such orders.
 		}
 
-		return ctx.Err()
+		return c.ctx.Err()
 	}
 
 	c.loginMtx.Lock()

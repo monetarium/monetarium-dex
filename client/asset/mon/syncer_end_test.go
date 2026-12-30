@@ -5,6 +5,7 @@ package mon
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"testing"
 	"time"
@@ -13,6 +14,8 @@ import (
 	"decred.org/dcrdex/dex"
 	dexmon "decred.org/dcrdex/dex/networks/mon"
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
+	"github.com/monetarium/monetarium-node/dcrec"
+	"github.com/monetarium/monetarium-node/dcrutil"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
 	"github.com/monetarium/monetarium-node/wire"
 	walletjson "github.com/monetarium/monetarium-wallet/rpc/jsonrpc/types"
@@ -286,6 +289,95 @@ func TestSpentCheckLimit(t *testing.T) {
 			}
 			if err := tt.call(wallet); errors.Is(err, context.DeadlineExceeded) || fetches < 2 {
 				t.Errorf("%d fetches, error %v", fetches, err)
+			}
+		})
+	}
+}
+
+// TestSpentCheckSlowBlock checks that a refund goes out, and a lost redeem's spender
+// is found, though the scan for the contract has used up the limit and the blocks
+// then take longer than core's short checks give one, as after a long time off.
+func TestSpentCheckSlowBlock(t *testing.T) {
+	spent, conf := spentCheckTimeout, confCheckTimeout
+	t.Cleanup(func() { spentCheckTimeout, confCheckTimeout = spent, conf })
+	spentCheckTimeout, confCheckTimeout = time.Second, 100*time.Millisecond
+	const slow = 300 * time.Millisecond
+	lockTime := time.Now().Add(-time.Hour)
+	secret := randBytes(32)
+	secretHash := sha256.Sum256(secret)
+	contract, err := dexmon.MakeContract(tPKHAddr.String(), tPKHAddr.String(), secretHash[:], lockTime.Unix(), tChainParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptAddr, _ := stdaddr.NewAddressScriptHashV0(contract, tChainParams)
+	_, pkScript := scriptAddr.PaymentScript()
+	inputs, outputs := []*wire.TxIn{makeRPCVin(&chainhash.Hash{}, 0, randBytes(100))}, []dex.Bytes{pkScript}
+	contractTx := makeRawTx(inputs, outputs)
+	contractTx.TxOut[0].Value = 1e8
+	txHash := contractTx.TxHash()
+	txHex, err := msgTxToHex(contractTx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	redeem := makeRawTx([]*wire.TxIn{makeRPCVin(&txHash, 0, randBytes(100))}, []dex.Bytes{tP2PKHScript})
+	for _, tt := range []struct {
+		name   string
+		blocks int // with the contract or its spend
+		call   func(*testing.T, *ExchangeWallet, *tRPCClient)
+	}{
+		{"refund", 1, func(t *testing.T, w *ExchangeWallet, node *tRPCClient) {
+			if _, err := w.Refund(toCoinID(&txHash, 0), contract, 10); err != nil || node.sentRawTx == nil || node.sentRawTx.TxIn[0].PreviousOutPoint.Hash != txHash {
+				t.Errorf("no refund: %v", err)
+			}
+		}},
+		{"lost redeem", 2, func(t *testing.T, w *ExchangeWallet, node *tRPCClient) {
+			hash, _ := node.blockchain.addRawTx(3, redeem)
+			w.currentTip.Store(&block{height: 3, hash: hash})
+			_, spender, _, err := w.contractSpender(&asset.AuditInfo{Coin: newOutput(&txHash, 0, 1e8, wire.TxTreeRegular), Contract: contract, Expiration: lockTime})
+			if err != nil || spender == nil || spender.TxHash() != redeem.TxHash() {
+				t.Errorf("no spender: %v", err)
+			}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w, node, shutdown := tNewWalletMonitorBlocks(false)
+			t.Cleanup(shutdown)
+			node.blockchain.addRawTx(1, contractTx)
+			hash, _ := node.blockchain.addRawTx(2, dummyTx())
+			w.currentTip.Store(&block{height: 2, hash: hash})
+			node.walletTxFn = func() (*walletjson.GetTransactionResult, error) {
+				return &walletjson.GetTransactionResult{Hex: txHex}, nil
+			}
+			node.changeAddr, node.newAddr = tPKHAddr, tPKHAddr
+			privBytes, _ := hex.DecodeString("b07209eec1a8fb6cfe5cb6ace36567406971a75c330db7101fb21bc679bc5330")
+			var err error
+			if node.privWIF, err = dcrutil.NewWIF(privBytes, tChainParams.PrivateKeyID, dcrec.STEcdsaSecp256k1); err != nil {
+				t.Fatal(err)
+			}
+			rpcw := w.wallet.(*rpcWallet)
+			rpcw.spvMode = true
+			scanned, fetched := false, 0
+			rpcw.rpcClient = &tHookedNode{tRPCClient: node, onHeader: func(ctx context.Context) error {
+				if _, limited := ctx.Deadline(); limited && !scanned { // the built-in wallet's reads ignore the limit
+					scanned = true
+					<-ctx.Done()
+				}
+				return nil
+			}, onBlock: func(ctx context.Context) error {
+				if fetched++; fetched > tt.blocks {
+					return nil // the wallet keeps the blocks it has fetched
+				}
+				select {
+				case <-time.After(slow):
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}}
+			w.wallet = tNotRPC{rpcw}
+			tt.call(t, w, node)
+			if !scanned {
+				t.Error("no scan")
 			}
 		})
 	}

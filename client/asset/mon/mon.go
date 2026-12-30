@@ -83,14 +83,6 @@ const (
 	walletTypeLegacy  = "" // dcrwallet RPC prior to wallet types
 	walletTypeSPV     = "SPV"
 
-	// confCheckTimeout is the amount of time allowed to check for
-	// confirmations. If SPV, this might involve pulling a full block.
-	confCheckTimeout = 4 * time.Second
-
-	// spentCheckTimeout is the time for the search of what spends one contract, in a
-	// refund and for a lost redeem. Core ticks the server's other trades after it.
-	spentCheckTimeout = 40 * time.Second
-
 	// acctInternalBranch is the child number used when performing BIP0044 style
 	// hierarchical deterministic key derivation for the internal branch of an
 	// account.
@@ -114,6 +106,19 @@ const (
 	ticketSize               = dexmon.MsgTxOverhead + dexmon.P2PKHInputSize + 2*dexmon.P2SHOutputSize /* stakesubmission and sstxchanges */ + 32 /* see e.g. RewardCommitmentScript */
 	minVSPTicketPurchaseSize = dexmon.MsgTxOverhead + dexmon.P2PKHInputSize + dexmon.P2PKHOutputSize + ticketSize
 )
+
+// confCheckTimeout is the amount of time allowed to check for
+// confirmations. If SPV, this might involve pulling a full block.
+var confCheckTimeout = 4 * time.Second
+
+// spentCheckTimeout is the time for the search of what spends one contract, in a
+// refund and for a lost redeem, and again for each block that its scan fetches.
+// Core ticks the server's other trades after it.
+var spentCheckTimeout = 40 * time.Second
+
+// fetchLimitKey is the context key of the time that a scan's fetch of a block has,
+// confCheckTimeout without it.
+type fetchLimitKey struct{}
 
 var (
 	// ContractSearchLimit is how far back in time AuditContract in SPV mode
@@ -7538,12 +7543,14 @@ func (dcr *ExchangeWallet) contractCheckDue(secretHash [32]byte) bool {
 
 // spentCheckContext limits a search to spentCheckTimeout, but not with an RPC wallet:
 // its filter reads obey the limit, and the scan for a contract's block begins again
-// each time, so after a long time off it might never end.
+// each time, so after a long time off it might never end. The other wallets' reads
+// ignore the limit, so each block that the scan has to fetch has all of it again.
 func (dcr *ExchangeWallet) spentCheckContext() (context.Context, context.CancelFunc) {
 	if _, is := dcr.wallet.(*rpcWallet); is {
 		return context.WithCancel(dcr.ctx)
 	}
-	return context.WithTimeout(dcr.ctx, spentCheckTimeout)
+	ctx := context.WithValue(dcr.ctx, fetchLimitKey{}, spentCheckTimeout)
+	return context.WithTimeout(ctx, spentCheckTimeout)
 }
 
 // contractSpender returns the redeem of a contract and its confirmations, or no
