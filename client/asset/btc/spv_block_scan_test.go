@@ -620,3 +620,37 @@ func TestClientStartedTwice(t *testing.T) {
 		t.Fatal("a second start replaced the notifications")
 	}
 }
+
+// TestBalanceLeavesOutUnspendable checks that the balance is what can fund, with an
+// output that the wallet lists as not spendable.
+func TestBalanceLeavesOutUnspendable(t *testing.T) {
+	r := newKeptRig(t, tNever)
+	p2sh, err := btcutil.NewAddressScriptHashFromHash(r.addr.ScriptAddress(), r.params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := tPay(wire.NewTxOut(5e7, payTo(t, p2sh)), wire.NewTxOut(3e7, payTo(t, r.addr)))
+	r.w.Stop()
+	r.mine(tx)
+	r.start()
+	r.serve(r.w.cl)
+	r.waitFor("the block", func() bool { return r.height(tx) == 2 })
+	r.checkSum(tCoins*1e8 + 8e7) // the wallet itself counts it
+
+	w := &spvWallet{wallet: r.w, acctName: "default", log: tLogger, chainParams: r.params}
+	bals, err := w.Balances()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unspents, err := w.ListUnspent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, funds, err := ConvertUnspent(0, unspents, r.params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := uint64(tCoins*1e8 + 3e7); funds != want || toSatoshi(bals.Mine.Trusted) != want {
+		t.Fatalf("balance %d and funds %d, want %d", toSatoshi(bals.Mine.Trusted), funds, want)
+	}
+}
