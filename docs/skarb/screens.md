@@ -568,7 +568,9 @@ step 1's refusal names a screen that is not there.
      "You redeemed".
   4. For a taker whose maker has redeemed, "They redeemed", revoked or not.
   5. "Revoked".
-  6. The last swap sent, "Their swap sent" or "Your swap sent"; with none, "Matched".
+  6. The last swap on record, "Their swap sent" or "Your swap sent"; with none, "Matched". The user's
+     swap is on record from just before it is sent, and core's `Match` does not say whether it got
+     out.
 - **What went wrong.** Core's `Match` has no field for the cases below, and a refund core stopped
   watching looks like a confirmed one. Core stores a note of each, in English, with the order's ID
   in its text ([`client/core/notification.go:82-89`][dex:client/core/notification.go:82-89]), so an
@@ -576,15 +578,15 @@ step 1's refusal names a screen that is not there.
   `Notifications` ([`client/core/core.go:4875`][dex:client/core/core.go:4875]) gives the newest of
   all topics, and failed refunds can add hundreds a day, so Skarb asks for 0, which is all of them
   ([`client/db/bolt/db.go:2306-2308`][dex:client/db/bolt/db.go:2306-2308]). A match "waits for its
-  refund" below when the user's swap is out, its refund time is past, and no refund, and no redeem
-  of either side, is on record. The coin named is the one of the user's swap:
+  refund" below when the user's swap is on record, its refund time is past, and no refund, and no
+  redeem of either side, is. The coin named is the one of the user's swap:
 
   | Topic | Text | Shown |
   | --- | --- | --- |
   | `RefundNotConfirmed` | "Refund not confirmed. Check your BTC wallet." | On the match whose refund the note names, in place of "Refunded" |
   | `SwapSpent` | "Your swap is already spent. Check your BTC wallet." | On the order, while a match waits for its refund |
   | `RefundFailure` | "The refund failed. Keep Skarb running: it tries again by itself." | On the order, while an active match waits for its refund |
-  | `AuditRefused` | "The counterparty's swap failed the check, so Skarb stopped the exchange." | On the order, while a match can be the refused one: the user a taker whose swap is not out, or a maker with no redeem |
+  | `AuditRefused` | "The counterparty's swap failed the check, so Skarb stopped the exchange." | On the order, while a match can be the refused one: the user a taker whose swap is not on record, or a maker with no redeem |
   | `MatchRefused` | "A match was refused: it did not fit the order, or this computer's clock is wrong." | On the order |
   | `SwapRefunded` | "The counterparty refunded their swap before you redeemed it." | On the match the note names, in place of its state |
 
@@ -602,9 +604,9 @@ step 1's refusal names a screen that is not there.
   the maker's shows only the refund time.
 - **`TestOrderNotes`.** Each topic in the table, stored with the order's ID, gives its line on that
   order and none on another, also with 1 000 later notes stored; the lines of a failed refund and a
-  spent swap go once the match has a refund, that of a refused contract once a taker's swap is out;
-  a taker's match with a `SwapRefunded` note does not read "Redeem confirmed", nor one with a
-  `RefundNotConfirmed` note "Refunded".
+  spent swap go once the match has a refund, that of a refused contract once a taker's swap is on
+  record; a taker's match with a `SwapRefunded` note does not read "Redeem confirmed", nor one with
+  a `RefundNotConfirmed` note "Refunded".
 - **`TestOrderLists`.** Orders in their epoch, with no cancel button, booked orders and any order
   with an active match are open, an executed one reading Settling, a revoked one "Revoked /
   Settling"; canceled, revoked and executed
