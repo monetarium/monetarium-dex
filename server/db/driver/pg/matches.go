@@ -709,6 +709,28 @@ func (a *Archiver) SaveMatchAckSigB(mid db.MarketMatchID, sig []byte) error {
 
 // Swap contracts, and counterparty audit acknowledgement signatures.
 
+// OtherMatchHasSwap checks if the coin is recorded as the swap that pays the user
+// in a match other than the given one, active or not, in any configured market
+// and in either role: party A's swap pays the taker, party B's the maker.
+func (a *Archiver) OtherMatchHasSwap(ctx context.Context, user account.AccountID, coinID []byte, mid order.MatchID) (bool, error) {
+	for schema := range a.markets {
+		stmt := fmt.Sprintf(internal.OtherMatchHasSwap, fullMatchesTableName(a.dbName, schema))
+		var found bool
+		if err := a.db.QueryRowContext(ctx, stmt, user, coinID, mid).Scan(&found); err != nil {
+			// Running out of the caller's time is not fatal. The driver has its own
+			// error for it, so ask the context.
+			if ctx.Err() == nil {
+				a.fatalBackendErr(err)
+			}
+			return false, err
+		}
+		if found {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // SaveContractA records party A's swap contract script and the coinID (e.g.
 // transaction output) containing the contract on chain X. Note that this
 // contract contains the secret hash.

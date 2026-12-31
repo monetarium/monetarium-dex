@@ -5391,37 +5391,44 @@ type compositeUTXO struct {
 	// TODO: consider including isDexChange bool for consumer
 }
 
+// fundingInfo is what it takes to spend the output, or nil if it cannot fund.
+func fundingInfo(utxo *walletjson.ListUnspentResult, chainParams *chaincfg.Params) (*dexmon.SpendInfo, error) {
+	if !utxo.Spendable {
+		return nil, nil
+	}
+	scriptPK, err := hex.DecodeString(utxo.ScriptPubKey)
+	if err != nil {
+		return nil, fmt.Errorf("error decoding pubkey script for %s, script = %s: %w", utxo.TxID, utxo.ScriptPubKey, err)
+	}
+	redeemScript, err := hex.DecodeString(utxo.RedeemScript)
+	if err != nil {
+		return nil, fmt.Errorf("error decoding redeem script for %s, script = %s: %w", utxo.TxID, utxo.RedeemScript, err)
+	}
+
+	// NOTE: listunspent does not indicate script version, so for the
+	// purposes of our funding coins, we are going to assume 0.
+	nfo, err := dexmon.InputInfo(0, scriptPK, redeemScript, chainParams)
+	if err != nil || nfo.ScriptType == dexmon.ScriptUnsupported || nfo.NonStandardScript {
+		// InputInfo sets NonStandardScript for P2SH with non-standard
+		// redeem scripts. Don't return these since they cannot fund
+		// arbitrary txns.
+		return nil, nil
+	}
+	return nfo, nil
+}
+
 // parseUTXOs constructs and returns a list of compositeUTXOs from the provided
 // set of RPC utxos, including basic information required to spend each rpc utxo.
+// It leaves out those that cannot fund.
 // The returned list is sorted by ascending value.
 func (dcr *ExchangeWallet) parseUTXOs(unspents []*walletjson.ListUnspentResult) ([]*compositeUTXO, error) {
 	utxos := make([]*compositeUTXO, 0, len(unspents))
 	for _, utxo := range unspents {
-		if !utxo.Spendable {
-			continue
-		}
-		scriptPK, err := hex.DecodeString(utxo.ScriptPubKey)
+		nfo, err := fundingInfo(utxo, dcr.chainParams)
 		if err != nil {
-			return nil, fmt.Errorf("error decoding pubkey script for %s, script = %s: %w", utxo.TxID, utxo.ScriptPubKey, err)
+			return nil, err
 		}
-		redeemScript, err := hex.DecodeString(utxo.RedeemScript)
-		if err != nil {
-			return nil, fmt.Errorf("error decoding redeem script for %s, script = %s: %w", utxo.TxID, utxo.RedeemScript, err)
-		}
-
-		// NOTE: listunspent does not indicate script version, so for the
-		// purposes of our funding coins, we are going to assume 0.
-		nfo, err := dexmon.InputInfo(0, scriptPK, redeemScript, dcr.chainParams)
-		if err != nil {
-			if errors.Is(err, dex.UnsupportedScriptError) {
-				continue
-			}
-			return nil, fmt.Errorf("error reading asset info: %w", err)
-		}
-		if nfo.ScriptType == dexmon.ScriptUnsupported || nfo.NonStandardScript {
-			// InputInfo sets NonStandardScript for P2SH with non-standard
-			// redeem scripts. Don't return these since they cannot fund
-			// arbitrary txns.
+		if nfo == nil {
 			continue
 		}
 		value, err := coinStrToAtoms(utxo.Amount)

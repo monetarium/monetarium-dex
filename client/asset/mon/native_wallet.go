@@ -16,8 +16,10 @@ import (
 
 	"decred.org/dcrdex/client/asset"
 	"decred.org/dcrdex/dex"
+	"github.com/monetarium/monetarium-node/blockchain/stake"
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
 	"github.com/monetarium/monetarium-node/dcrutil"
+	"github.com/monetarium/monetarium-node/wire"
 	walletjson "github.com/monetarium/monetarium-wallet/rpc/jsonrpc/types"
 	"github.com/monetarium/monetarium-wallet/wallet"
 )
@@ -269,7 +271,25 @@ func (w *NativeWallet) transferAccount(ctx context.Context, toAcct string, fromA
 			return err
 		}
 		op := newOutput(txHash, unspent.Vout, v, unspent.Tree)
+		if nfo, err := fundingInfo(unspent, w.chainParams); err == nil && nfo == nil {
+			// The wallet may lack a key or a script for this one, and one input
+			// that it cannot sign fails the whole transfer. A ticket it can sign,
+			// but only a vote or a revocation can spend it.
+			alone := wire.NewMsgTx()
+			alone.AddTxIn(wire.NewTxIn(op.wireOutPoint(), int64(v), nil))
+			_, err := w.wallet.SignRawTransaction(ctx, alone)
+			if err == nil && unspent.TxType == int(stake.TxTypeSStx) && unspent.Vout == 0 {
+				err = errors.New("it is a ticket")
+			}
+			if err != nil {
+				w.log.Warnf("Leaving %s of %s in account %q: %v", op.pt, dcrutil.Amount(v), unspent.Account, err)
+				continue
+			}
+		}
 		coinsToTransfer = append(coinsToTransfer, op)
+	}
+	if len(coinsToTransfer) == 0 {
+		return nil
 	}
 
 	tx, totalSent, err := w.sendAll(coinsToTransfer, toAcct)

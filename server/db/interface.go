@@ -437,6 +437,11 @@ type SwapArchiver interface {
 
 	// Swap contracts, and counterparty audit acknowledgement signatures.
 
+	// OtherMatchHasSwap checks if the coin is recorded as the swap that pays the
+	// user in a match other than the given one, active or not, in any configured
+	// market and in either role.
+	OtherMatchHasSwap(ctx context.Context, user account.AccountID, coinID []byte, mid order.MatchID) (bool, error)
+
 	// SaveContractA records party A's swap contract script and the coinID (e.g.
 	// transaction output) containing the contract on chain X. Note that this
 	// contract contains the secret hash.

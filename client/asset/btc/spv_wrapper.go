@@ -610,9 +610,16 @@ func (w *spvWallet) Balances() (*GetBalancesResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error listing unspent outputs: %w", err)
 	}
-	var trusted, untrusted btcutil.Amount
+	var trusted, untrusted, unspendable btcutil.Amount
 	seen := make(map[chainhash.Hash]bool)
 	for _, txout := range unspents {
+		if !txout.Spendable { // as ConvertUnspent, which leaves it out of the funding
+			// The wallet's sum has each P2SH output, but no bare multisig.
+			if script, err := hex.DecodeString(txout.ScriptPubKey); err == nil && dexbtc.ExtractScriptHash(script) != nil {
+				unspendable += btcutil.Amount(toSatoshi(txout.Amount))
+			}
+			continue
+		}
 		if txout.Confirmations > 0 || w.ownsInputs(txout.TxID) && !w.unspentHangs(txout, seen) {
 			trusted += btcutil.Amount(toSatoshi(txout.Amount))
 			continue
@@ -625,6 +632,7 @@ func (w *spvWallet) Balances() (*GetBalancesResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	bals.Spendable -= unspendable
 	w.log.Tracef("Bals: spendable = %v (%v trusted, %v untrusted, %v assumed locked), immature = %v",
 		bals.Spendable, trusted, untrusted, bals.Spendable-trusted-untrusted, bals.ImmatureReward)
 	// Locked outputs would be in wallet.Balances.Spendable. Assume they would
