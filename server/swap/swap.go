@@ -38,7 +38,14 @@ var (
 	// bursts when blocks are generated closely together (e.g. in Ethereum
 	// occasionally several blocks are generated in a single second).
 	minBlockPeriod = time.Second * 10
+	// swapLookupTimeout limits the lookup of a reported swap in the other matches
+	// of the user it pays. Other reports that pay the user wait behind the lookup.
+	swapLookupTimeout = time.Second * 10
 )
+
+// maxSwapLookups is how many lookups of reported swaps run at once. Each takes a
+// database connection, of which there are few, and scans whole tables.
+const maxSwapLookups = 4
 
 func unixMsNow() time.Time {
 	return time.Now().Truncate(time.Millisecond).UTC()
@@ -236,6 +243,14 @@ type Swapper struct {
 	userMatches map[account.AccountID]map[order.MatchID]*matchTracker
 	acctMatches map[uint32]map[string]map[order.MatchID]*matchTracker
 
+	// contractMtxs has a mutex for each user that reported swaps pay. It is held
+	// from the lookup of the swap in the other matches of that user to the end of
+	// its store, so that each report sees the ones before.
+	// shortcut: never removed, one small entry for each user that was ever paid.
+	contractMtxs sync.Map // account.AccountID => *sync.Mutex
+	// lookupSlots holds an element for each running lookup.
+	lookupSlots chan struct{}
+
 	// The broadcast timeout.
 	bTimeout time.Duration
 	// txWaitExpiration is the longest the Swapper will wait for a coin waiter.
@@ -312,6 +327,7 @@ func NewSwapper(cfg *Config) (*Swapper, error) {
 		matches:          make(map[order.MatchID]*matchTracker),
 		userMatches:      make(map[account.AccountID]map[order.MatchID]*matchTracker),
 		acctMatches:      acctMatches,
+		lookupSlots:      make(chan struct{}, maxSwapLookups),
 		bTimeout:         cfg.BroadcastTimeout,
 		txWaitExpiration: cfg.TxWaitExpiration,
 		lockTimeTaker:    cfg.LockTimeTaker,
@@ -1615,6 +1631,34 @@ func (s *Swapper) processInit(msg *msgjson.Message, params *msgjson.Init, stepIn
 	swapTime := unixMsNow()
 	matchID := stepInfo.match.Match.ID()
 
+	// A swap output pays its recipient once, so it can be the swap of one match
+	// only. The lookup failing says nothing about the swap, so try again. Not for
+	// account-based assets: their coin ID is a transaction, which can hold the
+	// swaps of several matches.
+	mtx, _ := s.contractMtxs.LoadOrStore(counterParty.user, new(sync.Mutex))
+	contractMtx := mtx.(*sync.Mutex)
+	contractMtx.Lock()
+	if _, isAccountBased := chain.(asset.AccountBalancer); !isAccountBased {
+		s.lookupSlots <- struct{}{}
+		ctx, cancel := context.WithTimeout(context.Background(), swapLookupTimeout)
+		used, err := s.storage.OtherMatchHasSwap(ctx, counterParty.user, params.CoinID, matchID)
+		cancel()
+		<-s.lookupSlots
+		if err != nil {
+			contractMtx.Unlock()
+			log.Errorf("looking up swap coin in other matches (match id=%v, maker=%v) failed: %v",
+				matchID, actor.isMaker, err)
+			return wait.TryAgain
+		}
+		if used {
+			contractMtx.Unlock()
+			actor.status.endSwapSearch() // allow client retry even before notifying him
+			s.respondError(msg.ID, actor.user, msgjson.ContractError,
+				"contract error. the coin is already the swap of another match")
+			return wait.DontTryAgain
+		}
+	}
+
 	// Store the swap contract and the coinID (e.g. txid:vout) containing the
 	// contract script hash. Maker is party A, the initiator. Taker is party B,
 	// the participant.
@@ -1629,6 +1673,7 @@ func (s *Swapper) processInit(msg *msgjson.Message, params *msgjson.Init, stepIn
 	mktMatch := db.MatchID(stepInfo.match.Match)
 	swapTimeMs := swapTime.UnixMilli()
 	err = storFn(mktMatch, params.Contract, params.CoinID, swapTimeMs)
+	contractMtx.Unlock()
 	if err != nil {
 		log.Errorf("saving swap contract (match id=%v, maker=%v) failed: %v",
 			matchID, actor.isMaker, err)

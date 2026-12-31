@@ -194,6 +194,9 @@ func (ta *TArchivist) SaveMatchAckSigA(mid db.MarketMatchID, sig []byte) error {
 func (ta *TArchivist) SaveMatchAckSigB(mid db.MarketMatchID, sig []byte) error { return nil }
 
 // Contract data.
+func (ta *TArchivist) OtherMatchHasSwap(context.Context, account.AccountID, []byte, order.MatchID) (bool, error) {
+	return false, nil
+}
 func (ta *TArchivist) SaveContractA(mid db.MarketMatchID, contract []byte, coinID []byte, timestamp int64) error {
 	return nil
 }

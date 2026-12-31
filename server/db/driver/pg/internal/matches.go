@@ -211,6 +211,17 @@ const (
 	SetMakerMatchAckSig = `UPDATE %s SET sigMatchAckMaker = $2 WHERE matchid = $1;`
 	SetTakerMatchAckSig = `UPDATE %s SET sigMatchAckTaker = $2 WHERE matchid = $1;`
 
+	// OtherMatchHasSwap looks for a match in which the coin is the swap that pays
+	// the user.
+	// shortcut: scans the table. Reports that pay one user are looked up one after
+	// another, and the last must be done within the broadcast timeout (12 min by
+	// default), or its sender is penalized. Index the coin ID columns when a
+	// lookup, the scans of all markets, takes about a second.
+	OtherMatchHasSwap = `SELECT EXISTS (
+		SELECT 1 FROM %s
+		WHERE ((takerAccount = $1 AND aContractCoinID = $2) OR (makerAccount = $1 AND bContractCoinID = $2))
+			AND matchid != $3);`
+
 	SetInitiatorSwapData = `UPDATE %s SET status = $2,
 		aContractCoinID = $3, aContract = $4, aContractTime = $5
 	WHERE matchid = $1;`

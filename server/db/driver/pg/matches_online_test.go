@@ -4,6 +4,7 @@ package pg
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -381,6 +382,118 @@ func TestSetSwapData(t *testing.T) {
 	// Check active flag via MatchByID.
 	if err = checkMatch(order.MatchComplete, false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestOtherMatchHasSwap(t *testing.T) {
+	if err := cleanTables(archie.db); err != nil {
+		t.Fatalf("cleanTables: %v", err)
+	}
+
+	user, other := randomAccountID(), randomAccountID()
+	// storeMatch stores a match with a swap of each party.
+	storeMatch := func(maker, taker account.AccountID, base, quote uint32, active bool) (mid order.MatchID, coinA, coinB []byte) {
+		t.Helper()
+		makerOrder := newLimitOrderWithAssets(false, 4500000, 1, order.StandingTiF, 0, base, quote)
+		takerOrder := newLimitOrderWithAssets(true, 4490000, 1, order.ImmediateTiF, 10, base, quote)
+		makerOrder.AccountID, takerOrder.AccountID = maker, taker
+		match := newMatch(makerOrder, takerOrder, takerOrder.Quantity, order.EpochID{Idx: 132412341, Dur: 1000})
+		if err := archie.InsertMatch(match); err != nil {
+			t.Fatalf("InsertMatch: %v", err)
+		}
+		mktMatchID := db.MatchID(match)
+		coinA, coinB = randomBytes(36), randomBytes(36)
+		if err := archie.SaveContractA(mktMatchID, randomBytes(50), coinA, 0); err != nil {
+			t.Fatalf("SaveContractA: %v", err)
+		}
+		if err := archie.SaveContractB(mktMatchID, randomBytes(50), coinB, 0); err != nil {
+			t.Fatalf("SaveContractB: %v", err)
+		}
+		if !active {
+			if err := archie.SetMatchInactive(mktMatchID, false); err != nil {
+				t.Fatalf("SetMatchInactive: %v", err)
+			}
+		}
+		return match.ID(), coinA, coinB
+	}
+
+	// Party A's swap pays the taker, party B's the maker.
+	asTaker, takerPaidBy, takerPays := storeMatch(other, user, AssetDCR, AssetBTC, true)
+	asMaker, makerPays, makerPaidBy := storeMatch(user, other, AssetDCR, AssetBTC, true)
+	_, endedA, _ := storeMatch(other, user, AssetDCR, AssetBTC, false)
+	_, _, market2B := storeMatch(user, other, AssetBTC, AssetLTC, true)
+
+	for _, tt := range []struct {
+		name   string
+		user   account.AccountID
+		coinID []byte
+		mid    order.MatchID
+		want   bool
+	}{
+		{"user is the taker", user, takerPaidBy, order.MatchID{}, true},
+		{"user is the maker", user, makerPaidBy, order.MatchID{}, true},
+		{"ended match", user, endedA, order.MatchID{}, true},
+		{"another market", user, market2B, order.MatchID{}, true},
+		{"own match as the taker", user, takerPaidBy, asTaker, false},
+		{"own match as the maker", user, makerPaidBy, asMaker, false},
+		{"another user", randomAccountID(), takerPaidBy, order.MatchID{}, false},
+		{"user pays as the taker", user, takerPays, order.MatchID{}, false},
+		{"user pays as the maker", user, makerPays, order.MatchID{}, false},
+		{"unknown coin", user, randomBytes(36), order.MatchID{}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := archie.OtherMatchHasSwap(context.Background(), tt.user, tt.coinID, tt.mid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Fatalf("got %v, wanted %v", got, tt.want)
+			}
+		})
+	}
+
+	// Archivers of their own, as a fatal error stays.
+	newArchiver := func(dbName string) *Archiver {
+		return &Archiver{db: archie.db, dbName: dbName, markets: archie.markets, fatal: make(chan struct{})}
+	}
+
+	// The caller's time limit ends a lookup that waits for a table, and is not a
+	// fatal error.
+	tx, err := archie.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("LOCK TABLE " + fullMatchesTableName(archie.dbName, marketSchema(mktInfo.Name))); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	a := newArchiver(archie.dbName)
+	ended := make(chan error, 1)
+	go func() {
+		_, err := a.OtherMatchHasSwap(ctx, user, randomBytes(36), order.MatchID{})
+		ended <- err
+	}()
+	select {
+	case err = <-ended:
+		if err == nil {
+			t.Fatal("no error at the time limit")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lookup goes on after its time limit")
+	}
+	if a.LastErr() != nil {
+		t.Fatalf("time limit is a fatal error: %v", a.LastErr())
+	}
+
+	// An SQL error is fatal.
+	a = newArchiver("nodb")
+	if _, err = a.OtherMatchHasSwap(context.Background(), user, takerPaidBy, order.MatchID{}); err == nil {
+		t.Fatal("no error for a wrong database")
+	}
+	if a.LastErr() == nil {
+		t.Fatal("SQL error is not fatal")
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -139,6 +140,60 @@ func TestTaperingQueue(t *testing.T) {
 			prevWantTryTime = wantTryTime
 			prevGotTryTimed = gotTryTimed
 		}
+	}
+}
+
+// TestTaperingQueueStop ensures that Run returns when more waiters than the queue
+// holds want another try after the context is done.
+func TestTaperingQueueStop(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	q := NewTaperingTickerQueue(time.Minute, time.Minute)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		q.Run(ctx)
+	}()
+
+	const numWaiters = 40
+	var trying sync.WaitGroup
+	trying.Add(numWaiters)
+	tryAgain := make(chan struct{})
+	var expired [numWaiters]atomic.Int32
+	for i := range numWaiters {
+		q.Wait(&Waiter{
+			Expiration: time.Now().Add(time.Hour),
+			TryFunc: func() TryDirective {
+				trying.Done()
+				<-tryAgain
+				return TryAgain
+			},
+			ExpireFunc: func() { expired[i].Add(1) },
+		})
+	}
+	trying.Wait()
+	cancel()
+	time.Sleep(50 * time.Millisecond) // for the loop of Run to end
+	close(tryAgain)
+
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return")
+	}
+
+	// Those not expired are left in the queue.
+	numExpired := 0
+	for i := range expired {
+		n := int(expired[i].Load())
+		if n > 1 {
+			t.Errorf("waiter %d expired %d times", i, n)
+		}
+		numExpired += n
+	}
+	if left := len(q.queueWaiter); numExpired+left != numWaiters {
+		t.Errorf("%d waiters expired and %d left in the queue, wanted %d in all", numExpired, left, numWaiters)
 	}
 }
 

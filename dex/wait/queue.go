@@ -205,7 +205,11 @@ func (q *TaperingTickerQueue) Run(ctx context.Context) {
 		w.nextTick = nextTick(w.tick, q.slowestInterval, q.fastestInterval,
 			time.Now(), w.Expiration)
 
-		q.queueWaiter <- w // send it back to the queue
+		select {
+		case q.queueWaiter <- w: // send it back to the queue
+		case <-ctx.Done(): // the loop may have ended, so nothing reads the queue
+			w.ExpireFunc()
+		}
 	}
 
 	waiters := make([]*taperingWaiter, 0, 100) // only used in the loop
