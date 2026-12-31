@@ -1372,6 +1372,10 @@ type AuditInfo struct {
 	// the Contract field, which is often the redeem script or an asset-specific
 	// encoding of the unique swap data.
 	SecretHash dex.Bytes
+	// MaybeImmature is true if the network may refuse to have the contract spent
+	// for many blocks after it is mined, as with the outputs of a coinbase, or if
+	// the wallet cannot tell, since it was given no transaction data.
+	MaybeImmature bool
 }
 
 // INPUT TYPES

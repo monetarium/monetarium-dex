@@ -4591,6 +4591,11 @@ func (t *trackedTrade) auditContract(match *matchTracker, coinID, contract, txDa
 	// 1. Recipient Address
 	// 2. Contract value
 	// 3. Secret hash: maker compares, taker records
+	// 4. Spendable as soon as it has its confirmations
+	if auditInfo.MaybeImmature {
+		return fmt.Errorf("%w: contract coin %v (%s) may not be spendable once it is confirmed",
+			errAuditRefused, contractID, contractSymb)
+	}
 	if auditInfo.Recipient != t.Trade().Address {
 		return fmt.Errorf("%w: swap recipient %s in contract coin %v (%s) is not the order address %s",
 			errAuditRefused, auditInfo.Recipient, contractID, contractSymb, t.Trade().Address)
