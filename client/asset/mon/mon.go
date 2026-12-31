@@ -699,6 +699,8 @@ type ExchangeWallet struct {
 	pendingTxsMtx sync.RWMutex
 	pendingTxs    map[chainhash.Hash]*btc.ExtendedWalletTx
 
+	relayedRefunds sync.Map // the refund given to the peers by contract outPoint, a *wire.MsgTx
+
 	receiveTxLastQuery atomic.Uint64
 
 	txHistoryDB      atomic.Value // *btc.BadgerTxDB
@@ -3253,7 +3255,7 @@ func (dcr *ExchangeWallet) Swap(swaps *asset.Swaps) ([]asset.Receipt, asset.Coin
 	txHash := msgTx.CachedTxHash()
 	for i, contract := range swaps.Contracts {
 		output := newOutput(txHash, uint32(i), contract.Value, wire.TxTreeRegular)
-		signedRefundTx, _, _, err := dcr.refundTx(output.ID(), contracts[i], contract.Value, refundAddrs[i], swaps.FeeRate)
+		signedRefundTx, _, _, _, err := dcr.refundTx(output.ID(), contracts[i], contract.Value, refundAddrs[i], swaps.FeeRate)
 		if err != nil {
 			return nil, nil, 0, fmt.Errorf("error creating refund tx: %w", err)
 		}
@@ -4196,14 +4198,16 @@ func (dcr *ExchangeWallet) fatalFindRedemptionsError(err error, contractOutpoint
 // sessions.
 func (dcr *ExchangeWallet) Refund(coinID, contract dex.Bytes, _ uint64) (dex.Bytes, error) {
 	feeRate := dcr.targetFeeRateWithFallback(2, 0)
-	msgTx, refundVal, fee, err := dcr.refundTx(coinID, contract, 0, nil, feeRate)
+	msgTx, refundVal, fee, sent, err := dcr.refundTx(coinID, contract, 0, nil, feeRate)
 	if err != nil {
 		return nil, fmt.Errorf("error creating refund tx: %w", err)
 	}
 
-	refundHash, err := dcr.broadcastTx(msgTx)
-	if err != nil {
-		return nil, err
+	refundHash := msgTx.CachedTxHash()
+	if !sent { // the wallet would forget one that is out if a second send found no peers
+		if refundHash, err = dcr.sendRefund(msgTx); err != nil {
+			return nil, err
+		}
 	}
 	dcr.addTxToHistory(&asset.WalletTransaction{
 		Type:   asset.Refund,
@@ -4215,22 +4219,95 @@ func (dcr *ExchangeWallet) Refund(coinID, contract dex.Bytes, _ uint64) (dex.Byt
 	return toCoinID(refundHash, 0), nil
 }
 
+// refundPeers is a built-in wallet, which can read its unmined spends of a contract, and
+// give the peers a refund that it does not take itself.
+type refundPeers interface {
+	unminedSpends(context.Context, outPoint) ([]*wire.MsgTx, error)
+	relay(context.Context, *wire.MsgTx) error
+}
+
+// sendRefund sends a refund. If the wallet does not take it beside another spend of the
+// contract, the peers are given it. The error stays, and the next attempt sends the same
+// refund, unless we restart, or finds it mined.
+func (dcr *ExchangeWallet) sendRefund(tx *wire.MsgTx) (*chainhash.Hash, error) {
+	txHash, err := dcr.broadcastTx(tx)
+	if w, is := dcr.wallet.(refundPeers); is && errors.Is(err, walleterrors.DoubleSpend) {
+		contract := tx.TxIn[0].PreviousOutPoint
+		dcr.relayedRefunds.Store(newOutPoint(&contract.Hash, contract.Index), tx)
+		relayErr := w.relay(dcr.ctx, tx)
+		dcr.log.Warnf("The wallet refuses refund %s. Given to the peers, error: %v", tx.CachedTxHash(), relayErr)
+	}
+	return txHash, err
+}
+
+// inputOf is the index of the transaction's input that spends the output, or -1.
+func inputOf(tx *wire.MsgTx, out outPoint) int {
+	return slices.IndexFunc(tx.TxIn, func(in *wire.TxIn) bool {
+		return in.PreviousOutPoint.Hash == out.txHash && in.PreviousOutPoint.Index == out.vout
+	})
+}
+
+// pendingRefund is the refund of the contract that the wallet has sent and that is
+// not mined, or nil. It is not on record if we stopped after its send, and the wallet
+// refuses a second one. Any other pending spend of the contract is dropped.
+func (dcr *ExchangeWallet) pendingRefund(contractOut outPoint, contract []byte) (*wire.MsgTx, error) {
+	w, is := dcr.wallet.(refundPeers)
+	if !is {
+		return nil, nil // over RPC, the wallet does not list them
+	}
+	spends, err := w.unminedSpends(dcr.ctx, contractOut)
+	if err != nil { // the wallet may take ours all the same
+		dcr.log.Errorf("Error reading the pending transactions: %v", err)
+		return nil, nil
+	}
+	for _, tx := range spends {
+		// Only a valid refund is ours, as our key signs it.
+		in := inputOf(tx, contractOut)
+		err := dcr.checkSpend(tx, in, contract)
+		if err == nil && dexmon.IsRefundScript(0, tx.TxIn[in].SignatureScript, contract) {
+			return tx, nil
+		}
+		// If the nodes have it, they refuse our refund, and it can still be mined.
+		txHash := tx.CachedTxHash()
+		dcr.log.Warnf("Dropping pending transaction %s, which spends contract %s and is not our refund (%v)", txHash, contractOut, err)
+		if err := dcr.wallet.AbandonTransaction(dcr.ctx, txHash); err != nil {
+			return nil, fmt.Errorf("error dropping %s, which spends the contract: %w", txHash, err) // it may be mined by now
+		}
+	}
+	return nil, nil
+}
+
+// checkSpend runs the script of an input that spends the contract.
+func (dcr *ExchangeWallet) checkSpend(tx *wire.MsgTx, in int, contract []byte) error {
+	scriptAddr, err := stdaddr.NewAddressScriptHashV0(contract, dcr.chainParams)
+	if err != nil {
+		return err
+	}
+	version, pkScript := scriptAddr.PaymentScript()
+	vm, err := txscript.NewEngine(pkScript, tx, in, txscript.ScriptVerifyCheckLockTimeVerify|txscript.ScriptVerifySHA256, version, nil)
+	if err != nil {
+		return err
+	}
+	return vm.Execute()
+}
+
 // refundTx crates and signs a contract's refund transaction. If refundAddr is
 // not supplied, one will be requested from the wallet. If val is not supplied
-// it will be retrieved with gettxout.
-func (dcr *ExchangeWallet) refundTx(coinID, contract dex.Bytes, val uint64, refundAddr stdaddr.Address, feeRate uint64) (tx *wire.MsgTx, refundVal, txFee uint64, err error) {
+// it will be retrieved with gettxout. If the contract's refund is out already, that
+// one is returned.
+func (dcr *ExchangeWallet) refundTx(coinID, contract dex.Bytes, val uint64, refundAddr stdaddr.Address, feeRate uint64) (tx *wire.MsgTx, refundVal, txFee uint64, sent bool, err error) {
 	txHash, vout, err := decodeCoinID(coinID)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, false, err
 	}
 	// Grab the output, make sure it's unspent and get the value if not supplied.
 	if val == 0 {
-		utxo, _, spent, err := dcr.lookupTxOutput(dcr.ctx, txHash, vout)
+		utxo, confs, spent, err := dcr.lookupTxOutput(dcr.ctx, txHash, vout)
 		if err != nil {
-			return nil, 0, 0, fmt.Errorf("error finding unspent contract: %w", err)
+			return nil, 0, 0, false, fmt.Errorf("error finding unspent contract: %w", err)
 		}
 		if utxo == nil {
-			return nil, 0, 0, asset.CoinNotFoundError
+			return nil, 0, 0, false, asset.CoinNotFoundError
 		}
 		val = uint64(utxo.Value)
 
@@ -4244,36 +4321,52 @@ func (dcr *ExchangeWallet) refundTx(coinID, contract dex.Bytes, val uint64, refu
 			// First find the block containing the output itself.
 			scriptAddr, err := stdaddr.NewAddressScriptHashV0(contract, dcr.chainParams)
 			if err != nil {
-				return nil, 0, 0, fmt.Errorf("error encoding contract address: %w", err)
+				return nil, 0, 0, false, fmt.Errorf("error encoding contract address: %w", err)
 			}
 			_, pkScript := scriptAddr.PaymentScript()
 			ctx, cancel := dcr.spentCheckContext()
 			defer cancel()
 			outFound, _, err := dcr.externalTxOutput(ctx, newOutPoint(txHash, vout),
 				pkScript, time.Now().Add(-60*24*time.Hour)) // search up to 60 days ago
+			if confs == 0 && errors.Is(err, asset.CoinNotFoundError) {
+				// Not mined. Unless the wallet is behind, the refund can be sent on top.
+				if ss, syncErr := dcr.SyncStatus(); syncErr == nil && ss.Synced {
+					break
+				}
+			}
 			if err != nil {
-				return nil, 0, 0, err // possibly the contract is still in mempool
+				return nil, 0, 0, false, err
 			}
 			// Try to find a transaction that spends it.
 			spent, err := dcr.isOutputSpent(ctx, outFound) // => findTxOutSpender
 			if err != nil {
-				return nil, 0, 0, fmt.Errorf("error checking if contract %v:%d is spent: %w", txHash, vout, err)
+				return nil, 0, 0, false, fmt.Errorf("error checking if contract %v:%d is spent: %w", txHash, vout, err)
 			}
 			if spent {
 				spendTx := outFound.spenderTx
-				// Refunds are not batched, so input 0 is always the spender.
-				if dexmon.IsRefundScript(utxo.Version, spendTx.TxIn[0].SignatureScript, contract) {
-					return spendTx, 0, 0, nil
+				if in := inputOf(spendTx, newOutPoint(txHash, vout)); in >= 0 && dexmon.IsRefundScript(utxo.Version, spendTx.TxIn[in].SignatureScript, contract) {
+					return spendTx, val, val - uint64(spendTx.TxOut[0].Value), true, nil
 				} // otherwise it must be a redeem
-				return nil, 0, 0, fmt.Errorf("contract %s:%d is spent in %v (%w)",
+				return nil, 0, 0, false, fmt.Errorf("contract %s:%d is spent in %v (%w)",
 					txHash, vout, spendTx.TxHash(), asset.CoinNotFoundError)
 			}
+		}
+		refund, err := dcr.pendingRefund(newOutPoint(txHash, vout), contract)
+		if err != nil {
+			return nil, 0, 0, false, err
+		}
+		if refund != nil {
+			return refund, val, val - uint64(refund.TxOut[0].Value), true, nil
+		}
+		if relayed, is := dcr.relayedRefunds.Load(newOutPoint(txHash, vout)); is {
+			refund := relayed.(*wire.MsgTx)
+			return refund, val, val - uint64(refund.TxOut[0].Value), false, nil
 		}
 	}
 
 	sender, _, lockTime, _, err := dexmon.ExtractSwapDetails(contract, dcr.chainParams)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("error extracting swap addresses: %w", err)
+		return nil, 0, 0, false, fmt.Errorf("error extracting swap addresses: %w", err)
 	}
 
 	// Create the transaction that spends the contract.
@@ -4290,33 +4383,33 @@ func (dcr *ExchangeWallet) refundTx(coinID, contract dex.Bytes, val uint64, refu
 	size := msgTx.SerializeSize() + dexmon.RefundSigScriptSize + dexmon.P2PKHOutputSize
 	fee := min(feeRate*uint64(size), dexmon.MaxNoChangeFee(uint64(size)))
 	if fee > val {
-		return nil, 0, 0, fmt.Errorf("refund tx not worth the fees")
+		return nil, 0, 0, false, fmt.Errorf("refund tx not worth the fees")
 	}
 
 	if refundAddr == nil {
 		refundAddr, err = dcr.wallet.ExternalAddress(dcr.ctx, dcr.depositAccount())
 		if err != nil {
-			return nil, 0, 0, fmt.Errorf("error getting new address from the wallet: %w", err)
+			return nil, 0, 0, false, fmt.Errorf("error getting new address from the wallet: %w", err)
 		}
 	}
 	pkScriptVer, pkScript := refundAddr.PaymentScript()
 	txOut := newTxOut(int64(val-fee), pkScriptVer, pkScript)
 	// One last check for dust, at the rate the capped fee pays.
 	if dexmon.IsDust(txOut, fee/uint64(size)) {
-		return nil, 0, 0, fmt.Errorf("refund output is dust")
+		return nil, 0, 0, false, fmt.Errorf("refund output is dust")
 	}
 	msgTx.AddTxOut(txOut)
 	// Sign it.
 	refundSig, refundPubKey, err := dcr.createSig(msgTx, 0, contract, sender)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, false, err
 	}
 	redeemSigScript, err := dexmon.RefundP2SHContract(contract, refundSig, refundPubKey)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, false, err
 	}
 	txIn.SignatureScript = redeemSigScript
-	return msgTx, val, fee, nil
+	return msgTx, val, fee, false, nil
 }
 
 // DepositAddress returns an address for depositing funds into the exchange

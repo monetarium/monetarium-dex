@@ -392,6 +392,7 @@ const (
 	TopicMatchComplete        Topic = "MatchComplete"
 	TopicRefundFailure        Topic = "RefundFailure"
 	TopicMatchesRefunded      Topic = "MatchesRefunded"
+	TopicRefundSent           Topic = "RefundSent" // the text of a MatchesRefunded note while the swap is not mined
 	TopicMatchRevoked         Topic = "MatchRevoked"
 	TopicOrderRevoked         Topic = "OrderRevoked"
 	TopicOrderAutoRevoked     Topic = "OrderAutoRevoked"

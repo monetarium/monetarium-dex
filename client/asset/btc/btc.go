@@ -4411,6 +4411,18 @@ func (btc *baseWallet) Refund(coinID, contract dex.Bytes, _ uint64) (dex.Bytes, 
 	// a script here to ensure no attempt is made to find the output without
 	// a limited startTime.
 	utxo, _, err := btc.node.GetTxOut(txHash, vout, pkScript, time.Time{})
+	if w, is := btc.node.(*spvWallet); is && utxo == nil {
+		if err == nil { // spent
+			if refund := w.minedRefund(txHash, vout); refund != nil {
+				return ToCoinID(refund, 0), nil
+			}
+		} else if errors.Is(err, asset.CoinNotFoundError) {
+			// Not mined. Unless the wallet is behind, the refund can be sent on top.
+			if ss, syncErr := btc.SyncStatus(); syncErr == nil && ss.Synced {
+				utxo, err = w.unminedOutput(txHash, vout)
+			}
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("error finding unspent contract: %w", err)
 	}

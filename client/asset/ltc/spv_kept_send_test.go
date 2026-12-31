@@ -57,6 +57,7 @@ type tPeer struct {
 	asks   bool                           // for the transaction
 	refuse atomic.Pointer[wire.MsgReject] // sent once announced, or once taken if it asks
 	taken  chan *wire.MsgTx               // each transaction it was given
+	height int32                          // of its best block
 }
 
 // listen accepts the wallet's connections and returns the address.
@@ -103,7 +104,7 @@ func (p *tPeer) serve(conn net.Conn, params *chaincfg.Params) {
 		switch msg := msg.(type) {
 		case *wire.MsgVersion:
 			na := wire.NewNetAddressIPPort(net.IPv4(127, 0, 0, 1), 0, neutrino.RequiredServices)
-			v := wire.NewMsgVersion(na, na, msg.Nonce+1, 0)
+			v := wire.NewMsgVersion(na, na, msg.Nonce+1, p.height)
 			v.Services, v.ProtocolVersion = neutrino.RequiredServices, int32(wire.AddrV2Version)
 			send(v)
 			send(wire.NewMsgVerAck())
