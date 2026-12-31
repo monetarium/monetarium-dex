@@ -301,7 +301,7 @@ func TestSwapLabel(t *testing.T) {
 	lateSwap := pending(SwapLabel(time.Now().Add(-time.Minute)))
 	change := NewOutput(tTxHash, 0, toSatoshi(5))
 	node.changeAddrErr = errors.New("an address is used")
-	node.lockedCoins = []*RPCOutpoint{{TxID: tTxHash.String()}} // as while the order has more swaps
+	node.listLockUnspent = []*RPCOutpoint{{TxID: tTxHash.String()}} // as while the order has more swaps
 	for _, tt := range []struct {
 		parent *wtxmgr.TxDetails
 		unread *chainhash.Hash
@@ -315,11 +315,13 @@ func TestSwapLabel(t *testing.T) {
 		if _, _, _, err := w.Swap(swaps); !errors.Is(err, tt.err) || labeler.hash != nil || handed != nil || node.sentRawTx != nil {
 			t.Fatalf("paid with a late swap's change: label %t, handed over %t, sent %t, error %v", labeler.hash != nil, handed != nil, node.sentRawTx != nil, err)
 		}
-		if err := w.changeCanBeAccelerated(change, true); !errors.Is(err, tt.err) {
-			t.Fatalf("a late swap can be accelerated: error %v", err)
+		for _, more := range []bool{true, false} {
+			if err := w.changeCanBeAccelerated(change, more); !errors.Is(err, tt.err) {
+				t.Fatalf("a late swap can be accelerated, more swaps %t: error %v", more, err)
+			}
 		}
 	}
-	node.changeAddrErr, node.lockedCoins = nil, nil
+	node.changeAddrErr, node.listLockUnspent = nil, nil
 	labeler.parent, labeler.unread = lateSwap, nil
 	lateSwap.Block.Height = 5 // mined in between
 	if _, _, _, err := w.Swap(swaps); err != nil {

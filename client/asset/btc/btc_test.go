@@ -3701,7 +3701,7 @@ func testRefund(t *testing.T, segwit bool, walletType string) {
 	// send error
 	node.sendErr = tErr
 	ensureErr("send error")
-	if !strings.Contains(err.Error(), "raw tx") {
+	if !errors.Is(err, tErr) || !strings.Contains(err.Error(), "raw tx") {
 		t.Fatalf("no transaction in the error: %v", err)
 	}
 	node.sendErr = nil

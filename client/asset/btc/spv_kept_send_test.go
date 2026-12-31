@@ -8,6 +8,7 @@ import (
 	"net"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -135,8 +136,8 @@ func newKeptRig(t *testing.T, resend time.Duration) *tKeptRig {
 	params.Net = wire.MainNet // as in TestEarlyAddressPaid
 	tFastKeys(t)
 	oldInterval, oldWindow := resendInterval, recoveryWindow
-	if oldWindow != 250 {
-		t.Errorf("the wallet looks %d addresses ahead", oldWindow)
+	if oldInterval != time.Minute || oldWindow != 250 {
+		t.Errorf("the wallet sends each %s and looks %d addresses ahead", oldInterval, oldWindow)
 	}
 	resendInterval, recoveryWindow = resend, 5
 	t.Cleanup(func() { resendInterval, recoveryWindow = oldInterval, oldWindow })
@@ -364,28 +365,32 @@ func TestSentTxStaysPending(t *testing.T) {
 // a peer that the wallet connects to later.
 func TestPendingTxSentAgain(t *testing.T) {
 	r := newKeptRig(t, time.Second)
-	r.connect(refusing(tInvalid, true))
-	want := make(map[chainhash.Hash]*wire.MsgTx)
-	for i := range uint32(2) {
-		tx := r.spend(i, 5e7)
+	first, later := refusing(tInvalid, true), &tPeer{asks: true}
+	r.connect(first)
+	txs := []*wire.MsgTx{r.spend(0, 5e7), r.spend(1, 5e7)}
+	for _, tx := range txs {
 		if err := r.send(tx); err != nil {
 			t.Fatal(err)
 		}
-		want[tx.TxHash()] = tx
 	}
-	later := &tPeer{asks: true}
-	r.connect(later)
-	for timeout := time.After(30 * time.Second); len(want) > 0; {
-		select {
-		case got := <-later.taken:
-			if tx := want[got.TxHash()]; tx != nil {
-				r.checkPending(tx, 2)
-				delete(want, got.TxHash())
+	wait := func(peer *tPeer, times int) {
+		t.Helper()
+		taken := make(map[chainhash.Hash]int)
+		for timeout := time.After(40 * time.Second); taken[txs[0].TxHash()] < times || taken[txs[1].TxHash()] < times; {
+			select {
+			case got := <-peer.taken:
+				taken[got.TxHash()]++
+			case <-timeout:
+				t.Fatalf("not sent %d times each: %v", times, taken)
 			}
-		case <-timeout:
-			t.Fatalf("%d not sent again", len(want))
+		}
+		for _, tx := range txs {
+			r.checkPending(tx, 2)
 		}
 	}
+	wait(first, 2) // though it has refused each
+	r.connect(later)
+	wait(later, 1)
 }
 
 // TestPendingTxAtStart checks that a transaction which is still pending at the
@@ -730,6 +735,10 @@ func TestDeletable(t *testing.T) {
 			tx.Credits[0].Spent, tx.Label = true, SwapLabel(time.Now().Add(-time.Minute))
 		}, false},
 		{"its output is spent", func(tx *wtxmgr.TxDetails) { tx.Credits[1].Spent = true }, false},
+		{"a user's label", func(tx *wtxmgr.TxDetails) { tx.Debits, tx.Label = make([]wtxmgr.DebitRecord, 1), "1700000000" }, false},
+		{"a label with no time", func(tx *wtxmgr.TxDetails) {
+			tx.Debits, tx.Label = make([]wtxmgr.DebitRecord, 1), strings.TrimRight(SwapLabel(time.Now()), "0123456789")
+		}, false},
 	} {
 		tx := &wtxmgr.TxDetails{Credits: make([]wtxmgr.CreditRecord, 2)}
 		tx.Block.Height = -1
