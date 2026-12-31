@@ -178,11 +178,15 @@ func writeHeaders(t *testing.T, dir string, net *ltcchaincfg.Params, blockHdrs [
 		t.Fatal(err)
 	}
 	defer btc.CloseHeaderFiles(headers, filterHeaders)
+	_, tip, err := headers.ChainTip()
+	if err != nil {
+		t.Fatal(err)
+	}
 	hdrs := make([]headerfs.BlockHeader, len(blockHdrs))
 	filterHdrs := make([]headerfs.FilterHeader, len(blockHdrs))
 	for i, h := range blockHdrs {
-		hdrs[i] = headerfs.BlockHeader{BlockHeader: h, Height: uint32(i + 1)}
-		filterHdrs[i] = headerfs.FilterHeader{HeaderHash: h.BlockHash(), Height: uint32(i + 1)}
+		hdrs[i] = headerfs.BlockHeader{BlockHeader: h, Height: tip + uint32(i+1)}
+		filterHdrs[i] = headerfs.FilterHeader{HeaderHash: h.BlockHash(), Height: tip + uint32(i+1)}
 	}
 	if err := headers.WriteHeaders(hdrs...); err != nil {
 		t.Fatal(err)

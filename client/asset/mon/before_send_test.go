@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,8 +105,8 @@ func TestBeforeSend(t *testing.T) {
 	check("refused", true)
 
 	refuse, node.sendRawErr = nil, tErr
-	if _, _, _, err := wallet.Swap(swaps); err == nil {
-		t.Fatal("no error for a failed send")
+	if _, _, _, err := wallet.Swap(swaps); err == nil || !strings.Contains(err.Error(), "raw tx") {
+		t.Fatalf("a failed send: %v", err)
 	}
 	check("failed swap", true)
 

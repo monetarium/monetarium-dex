@@ -5405,7 +5405,7 @@ func (dcr *ExchangeWallet) sendWithReturn(baseTx *wire.MsgTx, feeRate uint64, su
 		return nil, err
 	}
 
-	_, err = dcr.broadcastTx(signedTx)
+	_, err = dcr.sendTx(signedTx)
 	return signedTx, err
 }
 
@@ -6120,15 +6120,27 @@ func (dcr *ExchangeWallet) TicketPage(scanStart int32, n, skipN int) ([]*asset.T
 	return pager.TicketPage(dcr.ctx, scanStart, n, skipN)
 }
 
+// broadcastTx sends the transaction. Its error has the raw transaction, which may
+// be the only copy of a swap, a redemption or a refund.
 func (dcr *ExchangeWallet) broadcastTx(signedTx *wire.MsgTx) (*chainhash.Hash, error) {
+	txHash, err := dcr.sendTx(signedTx)
+	if err != nil {
+		return nil, fmt.Errorf("%w, raw tx: %x", err, dcr.wireBytes(signedTx))
+	}
+	return txHash, nil
+}
+
+// sendTx sends the transaction. Its error may be shown to the user and logged, so
+// it does not have the raw transaction.
+func (dcr *ExchangeWallet) sendTx(signedTx *wire.MsgTx) (*chainhash.Hash, error) {
 	txHash, err := dcr.wallet.SendRawTransaction(dcr.ctx, signedTx, false)
 	if err != nil {
-		return nil, fmt.Errorf("sendrawtx error: %w, raw tx: %x", err, dcr.wireBytes(signedTx))
+		return nil, fmt.Errorf("sendrawtx error: %w", err)
 	}
 	checkHash := signedTx.TxHash()
 	if *txHash != checkHash {
 		return nil, fmt.Errorf("transaction sent, but received unexpected transaction ID back from RPC server. "+
-			"expected %s, got %s, raw tx: %x", *txHash, checkHash, dcr.wireBytes(signedTx))
+			"expected %s, got %s", *txHash, checkHash)
 	}
 	return txHash, nil
 }

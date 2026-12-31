@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -33,6 +34,7 @@ import (
 	"github.com/dcrlabs/ltcwallet/chain"
 	neutrino "github.com/dcrlabs/ltcwallet/spv"
 	ltcheaderfs "github.com/dcrlabs/ltcwallet/spv/headerfs"
+	"github.com/dcrlabs/ltcwallet/spv/pushtx"
 	ltcwaddrmgr "github.com/dcrlabs/ltcwallet/waddrmgr"
 	"github.com/dcrlabs/ltcwallet/wallet"
 	"github.com/dcrlabs/ltcwallet/wallet/txauthor"
@@ -128,13 +130,19 @@ type stoppableClient struct {
 	mtx       sync.Mutex
 	early     []ltcutil.Address // requested since the last rescan
 	rescanned bool              // a rescan has started
+	wallet    *wallet.Wallet
+	log       dex.Logger
 }
 
 // Rescan is the client's Rescan, also for the addresses requested since the last
-// one, one at a time with NotifyReceived.
+// one and the coins of pending transactions, one at a time with NotifyReceived.
 func (c *stoppableClient) Rescan(start *ltcchainhash.Hash, addrs []ltcutil.Address, ops map[ltcwire.OutPoint]ltcutil.Address) error {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
+	ops, err := c.withPendingCoins(ops)
+	if err != nil {
+		return err
+	}
 	if err := c.NeutrinoClient.Rescan(start, slices.Concat(addrs, c.early), ops); err != nil {
 		return err
 	}
@@ -159,6 +167,156 @@ func (c *stoppableClient) NotifyReceived(addrs []ltcutil.Address) error {
 
 // NotifyBlocks does nothing. The comment on btc's says why.
 func (c *stoppableClient) NotifyBlocks() error { return nil }
+
+// FilterBlocks is the LTC version of btc's.
+func (c *stoppableClient) FilterBlocks(req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
+	ops, err := c.withPendingCoins(req.WatchedOutPoints)
+	if err != nil {
+		return nil, err
+	}
+	withPending := *req
+	withPending.WatchedOutPoints = ops
+	return c.NeutrinoClient.FilterBlocks(&withPending)
+}
+
+// withPendingCoins is the LTC version of btc's.
+func (c *stoppableClient) withPendingCoins(ops map[ltcwire.OutPoint]ltcutil.Address) (map[ltcwire.OutPoint]ltcutil.Address, error) {
+	all := make(map[ltcwire.OutPoint]ltcutil.Address, len(ops))
+	maps.Copy(all, ops)
+	pending, err := c.pending()
+	if err != nil {
+		return nil, fmt.Errorf("error reading the pending transactions: %w", err)
+	}
+	for _, tx := range pending {
+		for _, debit := range tx.Debits {
+			op := tx.MsgTx.TxIn[debit.Index].PreviousOutPoint
+			parent, err := wallet.UnstableAPI(c.wallet).TxDetails(&op.Hash)
+			if err != nil || parent == nil {
+				return nil, fmt.Errorf("error reading %s, which %s spends: %v", op, tx.Hash, err)
+			}
+			_, addrs, _, err := ltctxscript.ExtractPkScriptAddrs(parent.MsgTx.TxOut[op.Index].PkScript, c.wallet.ChainParams())
+			if err != nil || len(addrs) != 1 {
+				return nil, fmt.Errorf("%d addresses of %s, which %s spends, error %v", len(addrs), op, tx.Hash, err)
+			}
+			all[op] = addrs[0]
+		}
+		for _, in := range tx.MsgTx.TxIn {
+			if !btc.SpendsDEXScript(in.Witness) {
+				continue
+			}
+			addr, err := ltcutil.NewAddressWitnessScriptHash(ltcchainhash.HashB(in.Witness[len(in.Witness)-1]), c.wallet.ChainParams())
+			if err != nil {
+				return nil, fmt.Errorf("no address of the contract that %s spends: %w", tx.Hash, err)
+			}
+			all[in.PreviousOutPoint] = addr
+		}
+	}
+	return all, nil
+}
+
+// pending is the LTC version of btc's.
+func (c *stoppableClient) pending() (txs []ltcwtxmgr.TxDetails, err error) {
+	err = wallet.UnstableAPI(c.wallet).RangeTransactions(-1, -1, func(details []ltcwtxmgr.TxDetails) (bool, error) {
+		txs = details
+		return true, nil // not those in blocks
+	})
+	return txs, err
+}
+
+// LabelSwap is the LTC version of btc's.
+func (w *ltcSPVWallet) LabelSwap(txHash *chainhash.Hash, until time.Time) error {
+	return walletdb.Update(w.Database(), func(tx walletdb.ReadWriteTx) error {
+		return w.TxStore.PutTxLabel(tx.ReadWriteBucket(wtxmgrNamespace), ltcchainhash.Hash(*txHash), btc.SwapLabel(until))
+	})
+}
+
+// SendRawTransaction is the LTC version of btc's.
+func (c *stoppableClient) SendRawTransaction(tx *ltcwire.MsgTx, allowHighFees bool) (*ltcchainhash.Hash, error) {
+	hash := tx.TxHash()
+	details, dbErr := wallet.UnstableAPI(c.wallet).TxDetails(&hash)
+	if dbErr != nil && slices.ContainsFunc(tx.TxOut, func(out *ltcwire.TxOut) bool { return ltctxscript.IsPayToWitnessScriptHash(out.PkScript) }) {
+		c.log.Errorf("Transaction %s, which may be a late swap, is not sent: %v", hash, dbErr)
+		return &hash, nil
+	}
+	if details != nil && btc.LateSwap(details.Label, 0) {
+		if btc.LateSwap(details.Label, btc.MempoolExpiry) && deletable(details) {
+			return nil, fmt.Errorf("swap %s is out of time", hash)
+		}
+		c.log.Infof("Swap %s is not sent again after its lock time", hash)
+		return &hash, nil
+	}
+	txHash, err := c.NeutrinoClient.SendRawTransaction(tx, allowHighFees)
+	if err == nil {
+		return txHash, nil
+	}
+	details, dbErr = wallet.UnstableAPI(c.wallet).TxDetails(&hash)
+	if dbErr == nil && (details == nil || deletable(details)) {
+		return nil, err
+	}
+	c.log.Warnf("Transaction %s stays pending: %.200q", hash, err)
+	return &hash, nil
+}
+
+// deletable is the LTC version of btc's.
+func deletable(tx *ltcwtxmgr.TxDetails) bool {
+	return tx.Block.Height < 0 && (len(tx.Debits) == 0 && tx.MsgTx.LockTime == 0 || btc.LateSwap(tx.Label, 0)) &&
+		!slices.ContainsFunc(tx.Credits, func(c ltcwtxmgr.CreditRecord) bool { return c.Spent })
+}
+
+// Variables for the tests, as in btc.
+var (
+	resendInterval        = pushtx.DefaultRebroadcastInterval
+	recoveryWindow uint32 = 250
+)
+
+// resendPending is the LTC version of btc's.
+func (c *stoppableClient) resendPending(interval time.Duration) {
+	var last ltcchainhash.Hash
+	for {
+		time.Sleep(interval)
+		if c.headers.stopped.Load() {
+			return
+		}
+		tx := c.nextPending(last)
+		if tx == nil {
+			continue
+		}
+		last = tx.TxHash()
+		if _, err := c.NeutrinoClient.SendRawTransaction(tx, false); err != nil {
+			c.log.Warnf("Pending transaction %s was not taken, and will be sent again: %.200q", last, err)
+		}
+	}
+}
+
+// nextPending is the LTC version of btc's.
+func (c *stoppableClient) nextPending(after ltcchainhash.Hash) (next *ltcwire.MsgTx) {
+	c.mtx.Lock()
+	rescanned := c.rescanned
+	c.mtx.Unlock()
+	if !rescanned {
+		return nil
+	}
+	pending, err := c.pending()
+	if err != nil {
+		c.log.Errorf("Error reading the pending transactions: %v", err)
+	}
+	for i := range pending {
+		tx := &pending[i]
+		if len(tx.Debits) == 0 && !btc.SpendsDEXScript(tx.MsgTx.TxIn[0].Witness) {
+			continue // only pays the wallet
+		}
+		if btc.LateSwap(tx.Label, 0) {
+			continue
+		}
+		if bytes.Compare(tx.Hash[:], after[:]) > 0 {
+			return &tx.MsgTx
+		}
+		if next == nil {
+			next = &tx.MsgTx
+		}
+	}
+	return next
+}
 
 // openSPVWallet creates a ltcSPVWallet, but does not Start.
 func openSPVWallet(dir string, cfg *btc.WalletConfig, btcParams *chaincfg.Params, log dex.Logger) btc.BTCWallet {
@@ -192,7 +350,7 @@ func createSPVWallet(privPass []byte, seed []byte, bday time.Time, walletDir str
 	}()
 
 	// timeout and recoverWindow arguments borrowed from btcwallet directly.
-	loader := wallet.NewLoader(net, walletDir, true, dbTimeout, 250)
+	loader := wallet.NewLoader(net, walletDir, true, dbTimeout, recoveryWindow)
 
 	pubPass := []byte(wallet.InsecurePubPassphrase)
 
@@ -255,7 +413,7 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 
 	// recoverWindow arguments borrowed from ltcwallet directly.
 
-	w.loader = wallet.NewLoader(w.walletParams(), w.dir, true, dbTimeout, 250)
+	w.loader = wallet.NewLoader(w.walletParams(), w.dir, true, dbTimeout, recoveryWindow)
 
 	exists, err := w.loader.WalletExists()
 	if err != nil {
@@ -302,7 +460,7 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 	w.cl.BlockHeaders = w.headers
 	errCloser.Add(w.stopChainService)
 
-	w.chainClient = &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(w.chainParams, w.cl), headers: w.headers}
+	w.chainClient = &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(w.chainParams, w.cl), headers: w.headers, wallet: w.Wallet, log: w.log}
 
 	var defaultPeers []string
 	switch w.chainParams.Net {
@@ -326,6 +484,7 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 
 	errCloser.Success()
 
+	go w.chainClient.resendPending(resendInterval)
 	w.peerManager.ConnectToInitialWalletPeers()
 
 	return &spvService{w.cl}, nil
@@ -780,7 +939,7 @@ func (w *ltcSPVWallet) RescanAsync() error {
 // information.
 func (w *ltcSPVWallet) ForceRescan() {
 	w.log.Info("Dropping transaction history to perform full rescan...")
-	err := w.dropTransactionHistory()
+	err := wallet.DropTransactionHistory(w.Database(), true) // the comment on btc's says why the labels stay
 	if err != nil {
 		w.log.Errorf("Failed to drop wallet transaction history: %v", err)
 		// Continue to attempt restarting the wallet anyway.
@@ -793,52 +952,6 @@ func (w *ltcSPVWallet) ForceRescan() {
 	if err != nil {
 		w.log.Errorf("Failed to reset wallet manager sync height: %v", err)
 	}
-}
-
-// dropTransactionHistory drops the transaction history. It is based off of the
-// dropwtxmgr utility in the ltcwallet repo.
-func (w *ltcSPVWallet) dropTransactionHistory() error {
-	w.log.Info("Dropping wallet transaction history")
-
-	return walletdb.Update(w.Database(), func(tx walletdb.ReadWriteTx) error {
-		err := tx.DeleteTopLevelBucket(wtxmgrNamespace)
-		if err != nil && err != walletdb.ErrBucketNotFound {
-			return err
-		}
-		ns, err := tx.CreateTopLevelBucket(wtxmgrNamespace)
-		if err != nil {
-			return err
-		}
-		err = ltcwtxmgr.Create(ns)
-		if err != nil {
-			return err
-		}
-
-		ns = tx.ReadWriteBucket(waddrmgrNamespace)
-		birthdayBlock, err := ltcwaddrmgr.FetchBirthdayBlock(ns)
-		if err != nil {
-			fmt.Println("Wallet does not have a birthday block " +
-				"set, falling back to rescan from genesis")
-
-			startBlock, err := ltcwaddrmgr.FetchStartBlock(ns)
-			if err != nil {
-				return err
-			}
-			return ltcwaddrmgr.PutSyncedTo(ns, startBlock)
-		}
-
-		// We'll need to remove our birthday block first because it
-		// serves as a barrier when updating our state to detect reorgs
-		// due to the wallet not storing all block hashes of the chain.
-		if err := ltcwaddrmgr.DeleteBirthdayBlock(ns); err != nil {
-			return err
-		}
-
-		if err := ltcwaddrmgr.PutSyncedTo(ns, &birthdayBlock); err != nil {
-			return err
-		}
-		return ltcwaddrmgr.PutBirthdayBlock(ns, birthdayBlock)
-	})
 }
 
 func (w *ltcSPVWallet) WalletTransaction(txHash *chainhash.Hash) (*wtxmgr.TxDetails, error) {
@@ -886,6 +999,7 @@ func (w *ltcSPVWallet) WalletTransaction(txHash *chainhash.Hash) (*wtxmgr.TxDeta
 		},
 		Credits: credits,
 		Debits:  debits,
+		Label:   txDetails.Label,
 	}, nil
 }
 

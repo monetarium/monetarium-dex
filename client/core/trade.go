@@ -72,7 +72,8 @@ type matchTracker struct {
 	// swapErrCount counts the swap attempts. It is used in recovery.
 	swapErrCount int
 	// swapAwayErrs counts the swaps in a row that failed while our wallet was not
-	// connected, not synced or had no peers. They are not in swapErrCount.
+	// connected, not synced or had no peers, or while the coins hung on a late swap
+	// (asset.ErrLateSwap). They are not in swapErrCount.
 	swapAwayErrs int
 	// redeemErrCount counts the redeem attempts. It is used in recovery.
 	redeemErrCount int
@@ -2350,7 +2351,7 @@ func (c *Core) tick(t *trackedTrade) (assetMap, error) {
 		if err != nil {
 			errs.addErr(err)
 			// The user is told once of swaps that keep failing until the wallet is
-			// synced.
+			// synced, or until a block has the late swap that their coins hang on.
 			if slices.ContainsFunc(swaps, func(m *matchTracker) bool { return m.swapAwayErrs < 2 }) {
 				subject, details := c.formatDetails(TopicSwapSendError, ui.ConventionalString(qty), ui.Conventional.Unit, makeOrderToken(t.token()))
 				t.notify(newOrderNote(TopicSwapSendError, subject, details, db.ErrorLevel, corder))
@@ -2757,7 +2758,8 @@ func (c *Core) swapMatchGroup(t *trackedTrade, matches []*matchTracker, errs *er
 		return
 	}
 	if err != nil {
-		walletAway = walletAway || isAway()
+		// The coins may still be free in time: a block may get the late swap.
+		walletAway = walletAway || isAway() || errors.Is(err, asset.ErrLateSwap)
 		bTimeout, tickInterval := t.broadcastTimeout(), t.dc.ticker.Dur() // bTimeout / tickCheckInterval
 		for _, match := range matches {
 			// Mark the matches as suspect to prevent them being grouped again.

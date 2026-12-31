@@ -576,6 +576,9 @@ func (c *CoinManager) LockedOutput(pt OutPoint) *UTxO {
 	return c.lockedOutputs[pt]
 }
 
+// ConvertUnspent converts the outputs that can be spent. One that hangs on a late
+// swap is in the map only: it is not to be chosen, but an order may have it. Swap
+// refuses it.
 func ConvertUnspent(confs uint32, unspents []*ListUnspentResult, chainParams *chaincfg.Params) ([]*CompositeUTXO, map[OutPoint]*CompositeUTXO, uint64, error) {
 	sort.Slice(unspents, func(i, j int) bool { return unspents[i].Amount < unspents[j].Amount })
 	var sum uint64
@@ -612,8 +615,11 @@ func ConvertUnspent(confs uint32, unspents []*ListUnspentResult, chainParams *ch
 				RedeemScript: txout.RedeemScript,
 				Input:        nfo,
 			}
-			utxos = append(utxos, utxo)
 			utxoMap[NewOutPoint(txHash, txout.Vout)] = utxo
+			if txout.LateSwap {
+				continue
+			}
+			utxos = append(utxos, utxo)
 			sum += toSatoshi(txout.Amount)
 		}
 	}

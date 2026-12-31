@@ -5,6 +5,7 @@ package btc
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3236,9 +3238,32 @@ func (btc *baseWallet) additionalFeesRequired(txs []*GetTransactionResult, newFe
 	return size*newFeeRate - fees, nil
 }
 
+// checkLateSwap gives an error if one of the outputs hangs on a late swap.
+func (btc *baseWallet) checkLateSwap(pts ...OutPoint) error {
+	w, is := btc.node.(*spvWallet)
+	if !is {
+		return nil
+	}
+	seen := make(map[chainhash.Hash]bool)
+	for _, pt := range pts {
+		hangs, err := w.hangsOnLateSwap(&pt.TxHash, seen)
+		if err != nil {
+			return fmt.Errorf("error looking for a late swap before %s: %w", pt, err)
+		}
+		if hangs {
+			return fmt.Errorf("%s hangs on a swap that is %w", pt, asset.ErrLateSwap)
+		}
+	}
+	return nil
+}
+
 // changeCanBeAccelerated returns nil if the change can be accelerated,
 // otherwise it returns an error containing the reason why it cannot.
 func (btc *baseWallet) changeCanBeAccelerated(change *Output, remainingSwaps bool) error {
+	if err := btc.checkLateSwap(change.Pt); err != nil {
+		return err
+	}
+
 	lockedUtxos, err := btc.node.ListLockUnspent()
 	if err != nil {
 		return err
@@ -3827,6 +3852,9 @@ func (btc *baseWallet) Swap(swaps *asset.Swaps) ([]asset.Receipt, asset.Coin, ui
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	if err := btc.checkLateSwap(pts...); err != nil {
+		return nil, nil, 0, err
+	}
 
 	customCfg := new(swapOptions)
 	err = config.Unmapify(swaps.Options, customCfg)
@@ -3937,6 +3965,19 @@ func (btc *baseWallet) Swap(swaps *asset.Swaps) ([]asset.Receipt, asset.Coin, ui
 	var changeCoin asset.Coin
 	if change != nil {
 		changeCoin = change
+	}
+
+	// After the first lock time a swap must not go out: the counterparty of a
+	// taker's could then take it and refund its own.
+	until := time.Unix(int64(slices.MinFunc(swaps.Contracts, func(a, b *asset.Contract) int {
+		return cmp.Compare(a.LockTime, b.LockTime)
+	}).LockTime), 0)
+	if w, is := btc.node.(*spvWallet); is && time.Now().Before(until) {
+		if w, is := w.wallet.(SwapLabeler); is {
+			if err := w.LabelSwap(txHash, until); err != nil {
+				return nil, nil, 0, fmt.Errorf("error storing the lock time of swap tx %s: %w", txHash, err)
+			}
+		}
 	}
 
 	if swaps.BeforeSend != nil {
@@ -4994,12 +5035,17 @@ func (btc *baseWallet) sendWithReturn(baseTx *wire.MsgTx, addr btcutil.Address,
 		return nil, err
 	}
 
-	_, err = btc.broadcastTx(signedTx)
+	_, err = btc.sendTx(signedTx)
 	return signedTx, err
 }
 
+// maxTxVSize is the size of the largest transaction that nodes relay, 400,000
+// weight units. A virtual size is rounded up, so none above that is let through.
+const maxTxVSize = 100_000
+
 // signTxAndAddChange signs the passed tx and adds a change output if the change
-// wouldn't be dust. Returns but does NOT broadcast the signed tx.
+// wouldn't be dust. Returns but does NOT broadcast the signed tx. One that nodes
+// would not relay is an asset.ErrTxTooLarge.
 func (btc *baseWallet) signTxAndAddChange(baseTx *wire.MsgTx, addr btcutil.Address,
 	totalIn, totalOut, feeRate uint64) (*wire.MsgTx, *Output, uint64, error) {
 
@@ -5098,6 +5144,11 @@ func (btc *baseWallet) signTxAndAddChange(baseTx *wire.MsgTx, addr btcutil.Addre
 			changeOutput.Value, btc.hashTx(msgTx))
 	}
 
+	if vSize > maxTxVSize {
+		return makeErr("%w: %d vB with %d inputs, and nodes relay up to %d vB. A smaller amount needs fewer inputs",
+			asset.ErrTxTooLarge, vSize, len(msgTx.TxIn), maxTxVSize)
+	}
+
 	txHash := btc.hashTx(msgTx)
 
 	fee := totalIn - totalOut
@@ -5114,15 +5165,27 @@ func (btc *baseWallet) signTxAndAddChange(baseTx *wire.MsgTx, addr btcutil.Addre
 	return msgTx, change, fee, nil
 }
 
+// broadcastTx sends the transaction. Its error has the raw transaction, which may
+// be the only copy of a swap, a redemption or a refund.
 func (btc *baseWallet) broadcastTx(signedTx *wire.MsgTx) (*chainhash.Hash, error) {
+	txHash, err := btc.sendTx(signedTx)
+	if err != nil {
+		return nil, fmt.Errorf("%w, raw tx: %x", err, btc.wireBytes(signedTx))
+	}
+	return txHash, nil
+}
+
+// sendTx sends the transaction. Its error may be shown to the user and logged, so
+// it does not have the raw transaction.
+func (btc *baseWallet) sendTx(signedTx *wire.MsgTx) (*chainhash.Hash, error) {
 	txHash, err := btc.node.SendRawTransaction(signedTx)
 	if err != nil {
-		return nil, fmt.Errorf("sendrawtx error: %w, raw tx: %x", err, btc.wireBytes(signedTx))
+		return nil, fmt.Errorf("sendrawtx error: %w", err)
 	}
 	checkHash := btc.hashTx(signedTx)
 	if *txHash != *checkHash {
 		return nil, fmt.Errorf("transaction sent, but received unexpected transaction ID back from RPC server. "+
-			"expected %s, got %s. raw tx: %x", checkHash, *txHash, btc.wireBytes(signedTx))
+			"expected %s, got %s", checkHash, *txHash)
 	}
 	return txHash, nil
 }
