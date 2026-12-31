@@ -119,7 +119,7 @@ func TestRefundUnminedSwap(t *testing.T) {
 	}
 	other, redeem, otherID := redeemed(2, payTo(t, r.addr))
 	theirs, theirRedeem, theirsID := redeemed(3, []byte{txscript.OP_TRUE})
-	// Two that pay to us, too: one beside an input with as many items as a refund's, and one without a witness, as BCH's.
+	// Two that pay to us, too: one beside an input with as many items as a refund's, and one without a witness, as on BCH.
 	beside, besideRedeem, besideID := redeemed(4, payTo(t, r.addr))
 	besideRedeem.TxIn = append([]*wire.TxIn{wire.NewTxIn(&wire.OutPoint{Index: 1}, nil, refund.TxIn[0].Witness)}, besideRedeem.TxIn...)
 	noWitness, noWitnessRedeem, noWitnessID := redeemed(5, payTo(t, r.addr))

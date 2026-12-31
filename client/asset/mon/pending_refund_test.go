@@ -195,7 +195,7 @@ func TestPendingRefund(t *testing.T) {
 				"a redemption that pays another account":    spend(theirs, secret, lockTime, 0),
 				"a redemption that pays the wallet nothing": spend(theirs, secret, lockTime, noAcct),
 				"a refund that is not ours":                 otherRefund,
-				"a spend that pays two coins":               mixed,
+				"a redemption with one more output":         mixed,
 			} {
 				if err := w.AddTransaction(tCtx, tx, nil); err != nil || !has(tx) {
 					t.Fatalf("%s is not in the wallet: %v", what, err)
