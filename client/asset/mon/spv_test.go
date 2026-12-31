@@ -70,8 +70,11 @@ type tDcrWallet struct {
 	blockHeader          map[chainhash.Hash]*wire.BlockHeader
 	blockHeaderErr       map[chainhash.Hash]error
 	mainchainDontHave    bool
+	mainchainAsked       chainhash.Hash
 	mainchainInvalidated bool
 	mainchainErr         error
+	mainchainErrOnce     bool
+	txsFrom, txsTo       *wallet.BlockIdentifier // of the last GetTransactions
 	filterKey            [gcs.KeySize]byte
 	filter               *gcs.FilterV2
 	filterErr            error
@@ -202,7 +205,12 @@ func (w *tDcrWallet) BlockHeader(ctx context.Context, blockHash *chainhash.Hash)
 }
 
 func (w *tDcrWallet) BlockInMainChain(ctx context.Context, hash *chainhash.Hash) (haveBlock, invalidated bool, err error) {
-	return !w.mainchainDontHave, w.mainchainInvalidated, w.mainchainErr
+	w.mainchainAsked = *hash
+	err = w.mainchainErr
+	if w.mainchainErrOnce {
+		w.mainchainErr = nil
+	}
+	return !w.mainchainDontHave, w.mainchainInvalidated, err
 }
 
 func (w *tDcrWallet) CFilterV2(ctx context.Context, blockHash *chainhash.Hash) ([gcs.KeySize]byte, *gcs.FilterV2, error) {
@@ -457,6 +465,7 @@ func (w *tDcrWallet) NewVSPTicket(ctx context.Context, hash *chainhash.Hash) (*w
 }
 
 func (w *tDcrWallet) GetTransactions(ctx context.Context, f func(*wallet.Block) (bool, error), startBlock, endBlock *wallet.BlockIdentifier) error {
+	w.txsFrom, w.txsTo = startBlock, endBlock
 	for _, b := range w.blocks {
 		if done, err := f(b); done || err != nil {
 			return err

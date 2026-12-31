@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"math/big"
+	"reflect"
 	"testing"
 	"time"
 
@@ -35,6 +36,10 @@ func (p *tPeers) PublishTransactions(_ context.Context, txs ...*wire.MsgTx) erro
 	return p.err
 }
 
+func (*tPeers) LoadTxFilter(context.Context, bool, []stdaddr.Address, []wire.OutPoint) error {
+	return nil
+}
+
 // tKeepsWallet does not drop a transaction, and may not list them.
 type tKeepsWallet struct {
 	*extendedWallet
@@ -54,9 +59,9 @@ func (s *tEndedSyncer) PublishTransactions(ctx context.Context, _ ...*wire.MsgTx
 	return s.wait(ctx)
 }
 
-// TestUnminedSpends checks that a mined spend is not among the unmined ones, and does
-// not hide them.
-func TestUnminedSpends(t *testing.T) {
+// TestContractSpends checks that a mined spend is not among the pending ones, and that
+// the search ends at a block before its time.
+func TestContractSpends(t *testing.T) {
 	ew, dcrw, shutdown := tNewHostWallet()
 	defer shutdown()
 	out := newOutPoint(&chainhash.Hash{5}, 1)
@@ -70,10 +75,33 @@ func TestUnminedSpends(t *testing.T) {
 		}
 		return &wallet.Block{Header: header, Transactions: []wallet.TransactionSummary{{Transaction: b}}}
 	}
-	dcrw.blocks = []*wallet.Block{block(new(wire.BlockHeader), 1), block(nil, 2)}
-	spends, err := ew.wallet.(refundPeers).unminedSpends(tCtx, out)
-	if err != nil || len(spends) != 1 || spends[0].TxOut[0].Value != 2 {
-		t.Errorf("%d unmined spends, error %v", len(spends), err)
+	since := time.Unix(1e9, 0)
+	header := func(at time.Time) *wire.BlockHeader { return &wire.BlockHeader{Timestamp: at} }
+	dcrw.blocks = []*wallet.Block{block(nil, 1), block(header(since), 2), block(header(since.Add(-time.Second)), 3), block(header(since), 4)}
+	pending, mined, err := ew.wallet.(builtInWallet).contractSpends(tCtx, []outPoint{{vout: 7}, out}, since)
+	if err != nil || len(pending) != 1 || pending[0].TxOut[0].Value != 1 || len(mined) != 1 || mined[0].TxOut[0].Value != 2 {
+		t.Errorf("%d pending spends, %d mined, error %v", len(pending), len(mined), err)
+	}
+	if want := header(since).BlockHash(); dcrw.mainchainAsked != want {
+		t.Errorf("asked if block %s is in the chain, not %s", dcrw.mainchainAsked, want)
+	}
+	for what, is := range map[string]*bool{"disapproved": &dcrw.mainchainInvalidated, "not in the chain any more": &dcrw.mainchainDontHave} {
+		*is = true
+		if pending, mined, err := ew.wallet.(builtInWallet).contractSpends(tCtx, []outPoint{out}, since); err != nil || len(pending) != 1 || len(mined) != 0 {
+			t.Errorf("block %s: %d pending spends, %d mined, error %v", what, len(pending), len(mined), err)
+		}
+		*is = false
+	}
+	if from, to := wallet.NewBlockIdentifierFromHeight(-1), wallet.NewBlockIdentifierFromHeight(0); !reflect.DeepEqual(dcrw.txsFrom, from) || !reflect.DeepEqual(dcrw.txsTo, to) {
+		t.Errorf("listed from %+v to %+v, not from the pending ones down", dcrw.txsFrom, dcrw.txsTo)
+	}
+	dcrw.blocks = append([]*wallet.Block{block(header(since.Add(time.Second)), 5)}, dcrw.blocks...)
+	dcrw.mainchainErr, dcrw.mainchainErrOnce = tErr, true
+	if _, _, err := ew.wallet.(builtInWallet).contractSpends(tCtx, []outPoint{out}, since); !errors.Is(err, tErr) {
+		t.Errorf("block not known: error %v", err)
+	}
+	if pending, mined, err := ew.wallet.(builtInWallet).contractSpends(tCtx, []outPoint{{vout: 7}}, since); err != nil || len(pending)+len(mined) != 0 {
+		t.Errorf("another contract: %d pending spends, %d mined, error %v", len(pending), len(mined), err)
 	}
 }
 
@@ -190,17 +218,20 @@ func TestPendingRefund(t *testing.T) {
 			refund := spend(ours, nil, lockTime, acct)
 			otherRefund := spend(theirs, nil, lockTime, acct)
 			otherRefund.TxIn[0], otherRefund.TxIn[1] = otherRefund.TxIn[1], otherRefund.TxIn[0] // as ours has it
+			refused := spend(ours, nil, lockTime, acct)
+			refused.TxIn[1].SignatureScript = append([]byte{txscript.OP_1}, refused.TxIn[1].SignatureScript...)
 			for what, tx := range map[string]*wire.MsgTx{
 				"a redemption with a later lock time":       spend(theirs, secret, time.Now().Add(time.Hour).Unix(), acct),
 				"a redemption that pays another account":    spend(theirs, secret, lockTime, 0),
 				"a redemption that pays the wallet nothing": spend(theirs, secret, lockTime, noAcct),
 				"a refund that is not ours":                 otherRefund,
 				"a redemption with one more output":         mixed,
+				"a refund that the nodes refuse":            refused,
 			} {
 				if err := w.AddTransaction(tCtx, tx, nil); err != nil || !has(tx) {
 					t.Fatalf("%s is not in the wallet: %v", what, err)
 				}
-				if err := ew.checkSpend(tx, inputOf(tx, out), contract); (err == nil) == (tx == otherRefund || tx == mixed) {
+				if err := ew.checkSpend(tx, inputOf(tx, out), contract); (err == nil) == (tx == otherRefund || tx == mixed || tx == refused) {
 					t.Errorf("%s: %v", what, err)
 				}
 				if w.AddTransaction(tCtx, refund, nil) == nil {

@@ -120,7 +120,7 @@ var confCheckTimeout = 4 * time.Second
 var spentCheckTimeout = 40 * time.Second
 
 // fetchLimitKey is the context key of the time that a scan's fetch of a block has,
-// confCheckTimeout without it.
+// confCheckTimeout without it. With 0 it has what is left until the deadline.
 type fetchLimitKey struct{}
 
 var (
@@ -3341,20 +3341,198 @@ func (dcr *ExchangeWallet) relockInputs(tx *wire.MsgTx) {
 	}
 }
 
-// Redeem sends the redemption transaction, which may contain more than one
+// Redeem redeems contracts. A redemption that the wallet has already, pending or mined,
+// is returned for its contract: it is not on record if we stopped after its send. One
+// new transaction redeems the others. The fees leave out an earlier redemption that has
+// contracts besides these, as we do not know their values.
+func (dcr *ExchangeWallet) Redeem(form *asset.RedeemForm) ([]dex.Bytes, asset.Coin, uint64, error) {
+	contracts := make([]outPoint, len(form.Redemptions))
+	for i, r := range form.Redemptions {
+		if r.Spends == nil {
+			return nil, nil, 0, fmt.Errorf("no audit info")
+		}
+		cinfo, err := convertAuditInfo(r.Spends, dcr.chainParams)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		if slices.Contains(contracts[:i], cinfo.output.pt) {
+			return nil, nil, 0, fmt.Errorf("contract %s is there twice", cinfo.output.pt) // no block takes that
+		}
+		contracts[i] = cinfo.output.pt
+	}
+	earlier, err := dcr.earlierRedeems(form.Redemptions, contracts)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+
+	var coin asset.Coin
+	var fees uint64
+	coinIDs := make([]dex.Bytes, len(contracts))
+	values := make(map[*wire.MsgTx]uint64)
+	inputs := make(map[*wire.MsgTx]int)
+	rest := *form
+	rest.Redemptions = nil
+	for i, r := range form.Redemptions {
+		tx := earlier[contracts[i]]
+		if tx == nil {
+			rest.Redemptions = append(rest.Redemptions, r)
+			continue
+		}
+		txHash := tx.CachedTxHash()
+		dcr.log.Infof("Contract %s has a redemption already, %s", contracts[i], txHash)
+		coinIDs[i] = toCoinID(txHash, uint32(inputOf(tx, contracts[i])))
+		coin = newOutput(txHash, 0, uint64(tx.TxOut[0].Value), wire.TxTreeRegular)
+		dcr.watchRedeem(r, txHash)
+		values[tx] += r.Spends.Coin.Value()
+		inputs[tx]++
+		if inputs[tx] == len(tx.TxIn) {
+			fees += values[tx] - uint64(tx.TxOut[0].Value)
+		}
+	}
+	if len(rest.Redemptions) == 0 {
+		return coinIDs, coin, fees, nil
+	}
+	newIDs, coin, fee, err := dcr.sendRedeem(&rest)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	for i := range coinIDs {
+		if coinIDs[i] == nil {
+			coinIDs[i], newIDs = newIDs[0], newIDs[1:]
+		}
+	}
+	return coinIDs, coin, fees + fee, nil
+}
+
+// earlierRedeems are the redemptions of ours that the wallet has, by contract. Every
+// other pending spend of a contract is dropped, as the wallet refuses a redemption
+// beside it.
+func (dcr *ExchangeWallet) earlierRedeems(reds []*asset.Redemption, contracts []outPoint) (map[outPoint]*wire.MsgTx, error) {
+	w, is := dcr.wallet.(builtInWallet)
+	if !is {
+		return nil, nil // over RPC, the wallet does not list them
+	}
+	spends := make(map[outPoint]*asset.AuditInfo)
+	since := time.Now()
+	for i, r := range reds {
+		spends[contracts[i]] = r.Spends
+		if r.Spends.Expiration.Before(since) {
+			since = r.Spends.Expiration
+		}
+	}
+	pending, mined, err := w.contractSpends(dcr.ctx, contracts, since.Add(-ContractSearchLimit))
+	if err != nil {
+		return nil, fmt.Errorf("error reading the wallet's transactions: %w", err)
+	}
+
+	earlier := make(map[outPoint]*wire.MsgTx)
+	for _, tx := range mined {
+		for out, c := range spends {
+			// The contract forces its lock time on a refund, and a redeem has none.
+			if inputOf(tx, out) >= 0 && int64(tx.LockTime) < c.Expiration.Unix() {
+				earlier[out] = tx
+			}
+		}
+	}
+	dropped, end := false, time.Now().Add(confCheckTimeout)
+	for _, tx := range pending {
+		ours := true
+		for out, c := range spends {
+			if in := inputOf(tx, out); in >= 0 {
+				ours = ours && earlier[out] == nil && dcr.isRedeem(tx, in, c)
+			}
+		}
+		if ours {
+			lost, err := dcr.lostRedeem(tx, spends, end)
+			if err != nil { // it can still be mined
+				dcr.log.Warnf("Other contracts of pending redemption %s not checked: %v", tx.CachedTxHash(), err)
+			}
+			ours = !lost
+		}
+		if !ours {
+			dcr.log.Warnf("Dropping pending transaction %s, which spends a contract and is not a redemption that can be mined", tx.CachedTxHash())
+			err := dcr.wallet.AbandonTransaction(dcr.ctx, tx.CachedTxHash())
+			if err != nil && !(dropped && errors.Is(err, walleterrors.NotExist)) { // else it has gone with one that it spends
+				return nil, fmt.Errorf("error dropping %s, which spends a contract: %w", tx.CachedTxHash(), err) // it may be mined by now
+			}
+			dropped = true
+			continue
+		}
+		for out := range spends {
+			if inputOf(tx, out) >= 0 {
+				earlier[out] = tx
+			}
+		}
+	}
+	return earlier, nil
+}
+
+// isRedeem is true if the input is a valid redemption of the contract. Only our key
+// signs a valid spend with a lock time before the contract's.
+func (dcr *ExchangeWallet) isRedeem(tx *wire.MsgTx, in int, c *asset.AuditInfo) bool {
+	return int64(tx.LockTime) < c.Expiration.Unix() && tx.TxIn[in].ValueIn == int64(c.Coin.Value()) &&
+		dcr.checkSpend(tx, in, c.Contract) == nil
+}
+
+// lostRedeem is true if a pending redemption of ours can not be mined, as one of its
+// contracts, other than the known ones, is spent by another transaction. No block is
+// fetched after end, as core's trade waits. The next call goes on from there.
+func (dcr *ExchangeWallet) lostRedeem(tx *wire.MsgTx, known map[outPoint]*asset.AuditInfo, end time.Time) (bool, error) {
+	ctx, cancel := context.WithDeadline(context.WithValue(dcr.ctx, fetchLimitKey{}, time.Duration(0)), end)
+	defer cancel()
+	var notChecked error
+	for in, txIn := range tx.TxIn {
+		op := txIn.PreviousOutPoint
+		if known[newOutPoint(&op.Hash, op.Index)] != nil {
+			continue
+		}
+		// The contract is the last push. If it is not the one that we redeemed, the
+		// search does not find it.
+		var contract []byte
+		for script := txscript.MakeScriptTokenizer(0, txIn.SignatureScript); script.Next(); {
+			contract = script.Data()
+		}
+		_, _, lockTime, _, err := dexmon.ExtractSwapDetails(contract, dcr.chainParams)
+		if err != nil || dcr.checkSpend(tx, in, contract) != nil {
+			return true, nil
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		_, spendTx, _, err := dcr.contractSpender(ctx, &asset.AuditInfo{
+			Coin:       newOutput(&op.Hash, op.Index, uint64(txIn.ValueIn), op.Tree),
+			Contract:   contract,
+			Expiration: time.Unix(int64(lockTime), 0),
+		})
+		if errors.Is(err, asset.ErrSwapRefunded) || spendTx != nil && spendTx.TxHash() != *tx.CachedTxHash() {
+			return true, nil
+		}
+		if err != nil {
+			notChecked = err // another contract can still tell
+		}
+	}
+	return false, notChecked
+}
+
+// watchRedeem makes ConfirmRedemption expect the transaction for the redemption.
+func (dcr *ExchangeWallet) watchRedeem(r *asset.Redemption, txHash *chainhash.Hash) {
+	var secretHash [32]byte
+	copy(secretHash[:], r.Spends.SecretHash)
+	dcr.mempoolRedeemsMtx.Lock()
+	defer dcr.mempoolRedeemsMtx.Unlock()
+	dcr.mempoolRedeems[secretHash] = &mempoolRedeem{txHash: *txHash, firstSeen: time.Now()}
+}
+
+// sendRedeem sends the redemption transaction, which may contain more than one
 // redemption. FeeSuggestion is just a fallback if an internal estimate using
 // the wallet's redeem confirm block target setting is not available.
-func (dcr *ExchangeWallet) Redeem(form *asset.RedeemForm) ([]dex.Bytes, asset.Coin, uint64, error) {
+func (dcr *ExchangeWallet) sendRedeem(form *asset.RedeemForm) ([]dex.Bytes, asset.Coin, uint64, error) {
 	// Create a transaction that spends the referenced contract.
 	msgTx := wire.NewMsgTx()
 	var totalIn uint64
 	var contracts [][]byte
 	var addresses []stdaddr.Address
 	for _, r := range form.Redemptions {
-		if r.Spends == nil {
-			return nil, nil, 0, fmt.Errorf("no audit info")
-		}
-
 		cinfo, err := convertAuditInfo(r.Spends, dcr.chainParams)
 		if err != nil {
 			return nil, nil, 0, err
@@ -3429,6 +3607,15 @@ func (dcr *ExchangeWallet) Redeem(form *asset.RedeemForm) ([]dex.Bytes, asset.Co
 	}
 	// Send the transaction.
 	txHash, err := dcr.broadcastTx(msgTx)
+	if w, is := dcr.wallet.(builtInWallet); is && errors.Is(err, walleterrors.DoubleSpend) {
+		// Another spend has come in. With the peers, ours is sent: ConfirmRedemption
+		// finds it mined, or redeems again.
+		relayErr := w.relay(dcr.ctx, msgTx)
+		dcr.log.Warnf("The wallet refuses redemption %s. Given to the peers, error: %v", msgTx.CachedTxHash(), relayErr)
+		if relayErr == nil {
+			txHash, err = msgTx.CachedTxHash(), nil
+		}
+	}
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -3441,14 +3628,10 @@ func (dcr *ExchangeWallet) Redeem(form *asset.RedeemForm) ([]dex.Bytes, asset.Co
 	}, txHash, true)
 
 	coinIDs := make([]dex.Bytes, 0, len(form.Redemptions))
-	dcr.mempoolRedeemsMtx.Lock()
-	for i := range form.Redemptions {
+	for i, r := range form.Redemptions {
 		coinIDs = append(coinIDs, toCoinID(txHash, uint32(i)))
-		var secretHash [32]byte
-		copy(secretHash[:], form.Redemptions[i].Spends.SecretHash)
-		dcr.mempoolRedeems[secretHash] = &mempoolRedeem{txHash: *txHash, firstSeen: time.Now()}
+		dcr.watchRedeem(r, txHash)
 	}
-	dcr.mempoolRedeemsMtx.Unlock()
 	return coinIDs, newOutput(txHash, 0, uint64(txOut.Value), wire.TxTreeRegular), fee, nil
 }
 
@@ -4219,10 +4402,10 @@ func (dcr *ExchangeWallet) Refund(coinID, contract dex.Bytes, _ uint64) (dex.Byt
 	return toCoinID(refundHash, 0), nil
 }
 
-// refundPeers is a built-in wallet, which can read its unmined spends of a contract, and
-// give the peers a refund that it does not take itself.
-type refundPeers interface {
-	unminedSpends(context.Context, outPoint) ([]*wire.MsgTx, error)
+// builtInWallet is a built-in wallet, which can read its spends of contracts, and give
+// the peers a transaction that it does not take itself.
+type builtInWallet interface {
+	contractSpends(context.Context, []outPoint, time.Time) (pending, mined []*wire.MsgTx, err error)
 	relay(context.Context, *wire.MsgTx) error
 }
 
@@ -4231,7 +4414,7 @@ type refundPeers interface {
 // refund, unless we restart, or finds it mined.
 func (dcr *ExchangeWallet) sendRefund(tx *wire.MsgTx) (*chainhash.Hash, error) {
 	txHash, err := dcr.broadcastTx(tx)
-	if w, is := dcr.wallet.(refundPeers); is && errors.Is(err, walleterrors.DoubleSpend) {
+	if w, is := dcr.wallet.(builtInWallet); is && errors.Is(err, walleterrors.DoubleSpend) {
 		contract := tx.TxIn[0].PreviousOutPoint
 		dcr.relayedRefunds.Store(newOutPoint(&contract.Hash, contract.Index), tx)
 		relayErr := w.relay(dcr.ctx, tx)
@@ -4251,11 +4434,11 @@ func inputOf(tx *wire.MsgTx, out outPoint) int {
 // not mined, or nil. It is not on record if we stopped after its send, and the wallet
 // refuses a second one. Any other pending spend of the contract is dropped.
 func (dcr *ExchangeWallet) pendingRefund(contractOut outPoint, contract []byte) (*wire.MsgTx, error) {
-	w, is := dcr.wallet.(refundPeers)
+	w, is := dcr.wallet.(builtInWallet)
 	if !is {
 		return nil, nil // over RPC, the wallet does not list them
 	}
-	spends, err := w.unminedSpends(dcr.ctx, contractOut)
+	spends, _, err := w.contractSpends(dcr.ctx, []outPoint{contractOut}, time.Now())
 	if err != nil { // the wallet may take ours all the same
 		dcr.log.Errorf("Error reading the pending transactions: %v", err)
 		return nil, nil
@@ -4277,14 +4460,15 @@ func (dcr *ExchangeWallet) pendingRefund(contractOut outPoint, contract []byte) 
 	return nil, nil
 }
 
-// checkSpend runs the script of an input that spends the contract.
+// checkSpend runs the script of an input that spends the contract, by the rules of
+// the nodes' mempools.
 func (dcr *ExchangeWallet) checkSpend(tx *wire.MsgTx, in int, contract []byte) error {
 	scriptAddr, err := stdaddr.NewAddressScriptHashV0(contract, dcr.chainParams)
 	if err != nil {
 		return err
 	}
 	version, pkScript := scriptAddr.PaymentScript()
-	vm, err := txscript.NewEngine(pkScript, tx, in, txscript.ScriptVerifyCheckLockTimeVerify|txscript.ScriptVerifySHA256, version, nil)
+	vm, err := txscript.NewEngine(pkScript, tx, in, txscript.ScriptVerifyCheckLockTimeVerify|txscript.ScriptVerifySHA256|txscript.ScriptVerifyCleanStack, version, nil)
 	if err != nil {
 		return err
 	}
@@ -7504,7 +7688,9 @@ func (dcr *ExchangeWallet) TxHistory(n int, refID *string, past bool) ([]*asset.
 // watches for is a transaction that we can find but has been sitting in the
 // mempool for a long time. That is only a warning, but once the lock time of the
 // contract has passed, the contract is looked at in each new block, as the
-// transaction may have lost to a refund, which the wallet does not pick up on.
+// transaction may have lost to a refund, which the wallet does not pick up on, or
+// to another redeem of ours, which is then returned. A redeem of several contracts
+// is looked at before that, too: a refund of one keeps the others from being mined.
 // In both situations the error is asset.ErrSwapRefunded if the contract was
 // refunded. In the second one the wallet is first told to abandon the
 // transaction, as it refuses another redeem of a contract while it has one. This
@@ -7568,39 +7754,45 @@ func (dcr *ExchangeWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset
 			}
 			// Will hit this if bisonw was restarted with an actively
 			// redeeming swap.
-			dcr.mempoolRedeemsMtx.Lock()
-			dcr.mempoolRedeems[secretHash] = &mempoolRedeem{txHash: *txHash, firstSeen: time.Now()}
-			dcr.mempoolRedeemsMtx.Unlock()
+			dcr.watchRedeem(redemption, txHash)
 		}
 		if tx.Confirmations >= requiredRedeemConfirms {
 			deleteMempoolRedeem = true
 		}
-		// The wallet can keep a redeem that lost to a refund.
-		if tx.Confirmations == 0 && time.Now().After(redemption.Spends.Expiration) && dcr.contractCheckDue(secretHash) {
-			_, _, _, err := dcr.contractSpender(redemption.Spends)
-			if errors.Is(err, asset.ErrSwapRefunded) {
-				abandonErr := dcr.wallet.AbandonTransaction(dcr.ctx, txHash)
-				if abandonErr == nil {
-					deleteMempoolRedeem = true
-					return nil, fmt.Errorf("redemption transaction %s is not mined: %w", txHash, err)
-				}
-				dcr.log.Errorf("Contract of redemption transaction %s was refunded, but the transaction cannot be abandoned: %v", txHash, abandonErr)
-			} else if err != nil {
-				dcr.log.Debugf("Contract of unmined redemption transaction %s not checked: %v", txHash, err)
+		// The wallet can keep a redeem that lost to another spend of a contract.
+		var lost bool
+		if tx.Confirmations == 0 {
+			lost, err = dcr.redeemLost(tx.MsgTx, redemption.Spends, secretHash)
+			if err != nil && !lost {
+				dcr.log.Debugf("Contracts of unmined redemption transaction %s not checked: %v", txHash, err)
 			}
 		}
-		return &asset.ConfirmRedemptionStatus{
-			Confs:  uint64(tx.Confirmations),
-			Req:    requiredRedeemConfirms,
-			CoinID: coinID,
-		}, nil
+		if lost {
+			abandonErr := dcr.wallet.AbandonTransaction(dcr.ctx, txHash)
+			if abandonErr != nil {
+				dcr.log.Errorf("Redemption transaction %s can not be mined, but cannot be abandoned: %v", txHash, abandonErr)
+				lost = false
+			} else if err != nil {
+				deleteMempoolRedeem = true
+				return nil, fmt.Errorf("redemption transaction %s is not mined: %w", txHash, err)
+			}
+		}
+		if !lost {
+			return &asset.ConfirmRedemptionStatus{
+				Confs:  uint64(tx.Confirmations),
+				Req:    requiredRedeemConfirms,
+				CoinID: coinID,
+			}, nil
+		}
 	}
 
 	// Redemption transaction is missing from the point of view of our wallet!
 	// Unlikely, but possible it was redeemed by another transaction, or
 	// refunded. Check if the contract is still an unspent output.
 
-	op, spendTx, confs, err := dcr.contractSpender(redemption.Spends)
+	ctx, cancel := dcr.spentCheckContext()
+	defer cancel()
+	op, spendTx, confs, err := dcr.contractSpender(ctx, redemption.Spends)
 	if err != nil {
 		deleteMempoolRedeem = errors.Is(err, asset.ErrSwapRefunded)
 		return nil, err
@@ -7612,9 +7804,7 @@ func (dcr *ExchangeWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset
 				continue
 			}
 			if confs < requiredRedeemConfirms {
-				dcr.mempoolRedeemsMtx.Lock()
-				dcr.mempoolRedeems[secretHash] = &mempoolRedeem{txHash: spendHash, firstSeen: time.Now()}
-				dcr.mempoolRedeemsMtx.Unlock()
+				dcr.watchRedeem(redemption, &spendHash)
 			} else {
 				deleteMempoolRedeem = true
 			}
@@ -7636,26 +7826,53 @@ func (dcr *ExchangeWallet) ConfirmRedemption(coinID dex.Bytes, redemption *asset
 		Redemptions:   []*asset.Redemption{redemption},
 		FeeSuggestion: feeSuggestion,
 	}
-	_, coin, _, err := dcr.Redeem(form)
+	coinIDs, _, _, err := dcr.Redeem(form)
 	if err != nil {
 		return nil, fmt.Errorf("unable to re-redeem %s: %w", redemption.Spends.Coin.ID(), err)
 	}
 
-	coinID = coin.ID()
-	newRedeemHash, _, err := decodeCoinID(coinID)
-	if err != nil {
-		return nil, err
-	}
-
-	dcr.mempoolRedeemsMtx.Lock()
-	dcr.mempoolRedeems[secretHash] = &mempoolRedeem{txHash: *newRedeemHash, firstSeen: time.Now()}
-	dcr.mempoolRedeemsMtx.Unlock()
-
 	return &asset.ConfirmRedemptionStatus{
 		Confs:  0,
 		Req:    requiredRedeemConfirms,
-		CoinID: coinID,
+		CoinID: coinIDs[0],
 	}, nil
+}
+
+// redeemLost is true if an unmined redemption of ours can not be mined, with
+// asset.ErrSwapRefunded if the contract itself was refunded. The chain is looked at once
+// in each new block, and only after the contract's lock time or for several contracts.
+func (dcr *ExchangeWallet) redeemLost(tx *wire.MsgTx, contract *asset.AuditInfo, secretHash [32]byte) (bool, error) {
+	swapHash, vout, err := decodeCoinID(contract.Coin.ID())
+	if err != nil {
+		return false, err
+	}
+	op := newOutPoint(swapHash, vout)
+	_, builtIn := dcr.wallet.(builtInWallet)
+	if builtIn {
+		if in := inputOf(tx, op); in >= 0 && !dcr.isRedeem(tx, in, contract) {
+			return true, nil
+		}
+	}
+	expired, several := time.Now().After(contract.Expiration), builtIn && len(tx.TxIn) > 1
+	if !expired && !several || !dcr.contractCheckDue(secretHash) {
+		return false, nil
+	}
+	end := time.Now().Add(confCheckTimeout) // for the other contracts, so a slow look at this one leaves them for the next block
+	if expired {
+		ctx, cancel := dcr.spentCheckContext()
+		defer cancel()
+		_, spendTx, _, err := dcr.contractSpender(ctx, contract)
+		if err != nil {
+			return errors.Is(err, asset.ErrSwapRefunded), err
+		}
+		if spendTx != nil {
+			return spendTx.TxHash() != *tx.CachedTxHash(), nil
+		}
+	}
+	if !several {
+		return false, nil
+	}
+	return dcr.lostRedeem(tx, map[outPoint]*asset.AuditInfo{op: contract}, end)
 }
 
 // contractCheckDue is true if there is a new last block since the last call for
@@ -7673,9 +7890,9 @@ func (dcr *ExchangeWallet) contractCheckDue(secretHash [32]byte) bool {
 }
 
 // spentCheckContext limits a search to spentCheckTimeout, but not with an RPC wallet:
-// its filter reads obey the limit, and the scan for a contract's block begins again
-// each time, so after a long time off it might never end. The other wallets' reads
-// ignore the limit, so each block that the scan has to fetch has all of it again.
+// its filter reads obey the limit, so after a long time off a search might need many
+// calls. The other wallets' reads ignore the limit, so each block that the scan has to
+// fetch has all of it again.
 func (dcr *ExchangeWallet) spentCheckContext() (context.Context, context.CancelFunc) {
 	if _, is := dcr.wallet.(*rpcWallet); is {
 		return context.WithCancel(dcr.ctx)
@@ -7687,7 +7904,7 @@ func (dcr *ExchangeWallet) spentCheckContext() (context.Context, context.CancelF
 // contractSpender returns the redeem of a contract and its confirmations, or no
 // transaction if the contract is unspent. The error is asset.ErrSwapRefunded if
 // a refund has requiredRedeemConfirms.
-func (dcr *ExchangeWallet) contractSpender(contract *asset.AuditInfo) (op outPoint, spendTx *wire.MsgTx, confs uint64, err error) {
+func (dcr *ExchangeWallet) contractSpender(ctx context.Context, contract *asset.AuditInfo) (op outPoint, spendTx *wire.MsgTx, confs uint64, err error) {
 	swapHash, vout, err := decodeCoinID(contract.Coin.ID())
 	if err != nil {
 		return op, nil, 0, err
@@ -7705,8 +7922,6 @@ func (dcr *ExchangeWallet) contractSpender(contract *asset.AuditInfo) (op outPoi
 	}
 
 	// First find the block containing the output itself.
-	ctx, cancel := dcr.spentCheckContext()
-	defer cancel()
 	outFound, _, err := dcr.findContractOutput(ctx, op, contract.Contract, contract.Expiration)
 	if err != nil {
 		return op, nil, 0, err // possibly the contract is still in mempool
