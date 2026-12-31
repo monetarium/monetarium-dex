@@ -560,8 +560,9 @@ step 1's refusal names a screen that is not there.
   applies:
   1. `SwapRefunded`'s line (below).
   2. The user's refund: "Refund sent, waiting for confirmation" while the match is active, which
-     only a taker's is, since the maker's redeem can still beat it
-     ([`client/core/trade.go:3841-3844`][dex:client/core/trade.go:3841-3844]); else "Refunded", or
+     a taker's is, since the maker's redeem can still beat it
+     ([`client/core/trade.go:3841-3844`][dex:client/core/trade.go:3841-3844]), and any refund sent
+     while the user's swap was not known to be mined; else "Refunded", or
      `RefundNotConfirmed`'s line (below).
   3. The user's redeem: "Redeem confirmed" once it is, else for a maker "Complete" once the taker's
      redeem is on record (`CounterRedeem`; core's status says `MatchComplete` before that), else

@@ -526,8 +526,8 @@ func MatchIsActive(match *order.UserMatch, proof *MatchProof) bool {
 		return false
 	}
 
-	// Refunded matches are inactive regardless of status, once the refund cannot
-	// lose to the maker's redemption any more.
+	// Refunded matches are inactive regardless of status, once the refund is not
+	// watched any more.
 	if len(proof.RefundCoin) > 0 {
 		return proof.RefundUnconfirmed
 	}
@@ -639,8 +639,9 @@ type MatchProof struct {
 	// RedemptionFeeConfirmed indicate the fees for this match have been
 	// confirmed and the value added to the trade.
 	RedemptionFeeConfirmed bool
-	// RefundUnconfirmed is true while the taker's refund, sent as RefundCoin,
-	// has no confirmation yet and may lose to the maker's redemption. It is not
+	// RefundUnconfirmed is true while a refund, sent as RefundCoin, has no
+	// confirmation yet and is watched: a taker's, which may lose to the maker's
+	// redemption, or one of a swap that was not known to be mined. It is not
 	// part of Encode: the DB stores it under a key of its own.
 	RefundUnconfirmed bool
 
