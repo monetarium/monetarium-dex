@@ -38,9 +38,11 @@ func newTEndedSyncer() *tEndedSyncer {
 
 func (s *tEndedSyncer) wait(ctx context.Context) error {
 	s.calls++
-	s.begun <- struct{}{}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute) // as the wallet's peers do
+	// As the wallet's peers do. Made after the syncer has ended, it would have the
+	// syncer's error, so it comes before the test is told.
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
+	s.begun <- struct{}{}
 	<-ctx.Done()
 	return ctx.Err()
 }
