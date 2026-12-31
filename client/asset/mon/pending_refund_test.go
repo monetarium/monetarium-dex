@@ -82,6 +82,9 @@ func TestContractSpends(t *testing.T) {
 	if err != nil || len(pending) != 1 || pending[0].TxOut[0].Value != 1 || len(mined) != 1 || mined[0].TxOut[0].Value != 2 {
 		t.Errorf("%d pending spends, %d mined, error %v", len(pending), len(mined), err)
 	}
+	if want := header(since).BlockHash(); dcrw.mainchainAsked != want {
+		t.Errorf("asked if block %s is in the chain, not %s", dcrw.mainchainAsked, want)
+	}
 	for what, is := range map[string]*bool{"disapproved": &dcrw.mainchainInvalidated, "not in the chain any more": &dcrw.mainchainDontHave} {
 		*is = true
 		if pending, mined, err := ew.wallet.(builtInWallet).contractSpends(tCtx, []outPoint{out}, since); err != nil || len(pending) != 1 || len(mined) != 0 {
@@ -215,17 +218,20 @@ func TestPendingRefund(t *testing.T) {
 			refund := spend(ours, nil, lockTime, acct)
 			otherRefund := spend(theirs, nil, lockTime, acct)
 			otherRefund.TxIn[0], otherRefund.TxIn[1] = otherRefund.TxIn[1], otherRefund.TxIn[0] // as ours has it
+			refused := spend(ours, nil, lockTime, acct)
+			refused.TxIn[1].SignatureScript = append([]byte{txscript.OP_1}, refused.TxIn[1].SignatureScript...)
 			for what, tx := range map[string]*wire.MsgTx{
 				"a redemption with a later lock time":       spend(theirs, secret, time.Now().Add(time.Hour).Unix(), acct),
 				"a redemption that pays another account":    spend(theirs, secret, lockTime, 0),
 				"a redemption that pays the wallet nothing": spend(theirs, secret, lockTime, noAcct),
 				"a refund that is not ours":                 otherRefund,
 				"a redemption with one more output":         mixed,
+				"a refund that the nodes refuse":            refused,
 			} {
 				if err := w.AddTransaction(tCtx, tx, nil); err != nil || !has(tx) {
 					t.Fatalf("%s is not in the wallet: %v", what, err)
 				}
-				if err := ew.checkSpend(tx, inputOf(tx, out), contract); (err == nil) == (tx == otherRefund || tx == mixed) {
+				if err := ew.checkSpend(tx, inputOf(tx, out), contract); (err == nil) == (tx == otherRefund || tx == mixed || tx == refused) {
 					t.Errorf("%s: %v", what, err)
 				}
 				if w.AddTransaction(tCtx, refund, nil) == nil {

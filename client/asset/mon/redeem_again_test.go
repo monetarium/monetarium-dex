@@ -577,6 +577,7 @@ func TestRedeemPair(t *testing.T) {
 		height  int64
 		noBlock bool
 		broken  bool // the first input
+		notSwap bool // what the first input spends
 		dropErr error
 		dropped bool
 	}{
@@ -588,6 +589,7 @@ func TestRedeemPair(t *testing.T) {
 		{name: "redeemed on its own", spender: "redeem", height: tip, dropped: true},
 		{name: "mined itself", spender: "pair", height: tip},
 		{name: "wrong signature", broken: true, dropped: true},
+		{name: "not a swap", notSwap: true, dropped: true},
 	} {
 		for how, call := range map[string]func(r *tRedeemRig, pair dex.Bytes) (dex.Bytes, error){
 			"Redeem": func(r *tRedeemRig, _ dex.Bytes) (dex.Bytes, error) {
@@ -613,6 +615,9 @@ func TestRedeemPair(t *testing.T) {
 					pair, single := r.made(0, 1), r.made(0)
 					if tt.broken {
 						pair.TxIn[0].SignatureScript = r.spend(0, 0).TxIn[0].SignatureScript
+					}
+					if tt.notSwap {
+						pair.TxIn[0].SignatureScript = []byte{txscript.OP_DATA_1, txscript.OP_1}
 					}
 					r.mine(map[int64]*wire.MsgTx{5: r.swaps[0], 6: r.swaps[1], tt.height: map[string]*wire.MsgTx{
 						"refund": r.spend(0, lockTime.Unix()), "redeem": single, "pair": pair}[tt.spender]})

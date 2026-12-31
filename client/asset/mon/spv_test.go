@@ -70,6 +70,7 @@ type tDcrWallet struct {
 	blockHeader          map[chainhash.Hash]*wire.BlockHeader
 	blockHeaderErr       map[chainhash.Hash]error
 	mainchainDontHave    bool
+	mainchainAsked       chainhash.Hash
 	mainchainInvalidated bool
 	mainchainErr         error
 	mainchainErrOnce     bool
@@ -204,6 +205,7 @@ func (w *tDcrWallet) BlockHeader(ctx context.Context, blockHash *chainhash.Hash)
 }
 
 func (w *tDcrWallet) BlockInMainChain(ctx context.Context, hash *chainhash.Hash) (haveBlock, invalidated bool, err error) {
+	w.mainchainAsked = *hash
 	err = w.mainchainErr
 	if w.mainchainErrOnce {
 		w.mainchainErr = nil
