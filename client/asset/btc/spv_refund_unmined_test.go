@@ -119,9 +119,14 @@ func TestRefundUnminedSwap(t *testing.T) {
 	}
 	other, redeem, otherID := redeemed(2, payTo(t, r.addr))
 	theirs, theirRedeem, theirsID := redeemed(3, []byte{txscript.OP_TRUE})
+	// Two that pay to us, too: one beside an input with as many items as a refund's, and one without a witness, as BCH's.
+	beside, besideRedeem, besideID := redeemed(4, payTo(t, r.addr))
+	besideRedeem.TxIn = append([]*wire.TxIn{wire.NewTxIn(&wire.OutPoint{Index: 1}, nil, refund.TxIn[0].Witness)}, besideRedeem.TxIn...)
+	noWitness, noWitnessRedeem, noWitnessID := redeemed(5, payTo(t, r.addr))
+	noWitnessRedeem.TxIn[0].Witness, noWitnessRedeem.TxIn[0].SignatureScript = nil, encode.RandomBytes(200)
 	r.w.Stop()
 	r.spent = append(r.spent, pkScript)
-	r.mine(swap, refund, other, redeem, theirs, theirRedeem)
+	r.mine(swap, refund, other, redeem, theirs, theirRedeem, beside, besideRedeem, noWitness, noWitnessRedeem)
 	r.start()
 	r.sync()
 	w, node = r.driver()
@@ -131,8 +136,14 @@ func TestRefundUnminedSwap(t *testing.T) {
 	if again, err := w.Refund(swapID, contract, 0); err != nil || string(again) != string(id) {
 		t.Errorf("once the refund is mined: refund %x, error %v, want %x", again, err, id)
 	}
-	if _, err := w.Refund(otherID, contract, 0); !errors.Is(err, asset.CoinNotFoundError) || r.height(redeem) < 0 {
-		t.Errorf("redeemed: error %v, redemption at %d", err, r.height(redeem))
+	for _, tt := range []struct {
+		name   string
+		swapID []byte
+		redeem *wire.MsgTx
+	}{{"redeemed", otherID, redeem}, {"redeemed beside another input", besideID, besideRedeem}, {"redeemed without a witness", noWitnessID, noWitnessRedeem}} {
+		if _, err := w.Refund(tt.swapID, contract, 0); !errors.Is(err, asset.CoinNotFoundError) || r.height(tt.redeem) < 0 {
+			t.Errorf("%s: error %v, redemption at %d", tt.name, err, r.height(tt.redeem))
+		}
 	}
 	if _, err := w.Refund(theirsID, contract, 0); !errors.Is(err, asset.CoinNotFoundError) {
 		t.Errorf("redeemed to them alone: error %v", err)

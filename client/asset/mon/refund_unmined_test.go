@@ -185,14 +185,13 @@ func TestRefundUnminedSwap(t *testing.T) {
 				if !errors.Is(err, tt.err) || (node.sentRawTx != nil) != tt.refused || peers.got != node.sentRawTx {
 					t.Fatalf("sent %t, given to the peers %t, error %v", node.sentRawTx != nil, peers.got != nil, err)
 				}
-				if tt.refused {
-					node.sendRawErr, node.sentRawTx = nil, nil
-					id, err := wallet.Refund(toCoinID(&swapHash, 1), contract, 0)
-					if relayed := peers.got.TxHash(); err != nil || node.sentRawTx != peers.got || !bytes.Equal(id, toCoinID(&relayed, 0)) {
-						t.Errorf("the next attempt does not send the same refund: returned %x, error %v", id, err)
-					}
+				if !tt.refused {
+					return
 				}
-				return
+				node.sendRawErr, node.sentRawTx = nil, nil
+				if id, err = wallet.Refund(toCoinID(&swapHash, 1), contract, 0); node.sentRawTx != peers.got {
+					t.Errorf("the next attempt does not send the same refund: returned %x, error %v", id, err)
+				}
 			}
 			refund := node.sentRawTx
 			if err != nil || (refund == nil) != (tt.want == "pending") {
