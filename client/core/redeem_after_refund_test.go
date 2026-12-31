@@ -607,13 +607,18 @@ func TestSearchWalletNotConnected(t *testing.T) {
 	}
 }
 
-// TestMakersRefundNotWatched checks that a maker's refund ends the match, since
-// nobody else has the secret.
+// TestMakersRefundNotWatched checks that a maker's refund of a mined swap ends the
+// match, since nobody else has the secret.
 func TestMakersRefundNotWatched(t *testing.T) {
 	a := newTAudit(t, order.Maker, order.MakerSwapCast)
 	a.from.contractExpired = true
 	a.from.refundCoin = encode.RandomBytes(36)
+	a.from.setConfs(dex.Bytes(a.match.MetaData.Proof.MakerSwap), 1, nil)
+	feed := a.rig.core.NotificationFeed()
 	a.tick(t)
+	if note := refundedNote(feed); note == nil || note.Subject() != originLocale[TopicMatchesRefunded].subject.T {
+		t.Errorf("note %v", note)
+	}
 	if proof := &a.match.MetaData.Proof; len(proof.RefundCoin) == 0 || proof.RefundUnconfirmed || a.tracker.matchIsActive(a.match) {
 		t.Errorf("refund %x, watched %t, active %t", proof.RefundCoin, proof.RefundUnconfirmed, a.tracker.matchIsActive(a.match))
 	}

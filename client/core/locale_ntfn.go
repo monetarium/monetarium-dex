@@ -181,6 +181,10 @@ var originLocale = map[Topic]*translation{
 		subject:  intl.Translation{T: "Matches Refunded"},
 		template: intl.Translation{T: "Refunded %s %s on order %s", Notes: "args: [qty, ticker, token]"},
 	},
+	TopicRefundSent: {
+		subject:  intl.Translation{T: "Refund Sent"},
+		template: intl.Translation{T: "Sent a refund of %s %s on order %s. It is not final until your swap and the refund are mined.", Notes: "args: [qty, ticker, token]"},
+	},
 	TopicMatchRevoked: {
 		subject:  intl.Translation{T: "Match revoked"},
 		template: intl.Translation{T: "Match %s has been revoked", Notes: "args: [match ID token]"},
