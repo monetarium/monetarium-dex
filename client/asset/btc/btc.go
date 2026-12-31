@@ -31,6 +31,7 @@ import (
 	"decred.org/dcrdex/dex/config"
 	"decred.org/dcrdex/dex/dexnet"
 	dexbtc "decred.org/dcrdex/dex/networks/btc"
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcjson"
@@ -4335,6 +4336,8 @@ func (btc *baseWallet) AuditContract(coinID, contract, txData dex.Bytes, rebroad
 		Contract:   contract,
 		SecretHash: secretHash,
 		Expiration: time.Unix(int64(stamp), 0).UTC(),
+
+		MaybeImmature: tx == nil || blockchain.IsCoinBaseTx(tx),
 	}, nil
 }
 

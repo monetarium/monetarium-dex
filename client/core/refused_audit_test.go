@@ -104,6 +104,7 @@ func TestRefusedAudit(t *testing.T) {
 		{"other address", false, func(info *asset.AuditInfo) { info.Recipient = "another address" }},
 		{"low value", false, func(info *asset.AuditInfo) { info.Coin = &tCoin{id: info.Coin.ID(), val: info.Coin.Value() - 1} }},
 		{"early lock time", false, func(info *asset.AuditInfo) { info.Expiration = info.Expiration.Add(-time.Minute) }},
+		{"immature output", false, func(info *asset.AuditInfo) { info.MaybeImmature = true }},
 		{"other secret hash", true, func(info *asset.AuditInfo) { info.SecretHash = encode.RandomBytes(32) }},
 	} {
 		for _, side := range []order.MatchSide{order.Taker, order.Maker} {
@@ -414,5 +415,35 @@ func TestNoWaitForTxData(t *testing.T) {
 				t.Errorf("revoked %t, %d waits", a.match.MetaData.Proof.SelfRevoked, a.match.txDataWaits)
 			}
 		})
+	}
+}
+
+// TestImmatureContractAfterRestart checks that a restart does not keep us from
+// redeeming a contract that was audited before, though the wallet reports that it
+// may be immature, also if the wallet does not find it at once.
+func TestImmatureContractAfterRestart(t *testing.T) {
+	for _, failures := range []int32{0, 1} {
+		a := newTAudit(t, order.Taker, order.MakerRedeemed)
+		a.store(t)
+		info := *a.to.auditInfo
+		info.MaybeImmature = true
+		a.to.auditInfo = &info
+		w := &tLateAuditWallet{TXCWallet: a.to, err: errors.New("test error")}
+		w.left.Store(failures)
+		a.tracker.wallets.toWallet.Wallet = w
+		a.tracker = a.restart(t)
+		a.match = a.tracker.matches[a.match.MatchID]
+		a.match.counterSwap, a.tracker.readyToTick = nil, false
+		running := auditsRunning()
+		if !a.rig.core.resumeTrade(a.tracker, a.rig.crypter, make(map[uint32]bool), make(assetMap)) {
+			t.Fatal("not resumed")
+		}
+		waitForAudits(t, running)
+		a.tracker.mtx.Lock()
+		a.tracker.readyToTick = true
+		a.tracker.mtx.Unlock()
+		if !a.tickUntil(t, func() bool { return a.to.redeemCounter == 1 }) {
+			t.Fatalf("%d failures: %d redemptions, want 1: %s", failures, a.to.redeemCounter, a.state())
+		}
 	}
 }
