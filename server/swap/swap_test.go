@@ -299,6 +299,14 @@ type TStorage struct {
 	fatalMtx sync.RWMutex
 	fatal    chan struct{}
 	fatalErr error
+
+	mtx     sync.Mutex
+	matches map[order.MatchID]*order.Match
+	swaps   map[order.MatchID][2][]byte // coin IDs of the maker's and the taker's
+	// lookupHook runs after a lookup has read, before it returns.
+	lookupHook func(context.Context) error
+	// storeHook runs before a swap is stored. Its error is that of the store.
+	storeHook func(order.MatchID) error
 }
 
 func (ts *TStorage) LastErr() error {
@@ -328,7 +336,16 @@ func (ts *TStorage) Order(oid order.OrderID, base, quote uint32) (order.Order, o
 }
 func (ts *TStorage) CancelOrder(*order.LimitOrder) error      { return nil }
 func (ts *TStorage) ActiveSwaps() ([]*db.SwapDataFull, error) { return nil, nil }
-func (ts *TStorage) InsertMatch(match *order.Match) error     { return nil }
+func (ts *TStorage) InsertMatch(match *order.Match) error {
+	ts.mtx.Lock()
+	defer ts.mtx.Unlock()
+	if ts.matches == nil {
+		ts.matches = make(map[order.MatchID]*order.Match)
+		ts.swaps = make(map[order.MatchID][2][]byte)
+	}
+	ts.matches[match.ID()] = match
+	return nil
+}
 func (ts *TStorage) SwapData(mid db.MarketMatchID) (order.MatchStatus, *db.SwapData, error) {
 	return 0, nil, nil
 }
@@ -336,11 +353,46 @@ func (ts *TStorage) SaveMatchAckSigA(mid db.MarketMatchID, sig []byte) error { r
 func (ts *TStorage) SaveMatchAckSigB(mid db.MarketMatchID, sig []byte) error { return nil }
 
 // Contract data.
+func (ts *TStorage) OtherMatchHasSwap(ctx context.Context, user account.AccountID, coinID []byte, mid order.MatchID) (found bool, err error) {
+	ts.mtx.Lock()
+	for id, coins := range ts.swaps {
+		match := ts.matches[id]
+		found = found || id != mid && (match.Taker.User() == user && bytes.Equal(coins[0], coinID) ||
+			match.Maker.User() == user && bytes.Equal(coins[1], coinID))
+	}
+	hook := ts.lookupHook
+	ts.mtx.Unlock()
+	if hook != nil {
+		err = hook(ctx)
+	}
+	return found, err
+}
+func (ts *TStorage) setLookupHook(hook func(context.Context) error) {
+	ts.mtx.Lock()
+	defer ts.mtx.Unlock()
+	ts.lookupHook = hook
+}
 func (ts *TStorage) SaveContractA(mid db.MarketMatchID, contract []byte, coinID []byte, timestamp int64) error {
+	if ts.storeHook != nil {
+		if err := ts.storeHook(mid.MatchID); err != nil {
+			return err
+		}
+	}
+	ts.mtx.Lock()
+	defer ts.mtx.Unlock()
+	ts.swaps[mid.MatchID] = [2][]byte{coinID, ts.swaps[mid.MatchID][1]}
 	return nil
 }
 func (ts *TStorage) SaveAuditAckSigB(mid db.MarketMatchID, sig []byte) error { return nil }
 func (ts *TStorage) SaveContractB(mid db.MarketMatchID, contract []byte, coinID []byte, timestamp int64) error {
+	if ts.storeHook != nil {
+		if err := ts.storeHook(mid.MatchID); err != nil {
+			return err
+		}
+	}
+	ts.mtx.Lock()
+	defer ts.mtx.Unlock()
+	ts.swaps[mid.MatchID] = [2][]byte{ts.swaps[mid.MatchID][0], coinID}
 	return nil
 }
 func (ts *TStorage) SaveAuditAckSigA(mid db.MarketMatchID, sig []byte) error { return nil }
@@ -843,6 +895,8 @@ func (rig *testRig) sendSwap(user *tUser, oid order.OrderID, recipient string) (
 	swap := tNewSwap(matchInfo, oid, recipient, user)
 	if isQuoteSwap(user, matchInfo.match) {
 		rig.xyzNode.setContract(swap.coin, false)
+	} else if matchInfo.match.Maker.BaseAsset == ACCTID {
+		rig.acctNode.setContract(swap.coin, false)
 	} else {
 		rig.abcNode.setContract(swap.coin, false)
 	}
@@ -1332,6 +1386,8 @@ var (
 	tValSpoofer       uint64 = 1
 	tRecipientSpoofer        = ""
 	tLockTimeSpoofer  time.Time
+	tContractSpoofer  = ""
+	tCoinIDSpoofer    []byte
 )
 
 func tNewSwap(matchInfo *tMatch, oid order.OrderID, recipient string, user *tUser) *tSwap {
@@ -1340,6 +1396,9 @@ func tNewSwap(matchInfo *tMatch, oid order.OrderID, recipient string, user *tUse
 		auditVal = matcher.BaseToQuote(matchInfo.rate, matchInfo.qty)
 	}
 	coinID := randBytes(36)
+	if tCoinIDSpoofer != nil {
+		coinID = tCoinIDSpoofer
+	}
 	coin := &TCoin{
 		feeRate:   1,
 		confs:     tConfsSpoofer,
@@ -1364,6 +1423,9 @@ func tNewSwap(matchInfo *tMatch, oid order.OrderID, recipient string, user *tUse
 	}
 
 	script := "01234567" + user.sigHex
+	if tContractSpoofer != "" {
+		script = tContractSpoofer
+	}
 	req, _ := msgjson.NewRequest(nextID(), msgjson.InitRoute, &msgjson.Init{
 		OrderID: oid[:],
 		MatchID: matchInfo.matchID[:],
@@ -2026,6 +2088,414 @@ func TestMalformedSwap(t *testing.T) {
 	// Works with low fee, but now a confirmation.
 	tConfsSpoofer = 1
 	ensureNilErr(rig.sendSwap_maker(true))
+}
+
+// TestSwapOfOtherMatch checks that a coin that is the swap of one match is
+// refused for another match of the user it pays.
+func TestSwapOfOtherMatch(t *testing.T) {
+	defer func() { tCoinIDSpoofer, tContractSpoofer = nil, "" }()
+
+	if swapLookupTimeout != 10*time.Second {
+		t.Errorf("time limit of a lookup is %v, wanted 10s", swapLookupTimeout)
+	}
+	if n := maxSwapLookups; n != 4 {
+		t.Errorf("%d lookups may run at once, wanted 4", n)
+	}
+
+	const qty = uint64(1e8)
+	newMatch := func(maker, taker *tUser, base uint32, qty uint64) *tMatchSet {
+		rate := uint64(1e8)
+		makerOrder, takerOrder := limitLimitPair(qty, qty, rate, rate, maker, taker, true)
+		makerOrder.BaseAsset, takerOrder.BaseAsset = base, base
+		return new(tMatchSet).add(tMatchInfo(maker, taker, qty, rate, makerOrder, takerOrder))
+	}
+	// newRig starts a swapper with the given matches at their first step.
+	newRig := func(t *testing.T, sets ...*tMatchSet) *testRig {
+		rig, cleanup := tNewTestRig(nil)
+		t.Cleanup(cleanup)
+		rig.auth.swapReceived = make(chan struct{}, 16) // more than any test gets
+		for _, set := range sets {
+			rig.swapper.Negotiate([]*order.MatchSet{set.matchSet})
+		}
+		return rig
+	}
+	// makersTurn has the maker swap, after which the taker can.
+	makersTurn := func(t *testing.T, rig *testRig, set *tMatchSet) {
+		t.Helper()
+		rig.matchInfo = set.matchInfos[0]
+		tCoinIDSpoofer, tContractSpoofer = nil, ""
+		makeEnsureNilErr(t)(rig.sendSwap_maker(true))
+	}
+	// report reports a swap without waiting for the response.
+	report := func(t *testing.T, rig *testRig, set *tMatchSet, byMaker bool, coinID []byte, contract string) *tUser {
+		t.Helper()
+		ensureNilErr := makeEnsureNilErr(t)
+		rig.matchInfo = set.matchInfos[0]
+		tCoinIDSpoofer, tContractSpoofer = coinID, contract
+		if byMaker {
+			ensureNilErr(rig.sendSwap_maker(false))
+			return rig.matchInfo.maker
+		}
+		ensureNilErr(rig.sendSwap_taker(false))
+		return rig.matchInfo.taker
+	}
+	// send is report, for the taker after a swap of the maker.
+	send := func(t *testing.T, rig *testRig, set *tMatchSet, byMaker bool, coinID []byte, contract string) *tUser {
+		t.Helper()
+		if !byMaker {
+			makersTurn(t, rig, set)
+		}
+		return report(t, rig, set, byMaker, coinID, contract)
+	}
+	received := func(t *testing.T, rig *testRig) {
+		t.Helper()
+		makeEnsureNilErr(t)(rig.waitChans("response to init", rig.auth.swapReceived))
+	}
+	// answer waits for the response to the user. Unlike received, it is for several
+	// reports at once: the channel is only signaled for the last request ID.
+	answer := func(t *testing.T, rig *testRig, user *tUser) *msgjson.ResponsePayload {
+		t.Helper()
+		for range 200 {
+			if _, resp := rig.auth.popResp(user.acct); resp != nil {
+				return resp
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("no response for %s", user.lbl)
+		return nil
+	}
+	coin, coin2 := randBytes(36), randBytes(36)
+	const contract, contract2 = "0123456701", "0123456702"
+
+	// The payee is the taker of a match whose maker reports, or the maker of one
+	// whose taker reports.
+	for _, tt := range []struct {
+		name                        string
+		firstByMaker, secondByMaker bool
+		sameSender, firstEnded      bool
+		otherPayee                  bool
+		otherCoin, otherContract    bool
+		accountBased                bool
+		wantOK                      bool
+	}{
+		{name: "both by makers", firstByMaker: true, secondByMaker: true},
+		{name: "both by takers"},
+		{name: "maker then taker", firstByMaker: true},
+		{name: "taker then maker", secondByMaker: true},
+		{name: "one sender", firstByMaker: true, secondByMaker: true, sameSender: true},
+		{name: "first match ended", firstByMaker: true, secondByMaker: true, firstEnded: true},
+		{name: "another payee", firstByMaker: true, secondByMaker: true, otherPayee: true, wantOK: true},
+		{name: "own swap each", firstByMaker: true, secondByMaker: true, sameSender: true, otherCoin: true, otherContract: true, wantOK: true},
+		{name: "same contract in another coin", firstByMaker: true, secondByMaker: true, sameSender: true, otherCoin: true, wantOK: true},
+		{name: "account-based asset, one transaction", firstByMaker: true, secondByMaker: true, sameSender: true, otherContract: true, accountBased: true, wantOK: true},
+		{name: "UTXO side of an account-based pair", accountBased: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ensureNilErr := makeEnsureNilErr(t)
+			payee, sender := tNewUser("payee"), tNewUser("sender")
+			payee2, sender2 := payee, tNewUser("sender2")
+			if tt.sameSender {
+				sender2 = sender
+			}
+			if tt.otherPayee {
+				payee2 = tNewUser("payee2")
+			}
+			base := uint32(ABCID)
+			if tt.accountBased {
+				base = ACCTID
+			}
+			match := func(sender, payee *tUser, byMaker bool, qty uint64) *tMatchSet {
+				if byMaker {
+					return newMatch(sender, payee, base, qty)
+				}
+				return newMatch(payee, sender, base, qty)
+			}
+			// The quantities differ so that the matches do, also with the same users.
+			first := match(sender, payee, tt.firstByMaker, qty)
+			second := match(sender2, payee2, tt.secondByMaker, 2*qty)
+			rig := newRig(t, first, second)
+
+			user := send(t, rig, first, tt.firstByMaker, coin, contract)
+			received(t, rig)
+			ensureNilErr(rig.checkServerResponseSuccess(user))
+			if tt.firstEnded {
+				rig.swapper.matchMtx.Lock()
+				rig.swapper.deleteMatch(rig.swapper.matches[first.matchInfos[0].matchID])
+				rig.swapper.matchMtx.Unlock()
+			}
+
+			secondCoin, secondContract := coin, contract
+			if tt.otherCoin {
+				secondCoin = coin2
+			}
+			if tt.otherContract {
+				secondContract = contract2
+			}
+			user = send(t, rig, second, tt.secondByMaker, secondCoin, secondContract)
+			received(t, rig)
+			if tt.wantOK {
+				ensureNilErr(rig.checkServerResponseSuccess(user))
+				return
+			}
+			ensureNilErr(rig.checkServerResponseFail(user, msgjson.ContractError, "already the swap of another match"))
+			rig.storage.mtx.Lock()
+			for _, stored := range rig.storage.swaps[rig.matchInfo.matchID] {
+				if bytes.Equal(stored, coin) {
+					t.Error("the refused swap was stored")
+				}
+			}
+			rig.storage.mtx.Unlock()
+
+			// The match can go on with a swap of its own.
+			tCoinIDSpoofer = coin2
+			if tt.secondByMaker {
+				ensureNilErr(rig.sendSwap_maker(true))
+			} else {
+				ensureNilErr(rig.sendSwap_taker(true))
+			}
+		})
+	}
+
+	t.Run("same match again", func(t *testing.T) {
+		set := newMatch(tNewUser("maker"), tNewUser("taker"), ABCID, qty)
+		rig := newRig(t, set)
+		for range 2 {
+			maker := send(t, rig, set, true, coin, contract)
+			received(t, rig)
+			makeEnsureNilErr(t)(rig.checkServerResponseSuccess(maker))
+			// Rewind, so that the maker can report again.
+			tracker := rig.getTracker()
+			tracker.mtx.Lock()
+			tracker.Status = order.NewlyMatched
+			tracker.mtx.Unlock()
+		}
+	})
+
+	for _, tt := range []struct {
+		name    string
+		byMaker [2]bool
+	}{
+		{"two makers at once", [2]bool{true, true}},
+		{"two takers at once", [2]bool{false, false}},
+		{"maker and taker at once", [2]bool{true, false}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			payee := tNewUser("payee")
+			var sets []*tMatchSet
+			for i, byMaker := range tt.byMaker {
+				maker, taker := tNewUser(fmt.Sprint("sender", i)), payee
+				if !byMaker {
+					maker, taker = taker, maker
+				}
+				sets = append(sets, newMatch(maker, taker, ABCID, qty))
+			}
+			rig := newRig(t, sets...)
+			// Without the mutex, both would have read before either stores.
+			rig.storage.storeHook = func(order.MatchID) error {
+				time.Sleep(50 * time.Millisecond)
+				return nil
+			}
+			for i, byMaker := range tt.byMaker {
+				if !byMaker {
+					makersTurn(t, rig, sets[i])
+				}
+			}
+			rig.auth.swapReceived = nil
+			var users []*tUser
+			for i, byMaker := range tt.byMaker {
+				users = append(users, report(t, rig, sets[i], byMaker, coin, contract))
+			}
+			var oks, refused int
+			for _, user := range users {
+				switch resp := answer(t, rig, user); {
+				case resp.Error == nil:
+					oks++
+				case resp.Error.Code == msgjson.ContractError:
+					refused++
+				}
+			}
+			if oks != 1 || refused != 1 {
+				t.Fatalf("%d reports accepted and %d refused, wanted one each", oks, refused)
+			}
+		})
+	}
+
+	t.Run("store fails once", func(t *testing.T) {
+		set := newMatch(tNewUser("maker"), tNewUser("taker"), ABCID, qty)
+		rig := newRig(t, set)
+		var failed atomic.Bool
+		rig.storage.storeHook = func(order.MatchID) error {
+			if failed.CompareAndSwap(false, true) {
+				return errors.New("test error")
+			}
+			return nil
+		}
+		ensureNilErr := makeEnsureNilErr(t)
+		maker := send(t, rig, set, true, coin, contract)
+		received(t, rig)
+		ensureNilErr(rig.checkServerResponseFail(maker, msgjson.RPCInternalError))
+		// The same report is tried again.
+		received(t, rig)
+		ensureNilErr(rig.checkServerResponseSuccess(maker))
+	})
+
+	t.Run("another payee while stores hang", func(t *testing.T) {
+		// As many stores hang as lookups may run, and as many reports wait for the
+		// first of them.
+		payee := tNewUser("payee")
+		var hanging, waiting []*tMatchSet
+		for i := range maxSwapLookups {
+			hanging = append(hanging, newMatch(tNewUser(fmt.Sprint("hanging", i)), payee, ABCID, qty))
+			waiting = append(waiting, newMatch(tNewUser(fmt.Sprint("waiting", i)), hanging[0].matchInfos[0].taker, ABCID, qty))
+			payee = tNewUser(fmt.Sprint("payee", i))
+		}
+		other := newMatch(tNewUser("sender"), tNewUser("other payee"), ABCID, qty)
+		rig := newRig(t, append(append(hanging, waiting...), other)...)
+		storing, release := make(chan struct{}, 2*maxSwapLookups), make(chan struct{})
+		defer close(release)
+		rig.storage.storeHook = func(mid order.MatchID) error {
+			if mid != other.matchInfos[0].matchID {
+				storing <- struct{}{}
+				<-release
+			}
+			return nil
+		}
+		for _, set := range hanging {
+			send(t, rig, set, true, randBytes(36), contract)
+			makeEnsureNilErr(t)(rig.waitChans("store of a swap", storing))
+		}
+		for _, set := range waiting {
+			send(t, rig, set, true, randBytes(36), contract)
+		}
+		time.Sleep(50 * time.Millisecond) // for them to get to the wait
+		user := send(t, rig, other, true, coin, contract)
+		received(t, rig)
+		makeEnsureNilErr(t)(rig.checkServerResponseSuccess(user))
+	})
+
+	t.Run("report after many refused", func(t *testing.T) {
+		payee := tNewUser("payee")
+		first, second := newMatch(tNewUser("sender"), payee, ABCID, qty), newMatch(tNewUser("sender2"), payee, ABCID, qty)
+		rig := newRig(t, first, second)
+		ensureNilErr := makeEnsureNilErr(t)
+		user := send(t, rig, first, true, coin, contract)
+		received(t, rig)
+		ensureNilErr(rig.checkServerResponseSuccess(user))
+		for range maxSwapLookups + 1 {
+			user = send(t, rig, second, true, coin, contract)
+			received(t, rig)
+			ensureNilErr(rig.checkServerResponseFail(user, msgjson.ContractError, "already the swap of another match"))
+			tickMempool()
+			if msg, _ := rig.auth.popResp(user.acct); msg != nil {
+				t.Fatal("second answer to a refused report")
+			}
+		}
+		user = send(t, rig, second, true, coin2, contract)
+		received(t, rig)
+		ensureNilErr(rig.checkServerResponseSuccess(user))
+	})
+
+	defer func(d time.Duration) { swapLookupTimeout = d }(swapLookupTimeout)
+	swapLookupTimeout = 200 * time.Millisecond
+	t.Run("many payees at once", func(t *testing.T) {
+		var sets []*tMatchSet
+		for i := range 3 * maxSwapLookups {
+			sets = append(sets, newMatch(tNewUser(fmt.Sprint("sender", i)), tNewUser(fmt.Sprint("payee", i)), ABCID, qty))
+		}
+		rig := newRig(t, sets...)
+		rig.auth.swapReceived = nil
+		var running, most, late atomic.Int32
+		release := make(chan struct{})
+		rig.storage.setLookupHook(func(ctx context.Context) error {
+			if ctx.Err() != nil {
+				late.Add(1)
+			}
+			n := running.Add(1)
+			defer running.Add(-1)
+			for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+			}
+			<-release
+			return nil
+		})
+		var users []*tUser
+		for _, set := range sets {
+			users = append(users, send(t, rig, set, true, randBytes(36), contract))
+		}
+		// The first lookups take longer than the limit, which must not count for
+		// the reports that wait for them.
+		time.Sleep(swapLookupTimeout * 5 / 4)
+		close(release)
+		for _, user := range users {
+			if resp := answer(t, rig, user); resp.Error != nil {
+				t.Errorf("%s: %v", user.lbl, resp.Error)
+			}
+		}
+		if n := most.Load(); n != maxSwapLookups {
+			t.Errorf("%d lookups at once, wanted %d", n, maxSwapLookups)
+		}
+		if n := late.Load(); n != 0 {
+			t.Errorf("%d lookups started out of time", n)
+		}
+	})
+
+	swapLookupTimeout = 10 * time.Millisecond
+	for _, tt := range []struct {
+		name string
+		hook func(context.Context) error
+	}{
+		{"lookup fails", func(context.Context) error { return errors.New("test error") }},
+		{"lookup never answers", func(ctx context.Context) error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(5 * time.Second):
+				return errors.New("no time limit")
+			}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ensureNilErr := makeEnsureNilErr(t)
+			set := newMatch(tNewUser("maker"), tNewUser("taker"), ABCID, qty)
+			rig := newRig(t, set)
+			notAccepted := func() {
+				t.Helper()
+				rig.storage.mtx.Lock()
+				defer rig.storage.mtx.Unlock()
+				if len(rig.storage.swaps) != 0 {
+					t.Fatal("swap stored without a lookup")
+				}
+				ensureNilErr(rig.ensureSwapStatus("lookup failing", order.NewlyMatched))
+			}
+
+			// It is tried again until the report expires. More lookups fail than may
+			// run at once.
+			var lookups atomic.Int32
+			rig.storage.setLookupHook(func(ctx context.Context) error {
+				lookups.Add(1)
+				return tt.hook(ctx)
+			})
+			var maker *tUser
+			for lookups.Load() <= maxSwapLookups {
+				maker = send(t, rig, set, true, coin, contract)
+				tickMempool()
+				if msg, _ := rig.auth.popResp(maker.acct); msg != nil {
+					t.Fatal("response while the lookup is tried again")
+				}
+				notAccepted()
+				received(t, rig)
+				ensureNilErr(rig.checkServerResponseFail(maker, msgjson.TransactionUndiscovered))
+				notAccepted()
+			}
+
+			// Reported again, it is accepted once the lookup works.
+			send(t, rig, set, true, coin, contract)
+			tickMempool()
+			notAccepted()
+			rig.storage.setLookupHook(nil)
+			received(t, rig)
+			ensureNilErr(rig.checkServerResponseSuccess(maker))
+		})
+	}
 }
 
 func TestRetriesDuringSwap(t *testing.T) {
