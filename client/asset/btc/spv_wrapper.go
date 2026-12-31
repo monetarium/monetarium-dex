@@ -876,8 +876,8 @@ func (w *spvWallet) SwapConfirmations(txHash *chainhash.Hash, vout uint32, pkScr
 			// transactions with an SPV wallet.
 			return 0, false, nil
 		}
-		return 0, false, fmt.Errorf("output %s:%v not found with search parameters startTime = %s, pkScript = %x",
-			txHash, vout, startTime, pkScript)
+		return 0, false, fmt.Errorf("output %s:%v not found with search parameters startTime = %s, pkScript = %x: %w",
+			txHash, vout, startTime, pkScript, asset.ErrSwapNotInitiated)
 	}
 
 	if utxo.BlockHash != nil {
@@ -1219,6 +1219,37 @@ func (w *spvWallet) GetTxOut(txHash *chainhash.Hash, vout uint32, pkScript []byt
 	confs := uint32(confirms(int32(utxo.BlockHeight), tip.Height))
 
 	return utxo.TxOut, confs, nil
+}
+
+// unminedOutput gives an output of a wallet transaction that is not mined. The error
+// is asset.CoinNotFoundError if there is none.
+func (w *spvWallet) unminedOutput(txHash *chainhash.Hash, vout uint32) (*wire.TxOut, error) {
+	tx, err := w.wallet.WalletTransaction(txHash)
+	if errors.Is(err, WalletTransactionNotFound) {
+		return nil, asset.CoinNotFoundError
+	}
+	if err != nil {
+		return nil, fmt.Errorf("walletTransaction error: %w", err)
+	}
+	if tx.Block.Height >= 0 || int(vout) >= len(tx.MsgTx.TxOut) {
+		return nil, asset.CoinNotFoundError
+	}
+	return tx.MsgTx.TxOut[vout], nil
+}
+
+// minedRefund is our refund that GetTxOut has just found to spend a contract, or nil
+// if something else spends it. It is not on record if we stopped after its send.
+func (w *spvWallet) minedRefund(txHash *chainhash.Hash, vout uint32) *chainhash.Hash {
+	res := w.Checkpoint(txHash, vout)
+	if res == nil || res.Spend == nil {
+		return nil
+	}
+	tx, err := w.wallet.WalletTransaction(&res.Spend.TxHash)
+	// A redemption may pay to us, too. It has one item more, the secret.
+	if err != nil || int(res.Spend.Vin) >= len(tx.MsgTx.TxIn) || len(tx.MsgTx.TxIn[res.Spend.Vin].Witness) != 4 {
+		return nil
+	}
+	return &res.Spend.TxHash
 }
 
 // matchPkScript pulls the filter for the block and attempts to match the

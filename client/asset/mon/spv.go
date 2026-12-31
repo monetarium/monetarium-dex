@@ -805,6 +805,36 @@ func (w *spvWallet) SendRawTransaction(ctx context.Context, tx *wire.MsgTx, allo
 	return w.PublishTransaction(ctx, tx, syncer)
 }
 
+// relay gives a transaction to the peers that the wallet itself does not take.
+func (w *spvWallet) relay(ctx context.Context, tx *wire.MsgTx) error {
+	syncer := w.syncer()
+	ctx, cancel := wallet.WrapNetworkBackendContext(syncer, ctx)
+	defer cancel()
+	return syncer.PublishTransactions(ctx, tx)
+}
+
+// unminedSpends are the wallet's transactions that spend the output and are not mined,
+// whatever they pay, and to whichever account.
+func (w *spvWallet) unminedSpends(ctx context.Context, out outPoint) (spends []*wire.MsgTx, err error) {
+	_, tip := w.MainChainTip(ctx)
+	err = w.dcrWallet.GetTransactions(ctx, func(block *wallet.Block) (bool, error) {
+		if block.Header != nil {
+			return false, nil
+		}
+		for i := range block.Transactions {
+			tx := wire.NewMsgTx()
+			if err := tx.FromBytes(block.Transactions[i].Transaction); err != nil {
+				return false, err
+			}
+			if inputOf(tx, out) >= 0 {
+				spends = append(spends, tx)
+			}
+		}
+		return false, nil
+	}, wallet.NewBlockIdentifierFromHeight(tip), nil)
+	return spends, err
+}
+
 // BlockTimestamp gets the timestamp of the block.
 func (w *spvWallet) BlockTimestamp(ctx context.Context, blockHash *chainhash.Hash) (time.Time, error) {
 	hdr, err := w.dcrWallet.BlockHeader(ctx, blockHash)

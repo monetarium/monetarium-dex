@@ -40,6 +40,7 @@ type tSentSwap struct {
 // tNetWallet makes another contract at each swap, as the BTC and VAR wallets do.
 // What becomes of a transaction does not depend on what the send returns.
 type tNetWallet struct {
+	mined bool // our swap, whether or not the wallet has it
 	*TXCWallet
 	mtx           sync.Mutex
 	txs           []*tSentSwap
@@ -143,6 +144,9 @@ func (w *tNetWallet) RegFeeConfirmations(_ context.Context, coinID dex.Bytes) (u
 func (w *tNetWallet) SwapConfirmations(ctx context.Context, coinID, _ dex.Bytes, since time.Time) (uint32, bool, error) {
 	if w.asked != nil && ctx.Err() == nil {
 		w.asked[coinID.String()] = since
+	}
+	if w.mined {
+		return 1, false, nil
 	}
 	if tx := w.find(coinID); tx == nil || !tx.out {
 		return 0, false, asset.CoinNotFoundError
@@ -623,6 +627,12 @@ func TestUnsentSwapKept(t *testing.T) {
 		t.Fatal("the inputs are not returned after a failure")
 	}
 	a.matchedAgo(a.tracker.lockTimeTaker + unsentSwapWait + time.Minute)
+	w.mined = true
+	a.tryAgain(t)
+	if a.match.Status == order.MatchConfirmed {
+		t.Fatal("ended though the swap is mined")
+	}
+	w.mined = false
 	a.tryAgain(t)
 	if a.match.Status != order.MatchConfirmed {
 		t.Fatal("not ended")
@@ -1348,30 +1358,33 @@ func TestUnsentSwapDropped(t *testing.T) {
 func TestUnsentSwapEndRefused(t *testing.T) {
 	for _, refused := range []string{"input", "change"} {
 		t.Run(refused, func(t *testing.T) {
-			a, w, _ := newTNetAudit(t, order.Maker)
-			to := &TAccountLocker{TXCWallet: a.to}
-			a.tracker.wallets.toWallet.Wallet = to
-			a.tracker.redemptionReserves, a.tracker.redemptionLocked = 1000, 1000
-			w.set(false, false, nil)
-			a.rig.core.tick(a.tracker)
-			w.refused = w.txs[0].inputs[0]
-			if refused == "change" {
-				w.refused = w.txs[0].change.ID().String()
-			}
-			a.matchedAgo(a.tracker.lockTimeMaker + unsentSwapWait + time.Minute)
-			w.returnErr = errors.New("test error")
-			a.tryAgain(t)
-			if a.match.Status == order.MatchConfirmed || len(w.locked) != 1 || !w.locked[w.refused] || a.tracker.lockedAmount() == 0 {
-				t.Fatalf("status %v, locked %v, %d", a.match.Status, w.locked, a.tracker.lockedAmount())
-			}
-			w.returnErr = nil
-			a.tryAgain(t)
-			if a.match.Status != order.MatchConfirmed || len(w.locked) != 0 || a.tracker.hasFundingCoins() {
-				t.Fatalf("status %v, locked %v", a.match.Status, w.locked)
-			}
-			if want := applyFraction(a.match.Quantity, a.tracker.Trade().Quantity, 1000); to.redemptionUnlocked != want {
-				t.Fatalf("%d of the reserves for the redemption returned, want %d", to.redemptionUnlocked, want)
-			}
+			bothSides(t, func(t *testing.T, side order.MatchSide) {
+				a, w, _ := newTNetAudit(t, side)
+				w.contractExpired, w.refundErr = true, asset.CoinNotFoundError
+				to := &TAccountLocker{TXCWallet: a.to}
+				a.tracker.wallets.toWallet.Wallet = to
+				a.tracker.redemptionReserves, a.tracker.redemptionLocked = 1000, 1000
+				w.set(false, false, nil)
+				a.rig.core.tick(a.tracker)
+				w.refused = w.txs[0].inputs[0]
+				if refused == "change" {
+					w.refused = w.txs[0].change.ID().String()
+				}
+				a.matchedAgo(a.tracker.lockTimeMaker + unsentSwapWait + time.Minute) // the later one
+				w.returnErr = errors.New("test error")
+				a.tryAgain(t)
+				if a.match.Status == order.MatchConfirmed || len(w.locked) != 1 || !w.locked[w.refused] || a.tracker.lockedAmount() == 0 {
+					t.Fatalf("status %v, locked %v, %d", a.match.Status, w.locked, a.tracker.lockedAmount())
+				}
+				w.returnErr = nil
+				a.tryAgain(t)
+				if a.match.Status != order.MatchConfirmed || len(w.locked) != 0 || a.tracker.hasFundingCoins() {
+					t.Fatalf("status %v, locked %v", a.match.Status, w.locked)
+				}
+				if want := applyFraction(a.match.Quantity, a.tracker.Trade().Quantity, 1000); to.redemptionUnlocked != want {
+					t.Fatalf("%d of the reserves for the redemption returned, want %d", to.redemptionUnlocked, want)
+				}
+			})
 		})
 	}
 }
