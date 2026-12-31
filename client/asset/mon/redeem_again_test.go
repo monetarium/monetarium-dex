@@ -323,7 +323,7 @@ func TestRedeemFoundAgain(t *testing.T) {
 		{name: "mined, a second one pending", set: func(r *tRedeemRig, ours *wire.MsgTx) {
 			r.w.mined, r.w.pending = []*wire.MsgTx{ours}, []*wire.MsgTx{r.made(0)}
 		}, found: true},
-		{name: "mined, with a script that the wallet has wrong", set: func(r *tRedeemRig, ours *wire.MsgTx) {
+		{name: "mined, script not looked at", set: func(r *tRedeemRig, ours *wire.MsgTx) {
 			ours.TxIn[0].SignatureScript, ours.TxIn[0].ValueIn = nil, 0
 			r.w.mined = []*wire.MsgTx{ours}
 		}, found: true},
@@ -925,7 +925,7 @@ func TestConfirmFindsEarlier(t *testing.T) {
 		t.Errorf("the blocks have %v", l)
 	}
 	r.w.confs, r.w.limits, r.w.drops = 1, nil, 0
-	pair.TxIn[1].SignatureScript = nil // the wallet can have it wrong
+	pair.TxIn[1].SignatureScript = nil // a mined one's script is not looked at
 	if st, err = r.ew.ConfirmRedemption(st.CoinID, r.reds[1], 20); err != nil || st.Confs != 1 || len(r.w.limits) != 0 || r.w.drops != 0 {
 		t.Errorf("mined: status %+v, %d blocks, %d drops, error %v", st, len(r.w.limits), r.w.drops, err)
 	}
