@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1767,6 +1768,17 @@ func (db *BoltDB) MatchesForOrder(oid order.OrderID, excludeCancels bool) ([]*de
 		oid := mBkt.Get(orderIDKey)
 		return bytes.Equal(oid, oidB)
 	}, excludeCancels, true) // include archived matches
+}
+
+// MatchesForCounterContract retrieves the matches, active or not, whose
+// counterparty's contract is the one given.
+func (db *BoltDB) MatchesForCounterContract(contract []byte) ([]*dexdb.MetaMatch, error) {
+	matches, err := db.filteredMatches(func(mBkt *bbolt.Bucket) bool {
+		return bytes.Contains(mBkt.Get(proofKey), contract) // decode no others
+	}, false, true) // include archived matches
+	return slices.DeleteFunc(matches, func(m *dexdb.MetaMatch) bool {
+		return !bytes.Equal(m.MetaData.Proof.CounterContract, contract)
+	}), err
 }
 
 // filteredMatches gets all matches that pass the provided filter function. Each

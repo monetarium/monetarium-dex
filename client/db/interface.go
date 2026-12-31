@@ -102,6 +102,9 @@ type DB interface {
 	DEXOrdersWithActiveMatches(dex string) ([]order.OrderID, error)
 	// MatchesForOrder gets the matches for the order ID.
 	MatchesForOrder(oid order.OrderID, excludeCancels bool) ([]*MetaMatch, error)
+	// MatchesForCounterContract gets the matches, active or not, whose
+	// counterparty's contract is the one given.
+	MatchesForCounterContract(contract []byte) ([]*MetaMatch, error)
 	// Update wallets adds a wallet to the database, or updates the wallet
 	// credentials if the wallet already exists. A wallet is specified by the
 	// pair (asset ID, account name).
