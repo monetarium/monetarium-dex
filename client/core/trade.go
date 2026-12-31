@@ -4629,6 +4629,37 @@ func (t *trackedTrade) noteRefusedAudit(match *matchTracker, err error) {
 	t.notify(newOrderNote(TopicAuditRefused, subject, details, db.ErrorLevel, t.coreOrderInternal()))
 }
 
+// counterSwapMtx is held from the check that a swap is no other match's until it is
+// stored with its match. A trackedTrade's mtx is locked before it.
+var counterSwapMtx sync.Mutex
+
+// checkOtherMatches returns an error if the counterparty's swap is another match's
+// already, of any order and server, ended or not. Each match has its own secret, so
+// its own contract. The coin alone does not tell, as one transaction of an
+// account-based asset can have the swaps of several matches, nor does the contract
+// alone: there the two swaps of one match have the same.
+//
+// This method MUST be called with the counterSwapMtx locked.
+func (t *trackedTrade) checkOtherMatches(match *matchTracker, coinID, contract []byte) error {
+	matches, err := t.db.MatchesForCounterContract(contract)
+	if err != nil {
+		return fmt.Errorf("cannot compare the contract with other matches: %w", err)
+	}
+	for _, other := range matches {
+		counterSwap := other.MetaData.Proof.MakerSwap
+		if other.Side == order.Maker {
+			counterSwap = other.MetaData.Proof.TakerSwap
+		}
+		// Two servers can give the same match ID.
+		isOther := other.MatchID != match.MatchID || other.OrderID != match.OrderID
+		if isOther && bytes.Equal(counterSwap, coinID) {
+			return fmt.Errorf("%w: the swap is already the one of match %s of order %s",
+				errAuditRefused, other.MatchID, other.OrderID)
+		}
+	}
+	return nil
+}
+
 // auditContract audits the contract for the match and relevant MatchProof
 // fields are set. This may block for a long period, and should be run in a
 // goroutine. The trackedTrade mtx must NOT be locked. The match is updated in
@@ -4651,6 +4682,11 @@ func (t *trackedTrade) auditContract(match *matchTracker, coinID, contract, txDa
 	// 1. Recipient Address
 	// 2. Contract value
 	// 3. Secret hash: maker compares, taker records
+	// 4. Spendable as soon as it has its confirmations
+	if auditInfo.MaybeImmature {
+		return fmt.Errorf("%w: contract coin %v (%s) may not be spendable once it is confirmed",
+			errAuditRefused, contractID, contractSymb)
+	}
 	if auditInfo.Recipient != t.Trade().Address {
 		return fmt.Errorf("%w: swap recipient %s in contract coin %v (%s) is not the order address %s",
 			errAuditRefused, auditInfo.Recipient, contractID, contractSymb, t.Trade().Address)
@@ -4706,6 +4742,13 @@ func (t *trackedTrade) auditContract(match *matchTracker, coinID, contract, txDa
 			return fmt.Errorf("contract coin %v (%s) audited too late: match %s is in status %s with another contract",
 				contractID, contractSymb, match, match.Status)
 		}
+	}
+
+	// Until this audit is stored, no other one may compare its swap.
+	counterSwapMtx.Lock()
+	defer counterSwapMtx.Unlock()
+	if err := t.checkOtherMatches(match, coinID, contract); err != nil {
+		return err
 	}
 
 	if match.Side == order.Maker {

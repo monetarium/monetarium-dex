@@ -1889,6 +1889,45 @@ func TestOrderLotSizeKey(t *testing.T) {
 	check(0)
 }
 
+// TestMatchesForCounterContract checks that a match is found by the
+// counterparty's contract, active or archived, and by nothing else in its record.
+func TestMatchesForCounterContract(t *testing.T) {
+	boltdb, shutdown := newTestDB(t)
+	defer shutdown()
+	theirs, ours := randBytes(75), randBytes(75)
+	const host = "host"
+	for _, status := range []order.MatchStatus{order.TakerSwapCast, order.MatchConfirmed} {
+		if err := boltdb.UpdateMatch(&db.MetaMatch{
+			MetaData: &db.MatchMetaData{DEX: host, Base: 42, Proof: db.MatchProof{CounterContract: theirs, ContractData: ours}},
+			UserMatch: &order.UserMatch{OrderID: ordertest.RandomOrderID(), MatchID: ordertest.RandomMatchID(), Side: order.Taker,
+				Status: status, Quantity: 1, Rate: 1, Address: ordertest.RandomAddress()},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if actives, err := boltdb.ActiveMatches(); err != nil || len(actives) != 1 {
+		t.Fatalf("%d active matches, want 1, error %v", len(actives), err)
+	}
+	for _, tt := range []struct {
+		name     string
+		contract []byte
+		want     int
+	}{
+		{"theirs", theirs, 2},
+		{"ours", ours, 0},
+		{"a part of theirs", theirs[:40], 0},
+		{"unknown", randBytes(75), 0},
+	} {
+		if matches, err := boltdb.MatchesForCounterContract(tt.contract); err != nil || len(matches) != tt.want {
+			t.Errorf("%s: %d matches, want %d, error %v", tt.name, len(matches), tt.want, err)
+		}
+	}
+	shutdown()
+	if _, err := boltdb.MatchesForCounterContract(theirs); err == nil {
+		t.Error("no error from a closed database")
+	}
+}
+
 // TestRefundUnconfirmedKey checks that a match whose refund is not confirmed yet
 // is loaded as an active one, that it is archived once the refund is, and that
 // the match of an older version, stored without the key, needs nothing more.

@@ -7936,8 +7936,11 @@ func (c *Core) resumeTrade(tracker *trackedTrade, crypter encrypt.Crypter, faile
 				counterTxData := match.MetaData.Proof.CounterTxData
 
 				// Note that this does not actually audit the contract's value,
-				// recipient, expiration, or secret hash (if maker), as that was
-				// already done when it was initially stored as CounterScript.
+				// recipient, expiration, or secret hash (if maker), nor whether
+				// it may be immature or is another match's, as that was already
+				// done when it was initially stored as CounterScript. A swap of
+				// ours may be out, so a contract stored by an older version,
+				// which did not check the last two, is not refused here either.
 				auditInfo, err := wallets.toWallet.AuditContract(counterSwap, counterContract, counterTxData, true)
 				if err != nil {
 					// This case is unlikely to happen since the original audit
