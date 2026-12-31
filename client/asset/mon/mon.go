@@ -3627,6 +3627,13 @@ func (dcr *ExchangeWallet) AuditContract(coinID, contract, txData dex.Bytes, reb
 		SecretHash: secretHash,
 		Recipient:  receiver.String(),
 		Expiration: time.Unix(int64(stamp), 0).UTC(),
+		// The outputs of a transaction with an expiry mature as a coinbase's do. Not
+		// blockchain.IsCoinBaseTx: it reads the input's script too, which the
+		// transaction ID does not cover.
+		MaybeImmature: contractTx == nil || contractTx.Expiry != wire.NoExpiryValue ||
+			slices.ContainsFunc(contractTx.TxIn, func(txIn *wire.TxIn) bool {
+				return txIn.PreviousOutPoint.Hash == chainhash.Hash{}
+			}),
 	}, nil
 }
 
