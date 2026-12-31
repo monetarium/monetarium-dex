@@ -97,6 +97,7 @@ type ltcSPVWallet struct {
 	cl          *neutrino.ChainService
 	headers     *stoppableHeaders // cl.BlockHeaders
 	loader      *wallet.Loader
+	walletDB    *openTxDB
 	neutrinoDB  walletdb.DB
 
 	peerManager *btc.SPVPeerManager
@@ -131,7 +132,192 @@ type stoppableClient struct {
 	early     []ltcutil.Address // requested since the last rescan
 	rescanned bool              // a rescan has started
 	wallet    *wallet.Wallet
+	db        *openTxDB // the wallet's
 	log       dex.Logger
+
+	notesMtx sync.Mutex
+	notesIn  <-chan any      // the client's
+	notes    chan any        // what Notifications gives
+	ctx      context.Context // from Start until end
+	end      context.CancelFunc
+}
+
+// openTxDB is a database that shows its open write transaction. A write that fails is
+// rolled back, but what the wallet has in memory is not. In a recovery the height
+// then goes back too, and the next write stores the addresses.
+type openTxDB struct {
+	walletdb.DB
+	recovering atomic.Bool                            // from the client's start until the recovery is done
+	stored     atomic.Pointer[ltcwaddrmgr.BlockStamp] // the synced height before a recovery's Update that runs
+	log        dex.Logger
+
+	mtx     sync.Mutex           // held by an Update
+	tx      walletdb.ReadWriteTx // of the Update that runs, for code that it calls
+	mgr     *ltcwaddrmgr.Manager // set once the wallet is open
+	extends bool                 // the Update that runs may give mgr addresses at once, not at its commit
+	behind  bool                 // the database lacks addresses that mgr has
+}
+
+func (db *openTxDB) Update(f func(walletdb.ReadWriteTx) error, reset func()) error {
+	db.mtx.Lock()
+	defer db.mtx.Unlock()
+	if db.mgr == nil {
+		return db.DB.Update(f, reset)
+	}
+	synced := db.mgr.SyncedTo()
+	if db.recovering.Load() {
+		db.stored.Store(&synced)
+		defer db.stored.Store(nil)
+	}
+	err := db.DB.Update(func(tx walletdb.ReadWriteTx) error {
+		db.tx = tx
+		defer func() { db.tx = nil }()
+		db.extends = false
+		if db.behind {
+			if err := db.catchUp(tx.ReadWriteBucket(waddrmgrNamespace)); err != nil {
+				return fmt.Errorf("error storing the addresses of a failed write: %w", err)
+			}
+		}
+		return f(tx)
+	}, reset)
+	if err == nil {
+		db.behind = false
+	} else if db.recovering.Load() {
+		db.behind = db.behind || db.extends
+		db.putBack(&synced)
+	}
+	return err
+}
+
+// catchUp stores the addresses that only the wallet's memory has. A second manager
+// does it, as the wallet's own takes them for stored and Unlock needs its cache.
+func (db *openTxDB) catchUp(ns walletdb.ReadWriteBucket) error {
+	stored, err := ltcwaddrmgr.Open(ns, []byte(wallet.InsecurePubPassphrase), db.mgr.ChainParams())
+	if err != nil {
+		return err
+	}
+	defer stored.Close()
+	const acct = ltcwaddrmgr.DefaultAccountNum // the only one that a recovery extends
+	for _, scope := range db.mgr.ActiveScopedKeyManagers() {
+		have, err := scope.AccountProperties(ns, acct)
+		if err != nil {
+			return err
+		}
+		to, err := stored.FetchScopedKeyManager(scope.Scope())
+		if err != nil {
+			return err
+		}
+		if n := have.ExternalKeyCount; n > 0 {
+			if err := to.ExtendExternalAddresses(ns, acct, n-1); err != nil {
+				return err
+			}
+		}
+		if n := have.InternalKeyCount; n > 0 {
+			if err := to.ExtendInternalAddresses(ns, acct, n-1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// putBack sets the height in the wallet's memory, in a write that is rolled back.
+func (db *openTxDB) putBack(synced *ltcwaddrmgr.BlockStamp) {
+	done := errors.New("done")
+	err := db.DB.Update(func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespace)
+		// With a birthday block, SetSyncedTo wants the block before, which the first
+		// block of a restored wallet does not have.
+		if err := ltcwaddrmgr.DeleteBirthdayBlock(ns); err != nil {
+			return err
+		}
+		if err := db.mgr.SetSyncedTo(ns, synced); err != nil {
+			return err
+		}
+		return done
+	}, func() {})
+	if !errors.Is(err, done) {
+		db.log.Errorf("error putting the wallet's synced height back to %d: %v", synced.Height, err)
+	}
+}
+
+// paysRawKey is whether the script is a P2PK or a bare multisig.
+func paysRawKey(pkScript []byte) bool {
+	class := ltctxscript.GetScriptClass(pkScript)
+	return class == ltctxscript.PubKeyTy || class == ltctxscript.MultiSigTy
+}
+
+// Start is the client's Start, also for Notifications.
+func (c *stoppableClient) Start() error {
+	if err := c.NeutrinoClient.Start(); err != nil {
+		return err
+	}
+	c.notesMtx.Lock()
+	defer c.notesMtx.Unlock()
+	in := c.NeutrinoClient.Notifications()
+	if in == c.notesIn {
+		return nil // was started already
+	}
+	c.db.recovering.Store(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	out := make(chan any)
+	c.notesIn, c.notes, c.ctx, c.end = in, out, ctx, cancel
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case n, ok := <-in:
+				if !ok {
+					return
+				}
+				if block, is := n.(chain.FilteredBlockConnected); is {
+					hideRawKeys(block.RelevantTxs)
+				}
+				select {
+				case out <- n:
+				case <-ctx.Done():
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return nil
+}
+
+// stopping ends Start's goroutine and a FilterBlocks that waits, until the next Start.
+// The wallet waits for a FilterBlocks before it stops the client, and without peers
+// that one waits for good.
+func (c *stoppableClient) stopping() {
+	c.notesMtx.Lock()
+	defer c.notesMtx.Unlock()
+	if c.end != nil {
+		c.end()
+	}
+}
+
+// Notifications is the client's Notifications, with a block's transactions as the
+// wallet can take them.
+func (c *stoppableClient) Notifications() <-chan any {
+	c.notesMtx.Lock()
+	defer c.notesMtx.Unlock()
+	return c.notes
+}
+
+// hideRawKeys empties the scripts that pay a raw public key, so that the wallet reads
+// the transaction by its other outputs and its inputs. It stores SerializedTx, which
+// stays whole.
+func hideRawKeys(recs []*ltcwtxmgr.TxRecord) {
+	for _, rec := range recs {
+		outs := slices.Clone(rec.MsgTx.TxOut) // the block cache has these too
+		for i, out := range outs {
+			if paysRawKey(out.PkScript) {
+				outs[i] = ltcwire.NewTxOut(out.Value, nil)
+			}
+		}
+		rec.MsgTx.TxOut = outs
+	}
 }
 
 // Rescan is the client's Rescan, also for the addresses requested since the last
@@ -147,6 +333,7 @@ func (c *stoppableClient) Rescan(start *ltcchainhash.Hash, addrs []ltcutil.Addre
 		return err
 	}
 	c.early, c.rescanned = nil, true
+	c.db.recovering.Store(false) // the wallet asks for this after its recovery
 	return nil
 }
 
@@ -176,7 +363,92 @@ func (c *stoppableClient) FilterBlocks(req *chain.FilterBlocksRequest) (*chain.F
 	}
 	withPending := *req
 	withPending.WatchedOutPoints = ops
-	return c.NeutrinoClient.FilterBlocks(&withPending)
+	resp, err := c.filterBlocks(&withPending)
+	if err != nil || resp == nil {
+		return nil, err
+	}
+	if len(resp.FoundExternalAddrs)+len(resp.FoundInternalAddrs) > 0 {
+		c.db.extends = true
+	}
+	if slices.ContainsFunc(resp.RelevantTxns, func(tx *ltcwire.MsgTx) bool {
+		return slices.ContainsFunc(tx.TxOut, func(out *ltcwire.TxOut) bool { return paysRawKey(out.PkScript) })
+	}) {
+		if err := c.store(req, resp); err != nil {
+			return nil, fmt.Errorf("error storing the transactions of block %d: %w", resp.BlockMeta.Height, err)
+		}
+	}
+	return resp, nil
+}
+
+// filterBlocks is the client's FilterBlocks, or errStopping once stopping. The call
+// left behind ends with its block or with the chain service.
+func (c *stoppableClient) filterBlocks(req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
+	c.notesMtx.Lock()
+	ctx := c.ctx
+	c.notesMtx.Unlock()
+	type result struct {
+		resp *chain.FilterBlocksResponse
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp, err := c.NeutrinoClient.FilterBlocks(req)
+		done <- result{resp, err}
+	}()
+	select {
+	case r := <-done:
+		return r.resp, r.err
+	case <-ctx.Done():
+		return nil, errStopping
+	}
+}
+
+// store puts the found transactions of a block in the wallet's database, in the
+// write that the wallet has open. The wallet does nothing more for one that is
+// there, so it does not come to the outputs that pay a raw public key.
+func (c *stoppableClient) store(req *chain.FilterBlocksRequest, resp *chain.FilterBlocksResponse) error {
+	if c.db.tx == nil {
+		return errors.New("the wallet has no open write")
+	}
+	change := make(map[string]bool, len(req.InternalAddrs))
+	for _, addr := range req.InternalAddrs {
+		change[addr.String()] = true
+	}
+	txNs, addrNs := c.db.tx.ReadWriteBucket(wtxmgrNamespace), c.db.tx.ReadBucket(waddrmgrNamespace)
+	for _, tx := range resp.RelevantTxns {
+		rec, err := ltcwtxmgr.NewTxRecordFromMsgTx(tx, resp.BlockMeta.Time)
+		if err != nil {
+			return err
+		}
+		if exists, err := c.wallet.TxStore.InsertTxCheckIfExists(txNs, rec, &resp.BlockMeta); err != nil {
+			return err
+		} else if exists {
+			continue
+		}
+		for i, out := range tx.TxOut {
+			_, addrs, _, err := ltctxscript.ExtractPkScriptAddrs(out.PkScript, c.wallet.ChainParams())
+			if err != nil || len(addrs) != 1 || paysRawKey(out.PkScript) {
+				continue
+			}
+			// A restored wallet does not have the address yet.
+			_, found := resp.FoundOutPoints[ltcwire.OutPoint{Hash: rec.Hash, Index: uint32(i)}]
+			internal := change[addrs[0].String()]
+			if !found {
+				ma, err := c.wallet.Manager.Address(addrNs, addrs[0])
+				if ltcwaddrmgr.IsError(err, ltcwaddrmgr.ErrAddressNotFound) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				internal = ma.Internal()
+			}
+			if err := c.wallet.TxStore.AddCredit(txNs, rec, &resp.BlockMeta, uint32(i), internal); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // withPendingCoins is the LTC version of btc's.
@@ -413,9 +685,8 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 
 	// recoverWindow arguments borrowed from ltcwallet directly.
 
-	w.loader = wallet.NewLoader(w.walletParams(), w.dir, true, dbTimeout, recoveryWindow)
-
-	exists, err := w.loader.WalletExists()
+	walletExists := wallet.NewLoader(w.walletParams(), w.dir, true, dbTimeout, recoveryWindow).WalletExists
+	exists, err := walletExists()
 	if err != nil {
 		return nil, fmt.Errorf("error verifying wallet existence: %v", err)
 	}
@@ -427,11 +698,21 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 	}
 
 	w.log.Debug("Starting native LTC wallet...")
+	db, err := walletdb.Open("bdb", filepath.Join(w.dir, wallet.WalletDBName), true, dbTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("couldn't open the wallet's database: %w", err)
+	}
+	w.walletDB = &openTxDB{DB: db, log: w.log}
+	errCloser.Add(w.walletDB.Close)
+	w.loader, err = wallet.NewLoaderWithDB(w.walletParams(), recoveryWindow, w.walletDB, walletExists)
+	if err != nil {
+		return nil, err
+	}
 	w.Wallet, err = w.loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase), false)
 	if err != nil {
 		return nil, fmt.Errorf("couldn't load wallet: %w", err)
 	}
-
+	w.walletDB.mgr = w.Manager
 	errCloser.Add(w.loader.UnloadWallet)
 
 	neutrinoDBPath := filepath.Join(w.dir, neutrinoDBName)
@@ -460,7 +741,7 @@ func (w *ltcSPVWallet) Start() (btc.SPVService, error) {
 	w.cl.BlockHeaders = w.headers
 	errCloser.Add(w.stopChainService)
 
-	w.chainClient = &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(w.chainParams, w.cl), headers: w.headers, wallet: w.Wallet, log: w.log}
+	w.chainClient = &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(w.chainParams, w.cl), headers: w.headers, wallet: w.Wallet, db: w.walletDB, log: w.log}
 
 	var defaultPeers []string
 	switch w.chainParams.Net {
@@ -864,8 +1145,12 @@ func (w *ltcSPVWallet) HaveAddress(a btcutil.Address) (bool, error) {
 func (w *ltcSPVWallet) Stop() {
 	w.log.Info("Unloading wallet")
 	w.headers.stopped.Store(true) // or UnloadWallet waits for a running rescan
+	w.chainClient.stopping()
 	if err := w.loader.UnloadWallet(); err != nil {
 		w.log.Errorf("UnloadWallet error: %v", err)
+	}
+	if err := w.walletDB.Close(); err != nil {
+		w.log.Errorf("error closing the wallet's database: %v", err)
 	}
 	if w.chainClient != nil {
 		w.log.Trace("Stopping neutrino client chain interface")
@@ -914,9 +1199,11 @@ func (w *ltcSPVWallet) AccountProperties(_ waddrmgr.KeyScope, acct uint32) (*wad
 
 func (w *ltcSPVWallet) RescanAsync() error {
 	w.log.Info("Stopping wallet and chain client...")
+	w.chainClient.stopping()
 	w.Wallet.Stop() // stops Wallet and chainClient (not chainService)
 	w.Wallet.WaitForShutdown()
 	w.chainClient.WaitForShutdown()
+	w.walletDB.recovering.Store(false) // a height that ForceRescan resets stays reset
 
 	w.ForceRescan()
 
@@ -1005,6 +1292,10 @@ func (w *ltcSPVWallet) WalletTransaction(txHash *chainhash.Hash) (*wtxmgr.TxDeta
 
 func (w *ltcSPVWallet) SyncedTo() waddrmgr.BlockStamp {
 	bs := w.Manager.SyncedTo()
+	// A recovery raises the height before it scans the blocks, in the same write.
+	if stored := w.walletDB.stored.Load(); stored != nil {
+		bs = *stored
+	}
 	return waddrmgr.BlockStamp{
 		Height:    bs.Height,
 		Hash:      chainhash.Hash(bs.Hash),
