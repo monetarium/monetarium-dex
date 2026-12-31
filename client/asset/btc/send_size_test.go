@@ -173,3 +173,65 @@ func TestSendSizeEveryWalletType(t *testing.T) {
 		}
 	}
 }
+
+// TestBalanceEveryWalletType checks Available on a wallet of each type as
+// NewWallet makes it, on a test node. The wallet's sum has 3 BTC that the list
+// does not have and the two P2SH outputs, which cannot fund, but not the
+// multisig. Only the SPV wallet's balance is made from the list.
+func TestBalanceEveryWalletType(t *testing.T) {
+	const custom = "custom"
+	customWalletConstructors[custom] = func(map[string]string, *chaincfg.Params) (CustomWallet, error) {
+		return &tNoNodeWallet{}, nil
+	}
+	defer delete(customWalletConstructors, custom)
+
+	own, _ := txscript.PayToAddrScript(btcAddr(true))
+	p2shAddr, _ := btcutil.NewAddressScriptHashFromHash(randBytes(20), &chaincfg.MainNetParams)
+	p2sh, _ := txscript.PayToAddrScript(p2shAddr)
+	key := append([]byte{2}, randBytes(32)...)
+	multisig, err := txscript.NewScriptBuilder().AddOp(txscript.OP_1).AddData(key).AddData(key).
+		AddOp(txscript.OP_2).AddOp(txscript.OP_CHECKMULTISIG).Script()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for walletType, want := range map[string]uint64{walletTypeRPC: 18e8, walletTypeSPV: 13e8, walletTypeElectrum: 18e8, custom: 18e8} {
+		w, err := NewWallet(&asset.WalletConfig{
+			Type:     walletType,
+			DataDir:  t.TempDir(),
+			Settings: map[string]string{"rpcuser": "u", "rpcpassword": "p", "rpcport": "1"},
+			Emit:     asset.NewWalletEmitter(make(chan asset.WalletNotification, 1), BipID, tLogger),
+		}, tLogger, dex.Mainnet)
+		if err != nil {
+			t.Fatalf("%s: %v", walletType, err)
+		}
+		standType := walletTypeRPC
+		var btc *baseWallet
+		switch w := w.(type) {
+		case *ExchangeWalletAccelerator:
+			btc = w.baseWallet
+		case *ExchangeWalletSPV:
+			btc, standType = w.baseWallet, walletTypeSPV
+		case *ExchangeWalletElectrum:
+			btc = w.baseWallet
+		case *ExchangeWalletCustom:
+			btc = w.baseWallet
+		}
+		stand, node, shutdown := tNewWallet(true, standType)
+		defer shutdown()
+		btc.node = stand.node
+		node.getBalances = &GetBalancesResult{Mine: Balances{Trusted: 18}}
+		node.listUnspent = []*ListUnspentResult{
+			{TxID: tTxID, Amount: 10, Confirmations: 1, ScriptPubKey: own, Spendable: true},
+			{TxID: tTxID, Vout: 1, Amount: 4, Confirmations: 1, ScriptPubKey: p2sh},
+			{TxID: tTxID, Vout: 2, Amount: 1, ScriptPubKey: p2sh},
+			{TxID: tTxID, Vout: 3, Amount: 5, Confirmations: 1, ScriptPubKey: multisig},
+		}
+		bal, err := btc.Balance()
+		if err != nil {
+			t.Fatalf("%s: %v", walletType, err)
+		}
+		if bal.Available != want {
+			t.Errorf("%s: available %d, want %d", walletType, bal.Available, want)
+		}
+	}
+}

@@ -35,7 +35,9 @@ import (
 	"github.com/ltcsuite/ltcd/wire"
 )
 
-var tLogger = dex.StdOutLogger("T", dex.LevelInfo)
+// The first wallet of the run sets the level of the log file, which TestStopDuringRescan
+// reads debug lines of.
+var tLogger = dex.StdOutLogger("T", dex.LevelDebug)
 
 // The answers of a peer that does not take a transaction.
 var (
@@ -131,6 +133,7 @@ type tKeptRig struct {
 	*testing.T
 	params *chaincfg.Params
 	dir    string
+	seed   []byte
 	w      *ltcSPVWallet
 	addr   ltcutil.Address
 	coins  *wire.MsgTx
@@ -149,8 +152,8 @@ func newKeptRig(t *testing.T, resend time.Duration) *tKeptRig {
 	}
 	resendInterval, recoveryWindow = resend, 5
 	t.Cleanup(func() { resendInterval, recoveryWindow = oldInterval, oldWindow })
-	r := &tKeptRig{T: t, params: &params, dir: t.TempDir()}
-	if err := createSPVWallet([]byte("pass"), encode.RandomBytes(32), time.Now(), r.dir, tLogger, 0, 0, r.params); err != nil {
+	r := &tKeptRig{T: t, params: &params, dir: t.TempDir(), seed: encode.RandomBytes(32)}
+	if err := createSPVWallet([]byte("pass"), r.seed, time.Now(), r.dir, tLogger, 0, 0, r.params); err != nil {
 		t.Fatal(err)
 	}
 	r.start()
@@ -519,7 +522,7 @@ func TestRescanFindsPendingTx(t *testing.T) {
 	defer cl.Stop()
 	r.serve(cl)
 	c := &stoppableClient{NeutrinoClient: chain.NewNeutrinoClient(r.params, cl), headers: &stoppableHeaders{BlockHeaderStore: cl.BlockHeaders},
-		wallet: r.w.Wallet, log: tLogger}
+		wallet: r.w.Wallet, db: new(openTxDB), log: tLogger}
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}

@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -20,21 +21,25 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"decred.org/dcrdex/client/asset"
 	"decred.org/dcrdex/dex"
+	"decred.org/dcrdex/dex/encode"
 	dexmon "decred.org/dcrdex/dex/networks/mon"
 	dcrwalletjson "decred.org/dcrwallet/v5/rpc/jsonrpc/types"
 	dcrsecp256k1 "github.com/decred/dcrd/dcrec/secp256k1/v4"
+	"github.com/monetarium/monetarium-node/blockchain/stake"
 	"github.com/monetarium/monetarium-node/chaincfg"
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
 	"github.com/monetarium/monetarium-node/cointype"
 	"github.com/monetarium/monetarium-node/dcrjson"
 	"github.com/monetarium/monetarium-node/dcrutil"
 	chainjson "github.com/monetarium/monetarium-node/rpc/jsonrpc/types"
+	"github.com/monetarium/monetarium-node/txscript"
 	"github.com/monetarium/monetarium-node/wire"
 	walletjson "github.com/monetarium/monetarium-wallet/rpc/jsonrpc/types"
 	"github.com/monetarium/monetarium-wallet/wallet"
@@ -255,6 +260,52 @@ func TestParseUTXOsAtoms(t *testing.T) {
 
 	if _, err := wallet.parseUTXOs(append(unspents, tUnspent(4, "1.000000001"))); err == nil {
 		t.Fatal("parseUTXOs accepted an amount with 9 decimals")
+	}
+}
+
+// tMultisig is an output to a 1-of-1 multisig, as the wallet lists it.
+func tMultisig(vout uint32, amount string) *walletjson.ListUnspentResult {
+	key := dcrsecp256k1.PrivKeyFromBytes(encode.RandomBytes(32)).PubKey().SerializeCompressed()
+	u := tUnspent(vout, amount)
+	u.ScriptPubKey = "5121" + hex.EncodeToString(key) + "51ae"
+	return u
+}
+
+// tP2SH is a vote's output to a script that the wallet does not have.
+func tP2SH(vout uint32, amount string) *walletjson.ListUnspentResult {
+	u := tUnspent(vout, amount)
+	u.ScriptPubKey = "bba914" + hex.EncodeToString(encode.RandomBytes(20)) + "87"
+	u.TxType = int(stake.TxTypeSSGen)
+	return u
+}
+
+// TestParseUTXOsLeavesOut checks that an output that cannot fund is left out, and
+// that the others still fund.
+func TestParseUTXOsLeavesOut(t *testing.T) {
+	wallet, _, shutdown := tNewWallet()
+	defer shutdown()
+
+	unspendable, contract, known := tUnspent(4, "7"), tP2SH(5, "8"), tP2SH(6, "3")
+	unspendable.Spendable = false
+	contract.RedeemScript = "51"
+	known.RedeemScript = tMultisig(0, "0").ScriptPubKey
+	utxos, err := wallet.parseUTXOs([]*walletjson.ListUnspentResult{
+		tUnspent(0, "2"), tMultisig(1, "5"), tP2SH(2, "6"), tUnspent(3, "1"), unspendable, contract, known,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(utxos) != 3 || utxos[0].rpc.Vout != 3 || utxos[1].rpc.Vout != 0 || utxos[2].rpc.Vout != 6 {
+		t.Fatalf("got %d utxos, want outputs 3, 0 and 6", len(utxos))
+	}
+	if utxos[2].input.SigScriptSize == 0 {
+		t.Error("no size for the input with a known script")
+	}
+
+	unread := tUnspent(0, "2")
+	unread.ScriptPubKey = "zz"
+	if _, err := wallet.parseUTXOs([]*walletjson.ListUnspentResult{unread}); err == nil {
+		t.Error("no error for a script that is not hex")
 	}
 }
 
@@ -499,6 +550,62 @@ func TestTransferAccountAtoms(t *testing.T) {
 	err := w.transferAccount(tCtx, "default", mixedAccountName)
 	if err == nil || !strings.Contains(err.Error(), "1.000000001") || node.sentRawTx != nil {
 		t.Fatalf("transferAccount error = %v, sent %v; want the amount refused, nothing sent", err, node.sentRawTx)
+	}
+}
+
+// TestTransferLeavesOut checks that the native wallet's account transfer sends all
+// outputs but tickets and those that the wallet cannot sign, and nothing if there
+// is no other.
+func TestTransferLeavesOut(t *testing.T) {
+	w, dcrw, shutdown := tNewNativeWallet()
+	defer shutdown()
+	ticket, change := tUnspent(0, "9"), tMultisig(2, "1")
+	multisig, unsigned, coin := tMultisig(0, "2"), tMultisig(1, "3"), tUnspent(3, "4")
+	ticket.Spendable, multisig.Spendable = false, false // the wallet can sign some of these
+	for _, u := range []*walletjson.ListUnspentResult{ticket, change} {
+		u.TxID, u.TxType, u.Tree = strings.Repeat("ab", 32), int(stake.TxTypeSStx), wire.TxTreeStake
+	}
+	all := []*walletjson.ListUnspentResult{ticket, change, multisig, unsigned, coin}
+	for _, u := range all {
+		u.Account = mixedAccountName
+	}
+	dcrw.signFunc = func(tx *wire.MsgTx, _ txscript.SigHashType) error {
+		for _, in := range tx.TxIn {
+			if in.PreviousOutPoint.Index == unsigned.Vout {
+				return tErr
+			}
+		}
+		return nil
+	}
+	for _, unspents := range [][]*walletjson.ListUnspentResult{{ticket, unsigned}, all} {
+		dcrw.unspents = unspents
+		if err := w.transferAccount(w.ctx, defaultAccountName, mixedAccountName); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(dcrw.sentTxs) != 1 {
+		t.Fatalf("sent %d transactions, want 1", len(dcrw.sentTxs))
+	}
+	var sent []string
+	for _, in := range dcrw.sentTxs[0].TxIn {
+		sent = append(sent, fmt.Sprintf("%s in tree %d", in.PreviousOutPoint, in.PreviousOutPoint.Tree))
+	}
+	var want []string
+	for _, u := range []*walletjson.ListUnspentResult{change, multisig, coin} {
+		want = append(want, fmt.Sprintf("%s:%d in tree %d", u.TxID, u.Vout, u.Tree))
+	}
+	if !slices.Equal(sent, want) {
+		t.Fatalf("sent %v, want %v", sent, want)
+	}
+
+	dcrw.signFunc = func(*wire.MsgTx, txscript.SigHashType) error { return tErr }
+	dcrw.unspents = []*walletjson.ListUnspentResult{coin}
+	if err := w.transferAccount(w.ctx, defaultAccountName, mixedAccountName); err == nil {
+		t.Error("no error for a coin that can fund and is not sent")
+	}
+	dcrw.signFunc, dcrw.listUnspentErr = nil, tErr
+	if err := w.transferAccount(w.ctx, defaultAccountName, mixedAccountName); err == nil {
+		t.Error("no error with the outputs not read")
 	}
 }
 

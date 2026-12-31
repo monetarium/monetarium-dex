@@ -444,7 +444,7 @@ func TestSPVStakerFeeNotSelected(t *testing.T) {
 // leaves it out. Otherwise a withdrawal of all of Available cannot be funded.
 // An SKA staker-fee output is not in the VAR balance at all, nor is one the
 // wallet lists as not spendable; a vote's reward and a revocation's output
-// fund orders and stay in.
+// fund orders and stay in. A bare multisig cannot fund, and is not taken off.
 func TestStakerFeeNotAvailable(t *testing.T) {
 	for name, newSeam := range map[string]func([]walletjson.ListUnspentResult) *tSeam{"rpc": tRPCSeam, "spv": tSPVSeam,
 		"host": tHostSeam} {
@@ -453,7 +453,7 @@ func TestStakerFeeNotAvailable(t *testing.T) {
 		vote, revocation := tStakerFeeUnspent(t, 1, "3", 1000), tStakerFeeUnspent(t, 2, "1", 1000)
 		vote.TxType, revocation.TxType = int(stake.TxTypeSSGen), int(stake.TxTypeSSRtx)
 		seam := newSeam([]walletjson.ListUnspentResult{*tUnspent(0, "11"), *vote, *revocation,
-			*tStakerFeeUnspent(t, 20, "0.75", 16), *tStakerFeeUnspent(t, 21, "0.25", 1000), *ska, *unspendable})
+			*tStakerFeeUnspent(t, 20, "0.75", 16), *tStakerFeeUnspent(t, 21, "0.25", 1000), *ska, *unspendable, *tMultisig(3, "2")})
 		bal, err := seam.w.Balance() // getbalance reports 16 VAR spendable, the staker fees included
 		seam.shutdown()
 		if err != nil {
