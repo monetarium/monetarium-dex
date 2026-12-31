@@ -3,6 +3,7 @@
 package mon
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -205,6 +206,37 @@ func TestGetBlockNextSyncer(t *testing.T) {
 // tNotRPC is a wallet that is not known as an RPC wallet, as the built-in one.
 type tNotRPC struct{ *rpcWallet }
 
+// tConfirmLost calls ConfirmRedemption for a redemption that the wallet does not have,
+// or still has as unmined. The error is also not nil if that one is kept.
+func tConfirmLost(t *testing.T, w *ExchangeWallet, node *tRPCClient, r *asset.Redemption, unmined bool) (dex.Bytes, error) {
+	swapHash, vout, err := decodeCoinID(r.Spends.Coin.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ours := makeRawTx([]*wire.TxIn{makeRPCVin(swapHash, vout, randBytes(100))}, []dex.Bytes{tP2PKHScript})
+	ours.TxOut[0].Value = 7 // not the hash of the one that is mined
+	oursHex, err := msgTxToHex(ours)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.walletTxFn = func() (*walletjson.GetTransactionResult, error) {
+		if unmined {
+			return &walletjson.GetTransactionResult{Hex: oursHex}, nil
+		}
+		return nil, asset.CoinNotFoundError
+	}
+	h := ours.TxHash()
+	id := toCoinID(&h, 0)
+	st, err := w.ConfirmRedemption(id, r, 10)
+	if err != nil {
+		return nil, err
+	}
+	if bytes.Equal(st.CoinID, id) {
+		return nil, errors.New("the lost redemption is kept")
+	}
+	return st.CoinID, nil
+}
+
 // TestSpentCheckLimit checks that a refund, and the look at a lost redeem, do not
 // wait for the network without end: core ticks the server's other trades after
 // them. A block has more time there than in core's short checks. An RPC wallet has
@@ -225,25 +257,31 @@ func TestSpentCheckLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	refund := func(w *ExchangeWallet) error {
+	refund := func(w *ExchangeWallet, _ *tRPCClient) error {
 		_, err := w.Refund(toCoinID(&txHash, 0), contract, 10)
 		return err
 	}
-	spender := func(w *ExchangeWallet) error {
-		_, _, _, err := w.contractSpender(&asset.AuditInfo{Coin: newOutput(&txHash, 0, 1e8, wire.TxTreeRegular), Contract: contract, Expiration: lockTime})
-		return err
+	redemption := &asset.Redemption{Spends: &asset.AuditInfo{Coin: newOutput(&txHash, 0, 1e8, wire.TxTreeRegular), Contract: contract, Expiration: lockTime, SecretHash: secretHash[:]}}
+	confirm := func(unmined bool) func(*ExchangeWallet, *tRPCClient) error {
+		return func(w *ExchangeWallet, node *tRPCClient) error {
+			_, err := tConfirmLost(t, w, node, redemption, unmined)
+			return err
+		}
 	}
 	for _, tt := range []struct {
 		name     string
 		rpc, spv bool
-		call     func(*ExchangeWallet) error
+		refund   bool
+		call     func(*ExchangeWallet, *tRPCClient) error
 	}{
-		{"refund", false, true, refund},
-		{"lost redeem", false, true, spender},
-		{"refund, RPC wallet", true, true, refund},
-		{"lost redeem, RPC wallet", true, true, spender},
-		{"refund, RPC wallet on a full node", true, false, refund},
-		{"lost redeem, RPC wallet on a full node", true, false, spender},
+		{"refund", false, true, true, refund},
+		{"lost redeem", false, true, false, confirm(false)},
+		{"lost redeem, unmined in the wallet", false, true, false, confirm(true)},
+		{"refund, RPC wallet", true, true, true, refund},
+		{"lost redeem, RPC wallet", true, true, false, confirm(false)},
+		{"lost redeem, unmined in the RPC wallet", true, true, false, confirm(true)},
+		{"refund, RPC wallet on a full node", true, false, true, refund},
+		{"lost redeem, RPC wallet on a full node", true, false, false, confirm(false)},
 	} {
 		t.Run(tt.name+", wallet closed", func(t *testing.T) {
 			w, node, shutdown := tNewWalletMonitorBlocks(false)
@@ -268,7 +306,7 @@ func TestSpentCheckLimit(t *testing.T) {
 			if !tt.rpc {
 				w.wallet = tNotRPC{rpcw}
 			}
-			if err := tt.call(w); err == nil || !ended {
+			if err := tt.call(w, node); err == nil || !ended {
 				t.Errorf("ended %t, error %v", ended, err)
 			}
 		})
@@ -296,7 +334,7 @@ func TestSpentCheckLimit(t *testing.T) {
 			if !tt.rpc {
 				wallet.wallet = tNotRPC{rpcw}
 			}
-			if err := tt.call(wallet); errors.Is(err, context.DeadlineExceeded) || fetches < 2 {
+			if err := tt.call(wallet, node); errors.Is(err, context.DeadlineExceeded) || !tt.refund && err != nil || fetches < 2 {
 				t.Errorf("%d fetches, error %v", fetches, err)
 			}
 		})
@@ -401,6 +439,18 @@ func TestSpentCheckSlowBlock(t *testing.T) {
 			t.Errorf("no refund: %v", err)
 		}
 	}
+	confirm := func(unmined bool) func(*testing.T, *ExchangeWallet, *tRPCClient) {
+		return func(t *testing.T, w *ExchangeWallet, node *tRPCClient) {
+			hash, _ := node.blockchain.addRawTx(3, redeem)
+			w.currentTip.Store(&block{height: 3, hash: hash})
+			redeemHash := redeem.TxHash()
+			id, err := tConfirmLost(t, w, node, &asset.Redemption{Spends: &asset.AuditInfo{Coin: newOutput(&txHash, 0, 1e8, wire.TxTreeRegular),
+				Contract: contract, Expiration: lockTime, SecretHash: secretHash[:]}}, unmined)
+			if err != nil || !bytes.Equal(id, toCoinID(&redeemHash, 0)) {
+				t.Errorf("spender %x, error %v", id, err)
+			}
+		}
+	}
 	for _, tt := range []struct {
 		name   string
 		scan   time.Duration
@@ -409,14 +459,8 @@ func TestSpentCheckSlowBlock(t *testing.T) {
 	}{
 		{"refund", spentCheckTimeout, 1, refund},
 		{"refund, half of the limit left", spentCheckTimeout / 2, 1, refund},
-		{"lost redeem", spentCheckTimeout, 2, func(t *testing.T, w *ExchangeWallet, node *tRPCClient) {
-			hash, _ := node.blockchain.addRawTx(3, redeem)
-			w.currentTip.Store(&block{height: 3, hash: hash})
-			_, spender, _, err := w.contractSpender(&asset.AuditInfo{Coin: newOutput(&txHash, 0, 1e8, wire.TxTreeRegular), Contract: contract, Expiration: lockTime})
-			if err != nil || spender == nil || spender.TxHash() != redeem.TxHash() {
-				t.Errorf("no spender: %v", err)
-			}
-		}},
+		{"lost redeem", spentCheckTimeout, 2, confirm(false)},
+		{"lost redeem, unmined in the wallet", spentCheckTimeout, 2, confirm(true)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			w, node, shutdown := tNewWalletMonitorBlocks(false)

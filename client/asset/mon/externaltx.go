@@ -28,9 +28,12 @@ type externalTx struct {
 	// the previously found tx block is orphaned.
 	blockMtx         sync.RWMutex
 	lastScannedBlock *chainhash.Hash
-	block            *block
-	tree             int8
-	outputSpenders   []*outputSpenderFinder
+	// The last scan began at stoppedTip and got down to stoppedAt. The tx is in
+	// none of the blocks from stoppedTip down to the one above stoppedAt.
+	stoppedTip, stoppedAt *block
+	block                 *block
+	tree                  int8
+	outputSpenders        []*outputSpenderFinder
 }
 
 type outputSpenderFinder struct {
@@ -157,6 +160,8 @@ func (dcr *ExchangeWallet) txBlockFromCache(ctx context.Context, tx *externalTx)
 // maxFutureBlockTime before earliestTxTime or the block that was last scanned, if
 // there was a previous scan. If the tx block is found, the block hash, height and
 // the tx outputs details are cached; and the block is returned.
+// A scan can end with an error, as when it has too little time. The next one looks
+// at the blocks since then, and goes on where that one ended.
 // The tx.blockMtx MUST be locked for writing.
 func (dcr *ExchangeWallet) scanFiltersForTxBlock(ctx context.Context, tx *externalTx, txScripts [][]byte, earliestTxTime time.Time) (*block, error) {
 	// Scan block filters in reverse from the current best block to the last
@@ -190,8 +195,8 @@ func (dcr *ExchangeWallet) scanFiltersForTxBlock(ctx context.Context, tx *extern
 		return nil, nil // no new blocks to scan
 	}
 
-	iHash := currentTip.hash
-	iHeight := currentTip.height
+	iHash, iHeight := currentTip.hash, currentTip.height
+	oldTip, oldStop := tx.stoppedTip, tx.stoppedAt
 
 	// Set the current tip as the last scanned block so subsequent
 	// scans cover the latest tip back to this current tip.
@@ -204,6 +209,10 @@ func (dcr *ExchangeWallet) scanFiltersForTxBlock(ctx context.Context, tx *extern
 
 	earliestTxStamp := earliestTxTime.Unix()
 	for {
+		if oldStop != nil && *iHash == *oldTip.hash {
+			iHash, iHeight = oldStop.hash, oldStop.height
+		}
+		tx.stoppedTip, tx.stoppedAt = currentTip, &block{hash: iHash, height: iHeight}
 		msgTx, outputSpenders, err := dcr.findTxInBlock(ctx, *tx.hash, txScripts, iHash)
 		if err != nil {
 			return nil, err
@@ -249,9 +258,8 @@ func (dcr *ExchangeWallet) findTxInBlock(ctx context.Context, txHash chainhash.H
 	}
 
 	// The filters before this one can have used up a scan's time limit, which the
-	// built-in wallet's reads of them ignore, and the next scan begins with them
-	// again. So this fetch has a limit of its own, and ends if the
-	// caller cancels before its deadline.
+	// built-in wallet's reads of them ignore. So this fetch has a limit of its own,
+	// and ends if the caller cancels before its deadline.
 	limit := confCheckTimeout
 	if d, is := ctx.Value(fetchLimitKey{}).(time.Duration); is {
 		limit = d

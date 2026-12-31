@@ -48,6 +48,7 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 		disapproved    bool   // the last block disapproves the one before it
 		unmined        bool   // the wallet still has the redeem
 		abandonErr     error
+		wantDropped    bool
 		wantSent       bool
 		wantConfs      uint64
 		wantRefunded   bool
@@ -84,7 +85,7 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 		{name: "unmined, refund disapproved", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: tipHeight - 1, disapproved: true},
 		{name: "unmined, refund in the mempool", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund"},
 		{name: "unmined, refund's block not read", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: 20, noBlock: 20},
-		{name: "unmined, redeemed by another", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "redeem", spentHeight: 12},
+		{name: "unmined, redeemed by another", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "redeem", spentHeight: 12, wantDropped: true, wantConfs: 29},
 		{name: "unmined, refunded in a block above our tip", unmined: true, contractHeight: 10, lockTime: pastLock, spender: "refund", spentHeight: tipHeight, behind: true},
 		// No refund is mined before the lock time, so this is not looked at.
 		{name: "unmined, lock time ahead", unmined: true, contractHeight: 30, lockTime: month, spender: "refund", spentHeight: 35},
@@ -219,7 +220,7 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 			}
 			// The VAR wallet refuses another redeem of a contract while it has one.
 			wantAbandoned := ""
-			if tt.unmined && tt.wantRefunded {
+			if tt.unmined && tt.wantRefunded || tt.wantDropped {
 				wantAbandoned = tTxHash.String()
 			}
 			if node.abandonedTx != wantAbandoned {
@@ -262,7 +263,7 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 			if err != nil {
 				return
 			}
-			if tt.unmined {
+			if tt.unmined && !tt.wantDropped {
 				if tt.abandonErr != nil { // tried again with a new block
 					delete(node.rawErr, methodAbandonTransaction)
 					stillUnmined()
@@ -284,6 +285,12 @@ func testConfirmLostRedeem(t *testing.T, spv bool) {
 					t.Fatal("the unmined redeem is not watched")
 				}
 				return
+			}
+			if tt.name == "redeemed in the last block" {
+				spendHash := spendTx.TxHash()
+				if m := wallet.mempoolRedeems[secretHash]; m == nil || m.txHash != spendHash {
+					t.Fatalf("watching %+v, want %s", m, spendHash)
+				}
 			}
 			if st.Confs != tt.wantConfs {
 				t.Fatalf("status %+v, want %d confirmations", st, tt.wantConfs)

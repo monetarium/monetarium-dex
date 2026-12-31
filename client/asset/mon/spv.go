@@ -813,26 +813,45 @@ func (w *spvWallet) relay(ctx context.Context, tx *wire.MsgTx) error {
 	return syncer.PublishTransactions(ctx, tx)
 }
 
-// unminedSpends are the wallet's transactions that spend the output and are not mined,
-// whatever they pay, and to whichever account.
-func (w *spvWallet) unminedSpends(ctx context.Context, out outPoint) (spends []*wire.MsgTx, err error) {
-	_, tip := w.MainChainTip(ctx)
+// contractSpends are the wallet's transactions that spend one of the outputs, whatever
+// they pay, and to whichever account: the pending ones, and the mined ones back to since,
+// but for a block that the next one has disapproved.
+func (w *spvWallet) contractSpends(ctx context.Context, outs []outPoint, since time.Time) (pending, mined []*wire.MsgTx, err error) {
+	blocks := make(map[*wire.MsgTx]chainhash.Hash)
+	// From the pending ones down to the first block.
 	err = w.dcrWallet.GetTransactions(ctx, func(block *wallet.Block) (bool, error) {
-		if block.Header != nil {
-			return false, nil
+		if block.Header != nil && block.Header.Timestamp.Before(since) {
+			return true, nil
 		}
 		for i := range block.Transactions {
 			tx := wire.NewMsgTx()
 			if err := tx.FromBytes(block.Transactions[i].Transaction); err != nil {
 				return false, err
 			}
-			if inputOf(tx, out) >= 0 {
-				spends = append(spends, tx)
+			if !slices.ContainsFunc(outs, func(out outPoint) bool { return inputOf(tx, out) >= 0 }) {
+				continue
+			}
+			if block.Header == nil {
+				pending = append(pending, tx)
+			} else {
+				mined = append(mined, tx)
+				blocks[tx] = block.Header.BlockHash()
 			}
 		}
 		return false, nil
-	}, wallet.NewBlockIdentifierFromHeight(tip), nil)
-	return spends, err
+	}, wallet.NewBlockIdentifierFromHeight(-1), wallet.NewBlockIdentifierFromHeight(0))
+	if err != nil {
+		return nil, nil, err
+	}
+	mined = slices.DeleteFunc(mined, func(tx *wire.MsgTx) bool {
+		blockHash := blocks[tx]
+		have, disapproved, blockErr := w.BlockInMainChain(ctx, &blockHash)
+		if blockErr != nil {
+			err = blockErr
+		}
+		return !have || disapproved
+	})
+	return pending, mined, err
 }
 
 // BlockTimestamp gets the timestamp of the block.

@@ -31,11 +31,11 @@ type tRefundPeers struct {
 	spend, got *wire.MsgTx
 }
 
-func (w *tRefundPeers) unminedSpends(_ context.Context, out outPoint) ([]*wire.MsgTx, error) {
-	if w.spend == nil || inputOf(w.spend, out) < 0 {
-		return nil, nil
+func (w *tRefundPeers) contractSpends(_ context.Context, outs []outPoint, _ time.Time) (pending, mined []*wire.MsgTx, err error) {
+	if w.spend == nil || inputOf(w.spend, outs[0]) < 0 {
+		return nil, nil, nil
 	}
-	return []*wire.MsgTx{w.spend}, nil
+	return []*wire.MsgTx{w.spend}, nil, nil
 }
 
 func (w *tRefundPeers) relay(_ context.Context, tx *wire.MsgTx) error {
