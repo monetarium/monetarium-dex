@@ -482,8 +482,9 @@ func (dcr *Backend) SendRawTransaction(rawtx []byte) (coinID []byte, err error) 
 // Contract is part of the asset.Backend interface. An asset.Contract is an
 // output that has been validated as a swap contract for the passed redeem
 // script. A spendable output is one that can be spent in the next block. Every
-// regular-tree output from a non-coinbase transaction is spendable immediately.
-// Coinbase and stake tree outputs are only spendable after CoinbaseMaturity
+// regular-tree output from a non-coinbase transaction without an expiry is
+// spendable immediately. Coinbase and stake tree outputs, and those of a
+// transaction with an expiry, are only spendable after CoinbaseMaturity
 // confirmations. Pubkey scripts can be P2PKH or P2SH in either regular- or
 // stake-tree flavor. P2PKH supports two alternative signatures, Schnorr and
 // Edwards. Multi-sig P2SH redeem scripts are supported as well.
@@ -877,7 +878,8 @@ func (dcr *Backend) transaction(txHash *chainhash.Hash, verboseTx *chainjson.TxR
 	if isCoinbase {
 		feeRate = 0
 	}
-	return newTransaction(txHash, blockHash, lastLookup, verboseTx.BlockHeight, isStake, isCoinbase, inputs, outputs, feeRate, rawTx), nil
+	return newTransaction(txHash, blockHash, lastLookup, verboseTx.BlockHeight, isStake, isCoinbase,
+		msgTx.Expiry != wire.NoExpiryValue, inputs, outputs, feeRate, rawTx), nil
 }
 
 // run processes the queue and monitors the application context.
@@ -1204,9 +1206,10 @@ func (dcr *Backend) output(txHash *chainhash.Hash, vout uint32, redeemScript []b
 		addresses[i] = addr.String()
 	}
 
-	// Coinbase, vote, and revocation transactions must mature before spending.
+	// Coinbase, vote, and revocation transactions must mature before spending, and
+	// so must transactions with an expiry.
 	var maturity int64
-	if scriptType.IsStake() || txio.tx.isCoinbase {
+	if scriptType.IsStake() || txio.tx.isCoinbase || txio.tx.hasExpiry {
 		maturity = int64(chainParams.CoinbaseMaturity)
 	}
 	if confs < maturity {

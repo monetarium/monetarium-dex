@@ -510,6 +510,10 @@ func (tdb *TDB) MatchesForOrder(oid order.OrderID, excludeCancels bool) ([]*db.M
 	return tdb.matchesForOID, tdb.matchesForOIDErr
 }
 
+func (tdb *TDB) MatchesForCounterContract([]byte) ([]*db.MetaMatch, error) {
+	return nil, nil
+}
+
 func (tdb *TDB) DEXOrdersWithActiveMatches(dex string) ([]order.OrderID, error) {
 	return tdb.activeMatchOIDs, tdb.activeMatchOIDSErr
 }

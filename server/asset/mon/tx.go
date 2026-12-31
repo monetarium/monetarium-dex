@@ -21,6 +21,7 @@ type Tx struct {
 	// Whether the transaction is a stake-related transaction.
 	isStake    bool
 	isCoinbase bool
+	hasExpiry  bool
 	// Used to conditionally skip block lookups on mempool transactions during
 	// calls to Confirmations.
 	lastLookup *chainhash.Hash
@@ -47,7 +48,7 @@ type txOut struct {
 
 // A getter for a new Tx.
 func newTransaction(txHash, blockHash, lastLookup *chainhash.Hash, blockHeight int64,
-	isStake, isCoinbase bool, ins []txIn, outs []txOut, feeRate uint64, rawTx []byte) *Tx {
+	isStake, isCoinbase, hasExpiry bool, ins []txIn, outs []txOut, feeRate uint64, rawTx []byte) *Tx {
 	// Set a nil blockHash to the zero hash.
 	hash := blockHash
 	if hash == nil {
@@ -61,6 +62,7 @@ func newTransaction(txHash, blockHash, lastLookup *chainhash.Hash, blockHeight i
 		outs:       outs,
 		isStake:    isStake,
 		isCoinbase: isCoinbase,
+		hasExpiry:  hasExpiry,
 		lastLookup: lastLookup,
 		feeRate:    feeRate,
 		raw:        rawTx,

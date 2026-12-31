@@ -31,7 +31,8 @@ type TXIO struct {
 	height    uint32
 	blockHash chainhash.Hash
 	// The number of confirmations needed for maturity. For outputs of coinbase
-	// transactions and stake-related transactions, this will be set to
+	// transactions, stake-related transactions and, except funding coins,
+	// transactions with an expiry, this will be set to
 	// chaincfg.Params.CoinbaseMaturity (256 for mainchain). For other supported
 	// script types, this will be zero.
 	maturity int32
